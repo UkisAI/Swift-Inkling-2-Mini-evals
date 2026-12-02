@@ -1,0 +1,1773 @@
+[?2004hroot@ef8d5f20da59:/app# asciinema rec --stdin /logs/agent/recording.cast
+[?2004l[0;32masciinema: recording asciicast to /logs/agent/recording.cast[0m
+[0;32masciinema: press <ctrl-d> or type "exit" when you're done[0m
+[?2004hroot@ef8d5f20da59:/app# clear
+[?2004l[H[J[3J[?2004hroot@ef8d5f20da59:/app# pwd; ls -la /app
+[?2004l/app
+total 8
+drwxr-xr-x 2 root root 4096 Aug 22  2025 .
+drwxr-xr-x 1 root root 4096 Nov 27 15:21 ..
+[?2004hroot@ef8d5f20da59:/app# which python python3; python3 --version
+[?2004l/usr/local/bin/python
+/usr/local/bin/python3
+Python 3.13.7
+[?2004hroot@ef8d5f20da59:/app# python3 -c "import asyncio.runners, asyncio.tasks; print(asyncio.runners.__file__)"
+[?2004l/usr/local/lib/python3.13/asyncio/runners.py
+[?2004hroot@ef8d5f20da59:/app# python3 - <<'EOF'
+[?2004l[?2004h> import inspect, asyncio.runners
+[?2004l[?2004h> print(inspect.getsource(asyncio.runners))
+[?2004l[?2004h> EOF
+[?2004l__all__ = ('Runner', 'run')
+
+import contextvars
+import enum
+import functools
+import threading
+import signal
+from . import coroutines
+from . import events
+from . import exceptions
+from . import tasks
+from . import constants
+
+class _State(enum.Enum):
+    CREATED = "created"
+    INITIALIZED = "initialized"
+    CLOSED = "closed"
+
+
+class Runner:
+    """A context manager that controls event loop life cycle.
+
+    The context manager always creates a new event loop,
+    allows to run async functions inside it,
+    and properly finalizes the loop at the context manager exit.
+
+    If debug is True, the event loop will be run in debug mode.
+    If loop_factory is passed, it is used for new event loop creation.
+
+    asyncio.run(main(), debug=True)
+
+    is a shortcut for
+
+    with asyncio.Runner(debug=True) as runner:
+        runner.run(main())
+
+    The run() method can be called multiple times within the runner's context.
+
+    This can be useful for interactive console (e.g. IPython),
+    unittest runners, console tools, -- everywhere when async code
+    is called from existing sync framework and where the preferred single
+    asyncio.run() call doesn't work.
+
+    """
+
+    # Note: the class is final, it is not intended for inheritance.
+
+    def __init__(self, *, debug=None, loop_factory=None):
+        self._state = _State.CREATED
+        self._debug = debug
+        self._loop_factory = loop_factory
+        self._loop = None
+        self._context = None
+        self._interrupt_count = 0
+        self._set_event_loop = False
+
+    def __enter__(self):
+        self._lazy_init()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def close(self):
+        """Shutdown and close event loop."""
+        if self._state is not _State.INITIALIZED:
+            return
+        try:
+            loop = self._loop
+            _cancel_all_tasks(loop)
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.run_until_complete(
+                loop.shutdown_default_executor(constants.THREAD_JOIN_TIMEOUT))
+        finally:
+            if self._set_event_loop:
+                events.set_event_loop(None)
+            loop.close()
+            self._loop = None
+            self._state = _State.CLOSED
+
+    def get_loop(self):
+        """Return embedded event loop."""
+        self._lazy_init()
+        return self._loop
+
+    def run(self, coro, *, context=None):
+        """Run a coroutine inside the embedded event loop."""
+        if not coroutines.iscoroutine(coro):
+            raise ValueError("a coroutine was expected, got {!r}".format(coro))
+
+        if events._get_running_loop() is not None:
+            # fail fast with short traceback
+            raise RuntimeError(
+                "Runner.run() cannot be called from a running event loop")
+
+        self._lazy_init()
+
+        if context is None:
+            context = self._context
+        task = self._loop.create_task(coro, context=context)
+
+        if (threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        ):
+            sigint_handler = functools.partial(self._on_sigint, main_task=task)
+            try:
+                signal.signal(signal.SIGINT, sigint_handler)
+            except ValueError:
+                # `signal.signal` may throw if `threading.main_thread` does
+                # not support signals (e.g. embedded interpreter with signals
+                # not registered - see gh-91880)
+                sigint_handler = None
+        else:
+            sigint_handler = None
+
+        self._interrupt_count = 0
+        try:
+            return self._loop.run_until_complete(task)
+        except exceptions.CancelledError:
+            if self._interrupt_count > 0:
+                uncancel = getattr(task, "uncancel", None)
+                if uncancel is not None and uncancel() == 0:
+                    raise KeyboardInterrupt()
+            raise  # CancelledError
+        finally:
+            if (sigint_handler is not None
+                and signal.getsignal(signal.SIGINT) is sigint_handler
+            ):
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    def _lazy_init(self):
+        if self._state is _State.CLOSED:
+            raise RuntimeError("Runner is closed")
+        if self._state is _State.INITIALIZED:
+            return
+        if self._loop_factory is None:
+            self._loop = events.new_event_loop()
+            if not self._set_event_loop:
+                # Call set_event_loop only once to avoid calling
+                # attach_loop multiple times on child watchers
+                events.set_event_loop(self._loop)
+                self._set_event_loop = True
+        else:
+            self._loop = self._loop_factory()
+        if self._debug is not None:
+            self._loop.set_debug(self._debug)
+        self._context = contextvars.copy_context()
+        self._state = _State.INITIALIZED
+
+    def _on_sigint(self, signum, frame, main_task):
+        self._interrupt_count += 1
+        if self._interrupt_count == 1 and not main_task.done():
+            main_task.cancel()
+            # wakeup loop if it is blocked by select() with long timeout
+            self._loop.call_soon_threadsafe(lambda: None)
+            return
+        raise KeyboardInterrupt()
+
+
+def run(main, *, debug=None, loop_factory=None):
+    """Execute the coroutine and return the result.
+
+    This function runs the passed coroutine, taking care of
+    managing the asyncio event loop, finalizing asynchronous
+    generators and closing the default executor.
+
+    This function cannot be called when another asyncio event loop is
+    running in the same thread.
+
+    If debug is True, the event loop will be run in debug mode.
+    If loop_factory is passed, it is used for new event loop creation.
+
+    This function always creates a new event loop and closes it at the end.
+    It should be used as a main entry point for asyncio programs, and should
+    ideally only be called once.
+
+    The executor is given a timeout duration of 5 minutes to shutdown.
+    If the executor hasn't finished within that duration, a warning is
+    emitted and the executor is closed.
+
+    Example:
+
+        async def main():
+            await asyncio.sleep(1)
+            print('hello')
+
+        asyncio.run(main())
+    """
+    if events._get_running_loop() is not None:
+        # fail fast with short traceback
+        raise RuntimeError(
+            "asyncio.run() cannot be called from a running event loop")
+
+    with Runner(debug=debug, loop_factory=loop_factory) as runner:
+        return runner.run(main)
+
+
+def _cancel_all_tasks(loop):
+    to_cancel = tasks.all_tasks(loop)
+    if not to_cancel:
+        return
+
+    for task in to_cancel:
+        task.cancel()
+
+    loop.run_until_complete(tasks.gather(*to_cancel, return_exceptions=True))
+
+    for task in to_cancel:
+        if task.cancelled():
+            continue
+        if task.exception() is not None:
+            loop.call_exception_handler({
+                'message': 'unhandled exception during asyncio.run() shutdown',
+                'exception': task.exception(),
+                'task': task,
+            })
+
+[?2004hroot@ef8d5f20da59:/app# python3 - <<'EOF'
+[?2004l[?2004h> import inspect, asyncio.tasks
+[?2004l[?2004h> src = inspect.getsource(asyncio.tasks.Task)
+[?2004l[?2004h> print(src[:12000])
+[?2004l[?2004h> EOF
+[?2004lTraceback (most recent call last):
+  File [35m"<stdin>"[0m, line [35m2[0m, in [35m<module>[0m
+  File [35m"/usr/local/lib/python3.13/inspect.py"[0m, line [35m1258[0m, in [35mgetsource[0m
+    lines, lnum = [31mgetsourcelines[0m[1;31m(object)[0m
+                  [31m~~~~~~~~~~~~~~[0m[1;31m^^^^^^^^[0m
+  File [35m"/usr/local/lib/python3.13/inspect.py"[0m, line [35m1240[0m, in [35mgetsourcelines[0m
+    lines, lnum = [31mfindsource[0m[1;31m(object)[0m
+                  [31m~~~~~~~~~~[0m[1;31m^^^^^^^^[0m
+  File [35m"/usr/local/lib/python3.13/inspect.py"[0m, line [35m1070[0m, in [35mfindsource[0m
+    raise OSError('source code not available')
+[1;35mOSError[0m: [35msource code not available[0m
+[?2004hroot@ef8d5f20da59:/app# grep -n "def cancel\|def uncancel\|def __step\|_must_cancel\|def _cancel_step\|must_cancel" /usr/local/lib/python3.13/asyncio/tasks.py | head -50
+[?2004l116:        self._must_cancel = False
+198:    def cancel(self, msg=None):
+236:        self._must_cancel = True
+240:    def cancelling(self):
+248:    def uncancel(self):
+259:                self._must_cancel = False
+281:    def __step(self, exc=None):
+285:        if self._must_cancel:
+288:            self._must_cancel = False
+298:    def __step_run_and_handle_result(self, exc):
+308:            if self._must_cancel:
+310:                self._must_cancel = False
+344:                        if self._must_cancel:
+347:                                self._must_cancel = False
+769:    def cancel(self, msg=None):
+[?2004hroot@ef8d5f20da59:/app# sed -n '190,360p' /usr/local/lib/python3.13/asyncio/tasks.py
+[?2004l        This produces output similar to that of the traceback module,
+        for the frames retrieved by get_stack().  The limit argument
+        is passed to get_stack().  The file argument is an I/O stream
+        to which the output is written; by default output is written
+        to sys.stderr.
+        """
+        return base_tasks._task_print_stack(self, limit, file)
+
+    def cancel(self, msg=None):
+        """Request that this task cancel itself.
+
+        This arranges for a CancelledError to be thrown into the
+        wrapped coroutine on the next cycle through the event loop.
+        The coroutine then has a chance to clean up or even deny
+        the request using try/except/finally.
+
+        Unlike Future.cancel, this does not guarantee that the
+        task will be cancelled: the exception might be caught and
+        acted upon, delaying cancellation of the task or preventing
+        cancellation completely.  The task may also return a value or
+        raise a different exception.
+
+        Immediately after this method is called, Task.cancelled() will
+        not return True (unless the task was already cancelled).  A
+        task will be marked as cancelled when the wrapped coroutine
+        terminates with a CancelledError exception (even if cancel()
+        was not called).
+
+        This also increases the task's count of cancellation requests.
+        """
+        self._log_traceback = False
+        if self.done():
+            return False
+        self._num_cancels_requested += 1
+        # These two lines are controversial.  See discussion starting at
+        # https://github.com/python/cpython/pull/31394#issuecomment-1053545331
+        # Also remember that this is duplicated in _asynciomodule.c.
+        # if self._num_cancels_requested > 1:
+        #     return False
+        if self._fut_waiter is not None:
+            if self._fut_waiter.cancel(msg=msg):
+                # Leave self._fut_waiter; it may be a Task that
+                # catches and ignores the cancellation so we may have
+                # to cancel it again later.
+                return True
+        # It must be the case that self.__step is already scheduled.
+        self._must_cancel = True
+        self._cancel_message = msg
+        return True
+
+    def cancelling(self):
+        """Return the count of the task's cancellation requests.
+
+        This count is incremented when .cancel() is called
+        and may be decremented using .uncancel().
+        """
+        return self._num_cancels_requested
+
+    def uncancel(self):
+        """Decrement the task's count of cancellation requests.
+
+        This should be called by the party that called `cancel()` on the task
+        beforehand.
+
+        Returns the remaining number of cancellation requests.
+        """
+        if self._num_cancels_requested > 0:
+            self._num_cancels_requested -= 1
+            if self._num_cancels_requested == 0:
+                self._must_cancel = False
+        return self._num_cancels_requested
+
+    def __eager_start(self):
+        prev_task = _swap_current_task(self._loop, self)
+        try:
+            _register_eager_task(self)
+            try:
+                self._context.run(self.__step_run_and_handle_result, None)
+            finally:
+                _unregister_eager_task(self)
+        finally:
+            try:
+                curtask = _swap_current_task(self._loop, prev_task)
+                assert curtask is self
+            finally:
+                if self.done():
+                    self._coro = None
+                    self = None  # Needed to break cycles when an exception occurs.
+                else:
+                    _register_task(self)
+
+    def __step(self, exc=None):
+        if self.done():
+            raise exceptions.InvalidStateError(
+                f'_step(): already done: {self!r}, {exc!r}')
+        if self._must_cancel:
+            if not isinstance(exc, exceptions.CancelledError):
+                exc = self._make_cancelled_error()
+            self._must_cancel = False
+        self._fut_waiter = None
+
+        _enter_task(self._loop, self)
+        try:
+            self.__step_run_and_handle_result(exc)
+        finally:
+            _leave_task(self._loop, self)
+            self = None  # Needed to break cycles when an exception occurs.
+
+    def __step_run_and_handle_result(self, exc):
+        coro = self._coro
+        try:
+            if exc is None:
+                # We use the `send` method directly, because coroutines
+                # don't have `__iter__` and `__next__` methods.
+                result = coro.send(None)
+            else:
+                result = coro.throw(exc)
+        except StopIteration as exc:
+            if self._must_cancel:
+                # Task is cancelled right before coro stops.
+                self._must_cancel = False
+                super().cancel(msg=self._cancel_message)
+            else:
+                super().set_result(exc.value)
+        except exceptions.CancelledError as exc:
+            # Save the original exception so we can chain it later.
+            self._cancelled_exc = exc
+            super().cancel()  # I.e., Future.cancel(self).
+        except (KeyboardInterrupt, SystemExit) as exc:
+            super().set_exception(exc)
+            raise
+        except BaseException as exc:
+            super().set_exception(exc)
+        else:
+            blocking = getattr(result, '_asyncio_future_blocking', None)
+            if blocking is not None:
+                # Yielded Future must come from Future.__iter__().
+                if futures._get_loop(result) is not self._loop:
+                    new_exc = RuntimeError(
+                        f'Task {self!r} got Future '
+                        f'{result!r} attached to a different loop')
+                    self._loop.call_soon(
+                        self.__step, new_exc, context=self._context)
+                elif blocking:
+                    if result is self:
+                        new_exc = RuntimeError(
+                            f'Task cannot await on itself: {self!r}')
+                        self._loop.call_soon(
+                            self.__step, new_exc, context=self._context)
+                    else:
+                        result._asyncio_future_blocking = False
+                        result.add_done_callback(
+                            self.__wakeup, context=self._context)
+                        self._fut_waiter = result
+                        if self._must_cancel:
+                            if self._fut_waiter.cancel(
+                                    msg=self._cancel_message):
+                                self._must_cancel = False
+                else:
+                    new_exc = RuntimeError(
+                        f'yield was used instead of yield from '
+                        f'in task {self!r} with {result!r}')
+                    self._loop.call_soon(
+                        self.__step, new_exc, context=self._context)
+
+            elif result is None:
+                # Bare yield relinquishes control for one event loop iteration.
+                self._loop.call_soon(self.__step, context=self._context)
+            elif inspect.isgenerator(result):
+                # Yielding a generator is just wrong.
+                new_exc = RuntimeError(
+[?2004hroot@ef8d5f20da59:/app# cat > /app/run.py <<'EOF'
+[?2004l[?2004h> """Run async jobs with bounded concurrency, cleaning up on interrupt.
+[?2004l[?2004h> 
+[?2004l[?2004h> Usage:
+[?2004l[?2004h>     from run import run_tasks
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def main():
+[?2004l[?2004h>         await run_tasks([task_a, task_b, task_c], max_concurrent=2)
+[?2004l[?2004h> 
+[?2004l[?2004h>     asyncio.run(main())
+[?2004l[?2004h> 
+[?2004l[?2004h> Each task is a zero-argument callable returning an awaitable
+[?2004l[?2004h> (an async function, or a plain function returning an awaitable).
+[?2004l[?2004h> At most `max_concurrent` tasks run at the same time.
+[?2004l[?2004h> 
+[?2004l[?2004h> Keyboard interrupt (Ctrl+C) cancels the run; in-flight tasks are
+[?2004l[?2004h> cancelled and awaited so their cleanup code (finally blocks, async
+[?2004l[?2004h> context managers) still runs before this function raises.
+[?2004l[?2004h> """
+[?2004l[?2004h> 
+[?2004l[?2004h> import asyncio
+[?2004l[?2004h> import signal
+[?2004l[?2004h> import threading
+[?2004l[?2004h> from collections.abc import Awaitable, Callable
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> async def run_tasks(
+[?2004l[?2004h>     tasks: list[Callable[[], Awaitable[None]]],
+[?2004l[?2004h>     max_concurrent: int,
+[?2004l[?2004h> ) -> None:
+[?2004l[?2004h>     if not isinstance(max_concurrent, int) or max_concurrent < 1:
+[?2004l[?2004h>         raise ValueError("max_concurrent must be a positive integer")
+[?2004l[?2004h> 
+[?2004l[?2004h>     loop = asyncio.get_running_loop()
+[?2004l[?2004h> 
+[?2004l[?2004h>     sem = asyncio.Semaphore(max_concurrent)
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def _run_one(factory: Callable[[], Awaitable[None]]) -> None:
+[?2004l[?2004h>         async with sem:
+[?2004l[?2004h>             await factory()
+[?2004l[?2004h> 
+[?2004l[?2004h>     children: list[asyncio.Task] = []
+[?2004l[?2004h>     outer_task = asyncio.current_task(loop)
+[?2004l[?2004h> 
+[?2004l[?2004h>     # Best-effort SIGINT handling for callers that do not use
+[?2004l[?2004h>     # asyncio.run (e.g. a raw event loop). When a custom/known
+[?2004l[?2004h>     # handler is already installed (e.g. asyncio.run), leave it alone.
+[?2004l[?2004h>     prev_handler = None
+[?2004l[?2004h>     interrupt_count = 0
+[?2004l[?2004h> 
+[?2004l[?2004h>     def _on_sigint(signum, frame):
+[?2004l[?2004h>         # Mirrors asyncio.run's own handler: first Ctrl+C cancels the
+[?2004l[?2004h>         # run, a second one propagates KeyboardInterrupt.
+[?2004l[?2004h>         nonlocal interrupt_count
+[?2004l[?2004h>         interrupt_count += 1
+[?2004l[?2004h>         if interrupt_count == 1 and not outer_task.done():
+[?2004l[?2004h>             outer_task.cancel()
+[?2004l[?2004h>             # Wake up the loop if it is blocked in select() with a long timeout.
+[?2004l[?2004h>             loop.call_soon_threadsafe(lambda: None)
+[?2004l[?2004h>             return
+[?2004l[?2004h>         raise KeyboardInterrupt()
+[?2004l[?2004h> 
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         if threading.current_thread() is threading.main_thread():
+[?2004l[?2004h>             current_handler = signal.getsignal(signal.SIGINT)
+[?2004l[?2004h>             if current_handler is signal.default_int_handler:
+[?2004l[?2004h>                 prev_handler = current_handler
+[?2004l[?2004h>                 signal.signal(signal.SIGINT, _on_sigint)
+[?2004l[?2004h>     except (ValueError, OSError):
+[?2004l[?2004h>         # Signals unavailable (non-main thread, embedded interpreter).
+[?2004l[?2004h>         prev_handler = None
+[?2004l[?2004h> 
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         for factory in tasks:
+[?2004l[?2004h>             children.append(asyncio.ensure_future(_run_one(factory)))
+[?2004l[?2004h> 
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             await asyncio.gather(*children)
+[?2004l[?2004h>         except BaseException:
+[?2004l[?2004h>             # One or more tasks failed/were cancelled: cancel the rest
+[?2004l[?2004h>             # and wait for their cleanup code (finally/async-with).
+[?2004l[?2004h>             for child in children:
+[?2004l[?2004h>                 if not child.done():
+[?2004l[?2004h>                     child.cancel()
+[?2004l[?2004h>             if children:
+[?2004l[?2004h>                 # return_exceptions=True so cleanup errors don't mask the
+[?2004l[?2004h>                 # original exception/cancellation.
+[?2004l[?2004h>                 await asyncio.gather(*children, return_exceptions=True)
+[?2004l[?2004h>             raise
+[?2004l[?2004h>     finally:
+[?2004l[?2004h>         if (
+[?2004l[?2004h>             prev_handler is not None
+[?2004l[?2004h>             and signal.getsignal(signal.SIGINT) is _on_sigint
+[?2004l[?2004h>         ):
+[?2004l[?2004h>             signal.signal(signal.SIGINT, prev_handler)
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# cd /app && python3 -c "from run import run_tasks; print('import ok', run_tasks)"
+[?2004limport ok <function run_tasks at 0x7e7a91ef8720>
+[?2004hroot@ef8d5f20da59:/app# mkdir -p /tmp/t && cat > /tmp/t/test_run_tasks.py <<'EOF'
+[?2004l    assert False, "should raise"
+    except RuntimeError as e:
+        assert str(e) == "boom"
+    assert "good_cleanup" in marker, marker
+    mark("exception_cancel_cleanup", "PASS")
+
+async def test_empty():
+    await run_tasks([], 2)
+    mark("empty", "PASS")
+
+async def test_bad_max():
+    try:
+        await run_tasks([], 0)
+        assert False, "should raise ValueError"
+    except ValueError:
+        mark("bad_max_concurrent", "PASS")
+
+async def main():
+    await test_normal()
+    await test_concurrency_limit()
+    await test_direct_cancel_runs_cleanup()
+    await test_exception_cancels_and_cleans_up()
+    await test_empty()
+    await test_bad_max()
+
+asyncio.run(main())
+for name, v in RESULTS:
+    print(f"{name}: {v}")
+EOF
+python3 /tmp/t/test_run_tasks.py
+[?2004h> """Verify run_tasks behavior."""
+[?2004l[?2004h> import asyncio
+[?2004l[?2004h> import sys
+[?2004l[?2004h> sys.path.insert(0, "/app")
+[?2004l[?2004h> from run import run_tasks
+[?2004l[?2004h> 
+[?2004l[?2004h> RESULTS = []
+[?2004l[?2004h> 
+[?2004l[?2004h> def mark(name, value):
+[?2004l[?2004h>     RESULTS.append((name, value))
+[?2004l[?2004h> 
+[?2004l[?2004h> async def test_normal():
+[?2004l[?2004h>     ran = []
+[?2004l[?2004h>     async def mk(i):
+[?2004l[?2004h>         async def job():
+[?2004l[?2004h>             await asyncio.sleep(0.05)
+[?2004l[?2004h>             ran.append(i)
+[?2004l[?2004h>         return job
+[?2004l[?2004h>     tasks = [lambda: mk(i)() for i in range(5)]
+[?2004l[?2004h>     # use factories returning coroutine directly
+[?2004l[?2004h>     async def job_i(i):
+[?2004l[?2004h>         await asyncio.sleep(0.05)
+[?2004l[?2004h>         ran.append(i)
+[?2004l[?2004h>     tasks = [lambda i=i: job_i(i) for i in range(5)]
+[?2004l[?2004h>     await run_tasks(tasks, 3)
+[?2004l[?2004h>     assert sorted(ran) == [0,1,2,3,4], ran
+[?2004l[?2004h>     mark("normal", "PASS")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def test_concurrency_limit():
+[?2004l[?2004h>     cur = 0
+[?2004l[?2004h>     peak = 0
+[?2004l[?2004h>     async def job(i):
+[?2004l[?2004h>         nonlocal cur, peak
+[?2004l[?2004h>         cur += 1
+[?2004l[?2004h>         peak = max(peak, cur)
+[?2004l[?2004h>         await asyncio.sleep(0.1)
+[?2004l[?2004h>         cur -= 1
+[?2004l[?2004h>     tasks = [lambda: job(i) for i in range(6)]
+[?2004l[?2004h>     await run_tasks(tasks, 2)
+[?2004l[?2004h>     assert peak <= 2, f"peak={peak}"
+[?2004l[?2004h>     assert peak == 2, f"peak={peak} (should saturate)"
+[?2004l[?2004h>     mark("concurrency_limit", "PASS")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def test_direct_cancel_runs_cleanup():
+[?2004l[?2004h>     marker = []
+[?2004l[?2004h>     async def slow():
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             await asyncio.sleep(10)
+[?2004l[?2004h>         finally:
+[?2004l[?2004h>             marker.append("cleanup_slow")
+[?2004l[?2004h>     async def fast():
+[?2004l[?2004h>         await asyncio.sleep(0.05)
+[?2004l[?2004h>         marker.append("fast_done")
+[?2004l[?2004h>     task = asyncio.ensure_future(run_tasks([slow, fast], 2))
+[?2004l[?2004h>     await asyncio.sleep(0.2)
+[?2004l[?2004h>     task.cancel()
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         await task
+[?2004l[?2004h>     except asyncio.CancelledError:
+[?2004l[?2004h>         pass
+[?2004l[?2004h>     assert "cleanup_slow" in marker, marker
+[?2004l[?2004h>     mark("direct_cancel_cleanup", "PASS")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def test_exception_cancels_and_cleans_up():
+[?2004l[?2004h>     marker = []
+[?2004l[?2004h>     async def good():
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             await asyncio.sleep(10)
+[?2004l[?2004h>         finally:
+[?2004l[?2004h>             marker.append("good_cleanup")
+[?2004l[?2004h>     async def bad():
+[?2004l[?2004h>         marker.append("bad_runs")
+[?2004l[?2004h>         raise RuntimeError("boom")
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         await run_tasks([good, bad], 2)
+[?2004l[?2004h>         assert False, "should raise"
+[?2004l[?2004h>     except RuntimeError as e:
+[?2004l[?2004h>         assert str(e) == "boom"
+[?2004l[?2004h>     assert "good_cleanup" in marker, marker
+[?2004l[?2004h>     mark("exception_cancel_cleanup", "PASS")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def test_empty():
+[?2004l[?2004h>     await run_tasks([], 2)
+[?2004l[?2004h>     mark("empty", "PASS")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def test_bad_max():
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         await run_tasks([], 0)
+[?2004l[?2004h>         assert False, "should raise ValueError"
+[?2004l[?2004h>     except ValueError:
+[?2004l[?2004h>         mark("bad_max_concurrent", "PASS")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def main():
+[?2004l[?2004h>     await test_normal()
+[?2004l[?2004h>     await test_concurrency_limit()
+[?2004l[?2004h>     await test_direct_cancel_runs_cleanup()
+[?2004l[?2004h>     await test_exception_cancels_and_cleans_up()
+[?2004l[?2004h>     await test_empty()
+[?2004l[?2004h>     await test_bad_max()
+[?2004l[?2004h> 
+[?2004l[?2004h> asyncio.run(main())
+[?2004l[?2004h> for name, v in RESULTS:
+[?2004l[?2004h>     print(f"{name}: {v}")
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# python3 /tmp/t/test_run_tasks.py
+[?2004lnormal: PASS
+concurrency_limit: PASS
+direct_cancel_cleanup: PASS
+exception_cancel_cleanup: PASS
+empty: PASS
+bad_max_concurrent: PASS
+[?2004hroot@ef8d5f20da59:/app# cat > /tmp/t/sigint_script_asyncio.py <<'EOF'
+[?2004l/tmp/t/sigint_script_asyncio.py", "/tmp/t/sigint_script_raw.py"]:
+    marker = "/tmp/t/marker_%s.log" % os.path.basename(script)
+    if os.path.exists(marker):
+        os.remove(marker)
+    env = dict(os.environ, MARKER=marker, PYTHONPATH="/app")
+    p = subprocess.Popen([sys.executable, script], env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(1.8)
+    p.send_signal(signal.SIGINT)
+    out, _ = p.communicate(timeout=15)
+    cleanup = set()
+    if os.path.exists(marker):
+        cleanup = set(l.strip() for l in open(marker) if l.strip())
+    print("==", script)
+    print("  exit code:", p.returncode)
+    print("  cleanup markers found:", sorted(cleanup))
+    print("  expected: cleanup_0 cleanup_1 cleanup_2 cleanup_3")
+    expected = {"cleanup_0", "cleanup_1", "cleanup_2", "cleanup_3"}
+    print("  result:", "PASS" if cleanup == expected else "FAIL")
+EOF
+cd /app && python3 /tmp/t/driver.py
+[?2004h> import asyncio, sys, os
+[?2004l[?2004h> from run import run_tasks
+[?2004l[?2004h> MARKER = os.environ["MARKER"]
+[?2004l[?2004h> N = 4
+[?2004l[?2004h> 
+[?2004l[?2004h> async def job(i):
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         await asyncio.sleep(60)
+[?2004l[?2004h>     finally:
+[?2004l[?2004h>         with open(MARKER, "a") as f:
+[?2004l[?2004h>             f.write(f"cleanup_{i}\n")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def main():
+[?2004l[?2004h>     tasks = [lambda i=i: job(i) for i in range(N)]
+[?2004l[?2004h>     await run_tasks(tasks, 3)
+[?2004l[?2004h> 
+[?2004l[?2004h> asyncio.run(main())
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# cat > /tmp/t/sigint_script_raw.py <<'EOF'
+[?2004l[?2004h> import asyncio, sys, os
+[?2004l[?2004h> from run import run_tasks
+[?2004l[?2004h> MARKER = os.environ["MARKER"]
+[?2004l[?2004h> N = 4
+[?2004l[?2004h> 
+[?2004l[?2004h> async def job(i):
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         await asyncio.sleep(60)
+[?2004l[?2004h>     finally:
+[?2004l[?2004h>         with open(MARKER, "a") as f:
+[?2004l[?2004h>             f.write(f"cleanup_{i}\n")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def main():
+[?2004l[?2004h>     tasks = [lambda i=i: job(i) for i in range(N)]
+[?2004l[?2004h>     await run_tasks(tasks, 3)
+[?2004l[?2004h> 
+[?2004l[?2004h> loop = asyncio.new_event_loop()
+[?2004l[?2004h> asyncio.set_event_loop(loop)
+[?2004l[?2004h> try:
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         loop.run_until_complete(main())
+[?2004l[?2004h>     finally:
+[?2004l[?2004h>         loop.close()
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# cat > /tmp/t/driver.py <<'EOF'
+[?2004l[?2004h> import os, signal, subprocess, sys, time
+[?2004l[?2004h> 
+[?2004l[?2004h> for script in ["/tmp/t/sigint_script_asyncio.py", "/tmp/t/sigint_script_raw.py"]:
+[?2004l[?2004h>     marker = "/tmp/t/marker_%s.log" % os.path.basename(script)
+[?2004l[?2004h>     if os.path.exists(marker):
+[?2004l[?2004h>         os.remove(marker)
+[?2004l[?2004h>     env = dict(os.environ, MARKER=marker, PYTHONPATH="/app")
+[?2004l[?2004h>     p = subprocess.Popen([sys.executable, script], env=env,
+[?2004l[?2004h>                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+[?2004l[?2004h>     time.sleep(1.8)
+[?2004l[?2004h>     p.send_signal(signal.SIGINT)
+[?2004l[?2004h>     out, _ = p.communicate(timeout=15)
+[?2004l[?2004h>     cleanup = set()
+[?2004l[?2004h>     if os.path.exists(marker):
+[?2004l[?2004h>         cleanup = set(l.strip() for l in open(marker) if l.strip())
+[?2004l[?2004h>     print("==", script)
+[?2004l[?2004h>     print("  exit code:", p.returncode)
+[?2004l[?2004h>     print("  cleanup markers found:", sorted(cleanup))
+[?2004l[?2004h>     print("  expected: cleanup_0 cleanup_1 cleanup_2 cleanup_3")
+[?2004l[?2004h>     expected = {"cleanup_0", "cleanup_1", "cleanup_2", "cleanup_3"}
+[?2004l[?2004h>     print("  result:", "PASS" if cleanup == expected else "FAIL")
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# cd /app && python3 /tmp/t/driver.py
+[?2004l== /tmp/t/sigint_script_asyncio.py
+  exit code: -2
+  cleanup markers found: ['cleanup_0', 'cleanup_1', 'cleanup_2']
+  expected: cleanup_0 cleanup_1 cleanup_2 cleanup_3
+  result: FAIL
+== /tmp/t/sigint_script_raw.py
+  exit code: 1
+  cleanup markers found: []
+  expected: cleanup_0 cleanup_1 cleanup_2 cleanup_3
+  result: FAIL
+[?2004hroot@ef8d5f20da59:/app# cat > /tmp/t/driver2.py <<'EOF'
+[?2004l[?2004h> import os, signal, subprocess, sys, time
+[?2004l[?2004h> 
+[?2004l[?2004h> for script in ["/tmp/t/sigint_script_asyncio.py", "/tmp/t/sigint_script_raw.py"]:
+[?2004l[?2004h>     marker = "/tmp/t/marker_%s.log" % os.path.basename(script)
+[?2004l[?2004h>     if os.path.exists(marker):
+[?2004l[?2004h>         os.remove(marker)
+[?2004l[?2004h>     env = dict(os.environ, MARKER=marker, PYTHONPATH="/app")
+[?2004l[?2004h>     p = subprocess.Popen([sys.executable, script], env=env,
+[?2004l[?2004h>                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+[?2004l[?2004h>     time.sleep(1.8)
+[?2004l[?2004h>     p.send_signal(signal.SIGINT)
+[?2004l[?2004h>     out, _ = p.communicate(timeout=15)
+[?2004l[?2004h>     print("==", script)
+[?2004l[?2004h>     print("  exit code:", p.returncode)
+[?2004l[?2004h>     print("  output:")
+[?2004l[?2004h>     print(out)
+[?2004l[?2004h>     if os.path.exists(marker):
+[?2004l[?2004h>         print("  markers:", sorted(set(open(marker).read().split())))
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# python3 /tmp/t/driver2.py
+[?2004l== /tmp/t/sigint_script_asyncio.py
+  exit code: -2
+  output:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/base_events.py", line 725, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/tmp/t/sigint_script_asyncio.py", line 15, in main
+    await run_tasks(tasks, 3)
+  File "/app/run.py", line 77, in run_tasks
+    await asyncio.gather(*children)
+  File "/app/run.py", line 39, in _run_one
+    await factory()
+  File "/tmp/t/sigint_script_asyncio.py", line 8, in job
+    await asyncio.sleep(60)
+  File "/usr/local/lib/python3.13/asyncio/tasks.py", line 718, in sleep
+    return await future
+           ^^^^^^^^^^^^
+asyncio.exceptions.CancelledError
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/tmp/t/sigint_script_asyncio.py", line 17, in <module>
+    asyncio.run(main())
+    ~~~~~~~~~~~^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 195, in run
+    return runner.run(main)
+           ~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 123, in run
+    raise KeyboardInterrupt()
+KeyboardInterrupt
+
+  markers: ['cleanup_0', 'cleanup_1', 'cleanup_2']
+== /tmp/t/sigint_script_raw.py
+  exit code: 1
+  output:
+  File "/tmp/t/sigint_script_raw.py", line 23
+    loop.close()
+SyntaxError: expected 'except' or 'finally' block
+
+[?2004hroot@ef8d5f20da59:/app# cat > /tmp/t/sigint_script_raw.py <<'EOF'
+[?2004l[?2004h> import asyncio, sys, os
+[?2004l[?2004h> from run import run_tasks
+[?2004l[?2004h> MARKER = os.environ["MARKER"]
+[?2004l[?2004h> N = 4
+[?2004l[?2004h> 
+[?2004l[?2004h> async def job(i):
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         await asyncio.sleep(60)
+[?2004l[?2004h>     finally:
+[?2004l[?2004h>         with open(MARKER, "a") as f:
+[?2004l[?2004h>             f.write(f"cleanup_{i}\n")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def main():
+[?2004l[?2004h>     tasks = [lambda i=i: job(i) for i in range(N)]
+[?2004l[?2004h>     await run_tasks(tasks, 3)
+[?2004l[?2004h> 
+[?2004l[?2004h> loop = asyncio.new_event_loop()
+[?2004l[?2004h> asyncio.set_event_loop(loop)
+[?2004l[?2004h> try:
+[?2004l[?2004h>     loop.run_until_complete(main())
+[?2004l[?2004h> finally:
+[?2004l[?2004h>     loop.close()
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# python3 -c "import subprocess; r = subprocess.run(['python3','-c','raise KeyboardInterrupt'], capture_output=True); print('bare KeyboardInterrupt exit:', r.returncode)"
+[?2004lbare KeyboardInterrupt exit: -2
+[?2004hroot@ef8d5f20da59:/app# python3 /tmp/t/driver2.py
+[?2004l== /tmp/t/sigint_script_asyncio.py
+  exit code: -2
+  output:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/base_events.py", line 725, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/tmp/t/sigint_script_asyncio.py", line 15, in main
+    await run_tasks(tasks, 3)
+  File "/app/run.py", line 77, in run_tasks
+    await asyncio.gather(*children)
+  File "/app/run.py", line 39, in _run_one
+    await factory()
+  File "/tmp/t/sigint_script_asyncio.py", line 8, in job
+    await asyncio.sleep(60)
+  File "/usr/local/lib/python3.13/asyncio/tasks.py", line 718, in sleep
+    return await future
+           ^^^^^^^^^^^^
+asyncio.exceptions.CancelledError
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/tmp/t/sigint_script_asyncio.py", line 17, in <module>
+    asyncio.run(main())
+    ~~~~~~~~~~~^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 195, in run
+    return runner.run(main)
+           ~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 123, in run
+    raise KeyboardInterrupt()
+KeyboardInterrupt
+
+  markers: ['cleanup_0', 'cleanup_1', 'cleanup_2']
+== /tmp/t/sigint_script_raw.py
+  exit code: 1
+  output:
+Traceback (most recent call last):
+  File "/tmp/t/sigint_script_raw.py", line 20, in <module>
+    loop.run_until_complete(main())
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/base_events.py", line 725, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/tmp/t/sigint_script_raw.py", line 15, in main
+    await run_tasks(tasks, 3)
+  File "/app/run.py", line 77, in run_tasks
+    await asyncio.gather(*children)
+  File "/app/run.py", line 39, in _run_one
+    await factory()
+  File "/tmp/t/sigint_script_raw.py", line 8, in job
+    await asyncio.sleep(60)
+  File "/usr/local/lib/python3.13/asyncio/tasks.py", line 718, in sleep
+    return await future
+           ^^^^^^^^^^^^
+asyncio.exceptions.CancelledError
+
+  markers: ['cleanup_0', 'cleanup_1', 'cleanup_2']
+[?2004hroot@ef8d5f20da59:/app# cat > /tmp/t/test_async_cleanup.py <<'EOF'
+[?2004l[?2004h> import asyncio, sys
+[?2004l[?2004h> sys.path.insert(0, "/app")
+[?2004l[?2004h> from run import run_tasks
+[?2004l[?2004h> 
+[?2004l[?2004h> async def test_direct_cancel_async_cleanup():
+[?2004l[?2004h>     marker = []
+[?2004l[?2004h>     async def slow():
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             await asyncio.sleep(10)
+[?2004l[?2004h>         finally:
+[?2004l[?2004h>             await asyncio.sleep(0.2)  # async cleanup that must complete
+[?2004l[?2004h>             marker.append("cleanup_ran")
+[?2004l[?2004h>     task = asyncio.ensure_future(run_tasks([slow], 1))
+[?2004l[?2004h>     await asyncio.sleep(0.2)
+[?2004l[?2004h>     task.cancel()
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         await task
+[?2004l[?2004h>     except asyncio.CancelledError:
+[?2004l[?2004h>         pass
+[?2004l[?2004h>     assert "cleanup_ran" in marker, marker
+[?2004l[?2004h>     print("direct cancel, async cleanup: PASS")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def main():
+[?2004l[?2004h>     await test_direct_cancel_async_cleanup()
+[?2004l[?2004h> 
+[?2004l[?2004h> asyncio.run(main())
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# python3 /tmp/t/test_async_cleanup.py
+[?2004ldirect cancel, async cleanup: PASS
+[?2004hroot@ef8d5f20da59:/app# cat > /tmp/t/sigint_async.py <<'EOF'
+[?2004l[?2004h> import asyncio, sys, os
+[?2004l[?2004h> from run import run_tasks
+[?2004l[?2004h> MARKER = os.environ["MARKER"]
+[?2004l[?2004h> 
+[?2004l[?2004h> async def job(i):
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         await asyncio.sleep(60)
+[?2004l[?2004h>     finally:
+[?2004l[?2004h>         await asyncio.sleep(0.3)  # async cleanup
+[?2004l[?2004h>         with open(MARKER, "a") as f:
+[?2004l[?2004h>             f.write(f"cleanup_{i}\n")
+[?2004l[?2004h> 
+[?2004l[?2004h> async def main():
+[?2004l[?2004h>     tasks = [lambda i=i: job(i) for i in range(3)]
+[?2004l[?2004h>     await run_tasks(tasks, 2)
+[?2004l[?2004h> 
+[?2004l[?2004h> asyncio.run(main())
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# cat > /tmp/t/driver_async.py <<'EOF'
+[?2004l[?2004h> import os, signal, subprocess, sys, time
+[?2004l[?2004h> marker = "/tmp/t/marker_async.log"
+[?2004l[?2004h> if os.path.exists(marker): os.remove(marker)
+[?2004l[?2004h> env = dict(os.environ, MARKER=marker, PYTHONPATH="/app")
+[?2004l[?2004h> p = subprocess.Popen([sys.executable, "/tmp/t/sigint_async.py"], env=env,
+[?2004l[?2004h>                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+[?2004l[?2004h> time.sleep(1.8)
+[?2004l[?2004h> p.send_signal(signal.SIGINT)
+[?2004l[?2004h> out, _ = p.communicate(timeout=15)
+[?2004l[?2004h> print("exit:", p.returncode)
+[?2004l[?2004h> print("markers:", sorted(set(open(marker).read().split())) if os.path.exists(marker) else [])
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# python3 /tmp/t/driver_async.py
+[?2004lexit: -2
+markers: []
+[?2004hroot@ef8d5f20da59:/app# python3 - <<'EOF'
+[?2004l[?2004h> import os, signal, subprocess, sys, time
+[?2004l[?2004h> marker = "/tmp/t/marker_async.log"
+[?2004l[?2004h> if os.path.exists(marker): os.remove(marker)
+[?2004l[?2004h> env = dict(os.environ, MARKER=marker, PYTHONPATH="/app")
+[?2004l[?2004h> p = subprocess.Popen([sys.executable, "/tmp/t/sigint_async.py"], env=env,
+[?2004l[?2004h>                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+[?2004l[?2004h> time.sleep(1.8)
+[?2004l[?2004h> p.send_signal(signal.SIGINT)
+[?2004l[?2004h> out, _ = p.communicate(timeout=15)
+[?2004l[?2004h> print("exit:", p.returncode)
+[?2004l[?2004h> print(out)
+[?2004l[?2004h> print("markers:", sorted(set(open(marker).read().split())) if os.path.exists(marker) else [])
+[?2004l[?2004h> EOF
+[?2004lexit: -2
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/base_events.py", line 725, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/tmp/t/sigint_async.py", line 15, in main
+    await run_tasks(tasks, 2)
+  File "/app/run.py", line 77, in run_tasks
+    await asyncio.gather(*children)
+  File "/app/run.py", line 38, in _run_one
+    async with sem:
+               ^^^
+  File "/usr/local/lib/python3.13/asyncio/locks.py", line 14, in __aenter__
+    await self.acquire()
+  File "/usr/local/lib/python3.13/asyncio/locks.py", line 407, in acquire
+    await fut
+asyncio.exceptions.CancelledError
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/tmp/t/sigint_async.py", line 17, in <module>
+    asyncio.run(main())
+    ~~~~~~~~~~~^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 195, in run
+    return runner.run(main)
+           ~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 123, in run
+    raise KeyboardInterrupt()
+KeyboardInterrupt
+
+markers: []
+[?2004hroot@ef8d5f20da59:/app# grep -n "class _GatheringFuture\|def __wakeup\|def cancel\|def _schedule_callbacks\|def __step_run_and_handle_result" /usr/local/lib/python3.13/asyncio/tasks.py
+[?2004l198:    def cancel(self, msg=None):
+240:    def cancelling(self):
+298:    def __step_run_and_handle_result(self, exc):
+373:    def __wakeup(self, future):
+755:class _GatheringFuture(futures.Future):
+769:    def cancel(self, msg=None):
+[?2004hroot@ef8d5f20da59:/app# sed -n '380,470p' /usr/local/lib/python3.13/asyncio/tasks.py
+[?2004l            # Don't pass the value of `future.result()` explicitly,
+            # as `Future.__iter__` and `Future.__await__` don't need it.
+            # If we call `_step(value, None)` instead of `_step()`,
+            # Python eval loop would use `.send(value)` method call,
+            # instead of `__next__()`, which is slower for futures
+            # that return non-generator iterators from their `__iter__`.
+            self.__step()
+        self = None  # Needed to break cycles when an exception occurs.
+
+
+_PyTask = Task
+
+
+try:
+    import _asyncio
+except ImportError:
+    pass
+else:
+    # _CTask is needed for tests.
+    Task = _CTask = _asyncio.Task
+
+
+def create_task(coro, *, name=None, context=None):
+    """Schedule the execution of a coroutine object in a spawn task.
+
+    Return a Task object.
+    """
+    loop = events.get_running_loop()
+    if context is None:
+        # Use legacy API if context is not needed
+        task = loop.create_task(coro, name=name)
+    else:
+        task = loop.create_task(coro, name=name, context=context)
+
+    return task
+
+
+# wait() and as_completed() similar to those in PEP 3148.
+
+FIRST_COMPLETED = concurrent.futures.FIRST_COMPLETED
+FIRST_EXCEPTION = concurrent.futures.FIRST_EXCEPTION
+ALL_COMPLETED = concurrent.futures.ALL_COMPLETED
+
+
+async def wait(fs, *, timeout=None, return_when=ALL_COMPLETED):
+    """Wait for the Futures or Tasks given by fs to complete.
+
+    The fs iterable must not be empty.
+
+    Returns two sets of Future: (done, pending).
+
+    Usage:
+
+        done, pending = await asyncio.wait(fs)
+
+    Note: This does not raise TimeoutError! Futures that aren't done
+    when the timeout occurs are returned in the second set.
+    """
+    if futures.isfuture(fs) or coroutines.iscoroutine(fs):
+        raise TypeError(f"expect a list of futures, not {type(fs).__name__}")
+    if not fs:
+        raise ValueError('Set of Tasks/Futures is empty.')
+    if return_when not in (FIRST_COMPLETED, FIRST_EXCEPTION, ALL_COMPLETED):
+        raise ValueError(f'Invalid return_when value: {return_when}')
+
+    fs = set(fs)
+
+    if any(coroutines.iscoroutine(f) for f in fs):
+        raise TypeError("Passing coroutines is forbidden, use tasks explicitly.")
+
+    loop = events.get_running_loop()
+    return await _wait(fs, timeout, return_when, loop)
+
+
+def _release_waiter(waiter, *args):
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+async def wait_for(fut, timeout):
+    """Wait for the single Future or coroutine to complete, with timeout.
+
+    Coroutine will be wrapped in Task.
+
+    Returns result of the Future or coroutine.  When a timeout occurs,
+    it cancels the task and raises TimeoutError.  To avoid the task
+    cancellation, wrap it in shield().
+
+    If the wait is cancelled, the task is also cancelled.
+
+    If the task suppresses the cancellation and returns a value instead,
+[?2004hroot@ef8d5f20da59:/app# sed -n '365,382p' /usr/local/lib/python3.13/asyncio/tasks.py; echo ----; sed -n '755,815p' /usr/local/lib/python3.13/asyncio/tasks.py
+[?2004l            else:
+                # Yielding something else is an error.
+                new_exc = RuntimeError(f'Task got bad yield: {result!r}')
+                self._loop.call_soon(
+                    self.__step, new_exc, context=self._context)
+        finally:
+            self = None  # Needed to break cycles when an exception occurs.
+
+    def __wakeup(self, future):
+        try:
+            future.result()
+        except BaseException as exc:
+            # This may also be a cancellation.
+            self.__step(exc)
+        else:
+            # Don't pass the value of `future.result()` explicitly,
+            # as `Future.__iter__` and `Future.__await__` don't need it.
+            # If we call `_step(value, None)` instead of `_step()`,
+----
+class _GatheringFuture(futures.Future):
+    """Helper for gather().
+
+    This overrides cancel() to cancel all the children and act more
+    like Task.cancel(), which doesn't immediately mark itself as
+    cancelled.
+    """
+
+    def __init__(self, children, *, loop):
+        assert loop is not None
+        super().__init__(loop=loop)
+        self._children = children
+        self._cancel_requested = False
+
+    def cancel(self, msg=None):
+        if self.done():
+            return False
+        ret = False
+        for child in self._children:
+            if child.cancel(msg=msg):
+                ret = True
+        if ret:
+            # If any child tasks were actually cancelled, we should
+            # propagate the cancellation request regardless of
+            # *return_exceptions* argument.  See issue 32684.
+            self._cancel_requested = True
+        return ret
+
+
+def gather(*coros_or_futures, return_exceptions=False):
+    """Return a future aggregating results from the given coroutines/futures.
+
+    Coroutines will be wrapped in a future and scheduled in the event
+    loop. They will not necessarily be scheduled in the same order as
+    passed in.
+
+    All futures must share the same event loop.  If all the tasks are
+    done successfully, the returned future's result is the list of
+    results (in the order of the original sequence, not necessarily
+    the order of results arrival).  If *return_exceptions* is True,
+    exceptions in the tasks are treated the same as successful
+    results, and gathered in the result list; otherwise, the first
+    raised exception will be immediately propagated to the returned
+    future.
+
+    Cancellation: if the outer Future is cancelled, all children (that
+    have not completed yet) are also cancelled.  If any child is
+    cancelled, this is treated as if it raised CancelledError --
+    the outer Future is *not* cancelled in this case.  (This is to
+    prevent the cancellation of one child to cause other children to
+    be cancelled.)
+
+    If *return_exceptions* is False, cancelling gather() after it
+    has been marked done won't cancel any submitted awaitables.
+    For instance, gather can be marked done after propagating an
+    exception to the caller, therefore, calling ``gather.cancel()``
+    after catching an exception (raised by one of the awaitables) from
+    gather won't cancel any other awaitables.
+    """
+    if not coros_or_futures:
+        loop = events.get_event_loop()
+[?2004hroot@ef8d5f20da59:/app# sed -n '815,900p' /usr/local/lib/python3.13/asyncio/tasks.py
+[?2004l        loop = events.get_event_loop()
+        outer = loop.create_future()
+        outer.set_result([])
+        return outer
+
+    def _done_callback(fut):
+        nonlocal nfinished
+        nfinished += 1
+
+        if outer is None or outer.done():
+            if not fut.cancelled():
+                # Mark exception retrieved.
+                fut.exception()
+            return
+
+        if not return_exceptions:
+            if fut.cancelled():
+                # Check if 'fut' is cancelled first, as
+                # 'fut.exception()' will *raise* a CancelledError
+                # instead of returning it.
+                exc = fut._make_cancelled_error()
+                outer.set_exception(exc)
+                return
+            else:
+                exc = fut.exception()
+                if exc is not None:
+                    outer.set_exception(exc)
+                    return
+
+        if nfinished == nfuts:
+            # All futures are done; create a list of results
+            # and set it to the 'outer' future.
+            results = []
+
+            for fut in children:
+                if fut.cancelled():
+                    # Check if 'fut' is cancelled first, as 'fut.exception()'
+                    # will *raise* a CancelledError instead of returning it.
+                    # Also, since we're adding the exception return value
+                    # to 'results' instead of raising it, don't bother
+                    # setting __context__.  This also lets us preserve
+                    # calling '_make_cancelled_error()' at most once.
+                    res = exceptions.CancelledError(
+                        '' if fut._cancel_message is None else
+                        fut._cancel_message)
+                else:
+                    res = fut.exception()
+                    if res is None:
+                        res = fut.result()
+                results.append(res)
+
+            if outer._cancel_requested:
+                # If gather is being cancelled we must propagate the
+                # cancellation regardless of *return_exceptions* argument.
+                # See issue 32684.
+                exc = fut._make_cancelled_error()
+                outer.set_exception(exc)
+            else:
+                outer.set_result(results)
+
+    arg_to_fut = {}
+    children = []
+    nfuts = 0
+    nfinished = 0
+    done_futs = []
+    loop = None
+    outer = None  # bpo-46672
+    for arg in coros_or_futures:
+        if arg not in arg_to_fut:
+            fut = ensure_future(arg, loop=loop)
+            if loop is None:
+                loop = futures._get_loop(fut)
+            if fut is not arg:
+                # 'arg' was not a Future, therefore, 'fut' is a new
+                # Future created specifically for 'arg'.  Since the caller
+                # can't control it, disable the "destroy pending task"
+                # warning.
+                fut._log_destroy_pending = False
+
+            nfuts += 1
+            arg_to_fut[arg] = fut
+            if fut.done():
+                done_futs.append(fut)
+            else:
+                fut.add_done_callback(_done_callback)
+
+[?2004hroot@ef8d5f20da59:/app# python3 - <<'EOF'
+[?2004l[?2004h> import re
+[?2004l[?2004h> src = open("/app/run.py").read()
+[?2004l[?2004h> old = '''        except BaseException:
+[?2004l[?2004h>             # One or more tasks failed/were cancelled: cancel the rest
+[?2004l[?2004h>             # and wait for their cleanup code (finally/async-with).
+[?2004l[?2004h>             for child in children:
+[?2004l[?2004h>                 if not child.done():
+[?2004l[?2004h>                     child.cancel()
+[?2004l[?2004h>             if children:
+[?2004l[?2004h>                 # return_exceptions=True so cleanup errors don't mask the
+[?2004l[?2004h>                 # original exception/cancellation.
+[?2004l[?2004h>                 await asyncio.gather(*children, return_exceptions=True)
+[?2004l[?2004h>             raise
+[?2004l[?2004h> '''
+[?2004l[?2004h> new = '''        except BaseException:
+[?2004l[?2004h>             # One or more tasks failed/were cancelled. Remaining tasks
+[?2004l[?2004h>             # whose bodies never started must be cancelled so their
+[?2004l[?2004h>             # cleanup code (finally/async-with) runs. Children that were
+[?2004l[?2004h>             # already cancelled (e.g. by an outer cancellation) must NOT be
+[?2004l[?2004h>             # re-cancelled -- cancelling them again would throw
+[?2004l[?2004h>             # CancelledError into their cleanup code and stop it early.
+[?2004l[?2004h>             for child in children:
+[?2004l[?2004h>                 if child.done() or child.cancelling() > 0:
+[?2004l[?2004h>                     continue
+[?2004l[?2004h>                 child.cancel()
+[?2004l[?2004h>             if children:
+[?2004l[?2004h>                 # return_exceptions=True so cleanup errors don't mask the
+[?2004l[?2004h>                 # original exception/cancellation.
+[?2004l[?2004h>                 await asyncio.gather(*children, return_exceptions=True)
+[?2004l[?2004h>             raise
+[?2004l[?2004h> '''
+[?2004l[?2004h> assert old in src
+[?2004l[?2004h> src = src.replace(old, new)
+[?2004l[?2004h> open("/app/run.py", "w").write(src)
+[?2004l[?2004h> print("patched")
+[?2004l[?2004h> EOF
+[?2004lpatched
+[?2004hroot@ef8d5f20da59:/app# cat /app/run.py
+[?2004l"""Run async jobs with bounded concurrency, cleaning up on interrupt.
+
+Usage:
+    from run import run_tasks
+
+    async def main():
+        await run_tasks([task_a, task_b, task_c], max_concurrent=2)
+
+    asyncio.run(main())
+
+Each task is a zero-argument callable returning an awaitable
+(an async function, or a plain function returning an awaitable).
+At most `max_concurrent` tasks run at the same time.
+
+Keyboard interrupt (Ctrl+C) cancels the run; in-flight tasks are
+cancelled and awaited so their cleanup code (finally blocks, async
+context managers) still runs before this function raises.
+"""
+
+import asyncio
+import signal
+import threading
+from collections.abc import Awaitable, Callable
+
+
+async def run_tasks(
+    tasks: list[Callable[[], Awaitable[None]]],
+    max_concurrent: int,
+) -> None:
+    if not isinstance(max_concurrent, int) or max_concurrent < 1:
+        raise ValueError("max_concurrent must be a positive integer")
+
+    loop = asyncio.get_running_loop()
+
+    sem = asyncio.Semaphore(max_concurrent)
+
+    async def _run_one(factory: Callable[[], Awaitable[None]]) -> None:
+        async with sem:
+            await factory()
+
+    children: list[asyncio.Task] = []
+    outer_task = asyncio.current_task(loop)
+
+    # Best-effort SIGINT handling for callers that do not use
+    # asyncio.run (e.g. a raw event loop). When a custom/known
+    # handler is already installed (e.g. asyncio.run), leave it alone.
+    prev_handler = None
+    interrupt_count = 0
+
+    def _on_sigint(signum, frame):
+        # Mirrors asyncio.run's own handler: first Ctrl+C cancels the
+        # run, a second one propagates KeyboardInterrupt.
+        nonlocal interrupt_count
+        interrupt_count += 1
+        if interrupt_count == 1 and not outer_task.done():
+            outer_task.cancel()
+            # Wake up the loop if it is blocked in select() with a long timeout.
+            loop.call_soon_threadsafe(lambda: None)
+            return
+        raise KeyboardInterrupt()
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            current_handler = signal.getsignal(signal.SIGINT)
+            if current_handler is signal.default_int_handler:
+                prev_handler = current_handler
+                signal.signal(signal.SIGINT, _on_sigint)
+    except (ValueError, OSError):
+        # Signals unavailable (non-main thread, embedded interpreter).
+        prev_handler = None
+
+    try:
+        for factory in tasks:
+            children.append(asyncio.ensure_future(_run_one(factory)))
+
+        try:
+            await asyncio.gather(*children)
+        except BaseException:
+            # One or more tasks failed/were cancelled. Remaining tasks
+            # whose bodies never started must be cancelled so their
+            # cleanup code (finally/async-with) runs. Children that were
+            # already cancelled (e.g. by an outer cancellation) must NOT be
+            # re-cancelled -- cancelling them again would throw
+            # CancelledError into their cleanup code and stop it early.
+            for child in children:
+                if child.done() or child.cancelling() > 0:
+                    continue
+                child.cancel()
+            if children:
+                # return_exceptions=True so cleanup errors don't mask the
+                # original exception/cancellation.
+                await asyncio.gather(*children, return_exceptions=True)
+            raise
+    finally:
+        if (
+            prev_handler is not None
+            and signal.getsignal(signal.SIGINT) is _on_sigint
+        ):
+            signal.signal(signal.SIGINT, prev_handler)
+[?2004hroot@ef8d5f20da59:/app# python3 /tmp/t/driver_async.py && python3 /tmp/t/driver2.py
+[?2004lexit: -2
+markers: ['cleanup_0', 'cleanup_1']
+== /tmp/t/sigint_script_asyncio.py
+  exit code: -2
+  output:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/base_events.py", line 725, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/tmp/t/sigint_script_asyncio.py", line 15, in main
+    await run_tasks(tasks, 3)
+  File "/app/run.py", line 77, in run_tasks
+    await asyncio.gather(*children)
+  File "/app/run.py", line 39, in _run_one
+    await factory()
+  File "/tmp/t/sigint_script_asyncio.py", line 8, in job
+    await asyncio.sleep(60)
+  File "/usr/local/lib/python3.13/asyncio/tasks.py", line 718, in sleep
+    return await future
+           ^^^^^^^^^^^^
+asyncio.exceptions.CancelledError
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/tmp/t/sigint_script_asyncio.py", line 17, in <module>
+    asyncio.run(main())
+    ~~~~~~~~~~~^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 195, in run
+    return runner.run(main)
+           ~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 123, in run
+    raise KeyboardInterrupt()
+KeyboardInterrupt
+
+  markers: ['cleanup_0', 'cleanup_1', 'cleanup_2']
+== /tmp/t/sigint_script_raw.py
+  exit code: 1
+  output:
+Traceback (most recent call last):
+  File "/tmp/t/sigint_script_raw.py", line 20, in <module>
+    loop.run_until_complete(main())
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/base_events.py", line 725, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/tmp/t/sigint_script_raw.py", line 15, in main
+    await run_tasks(tasks, 3)
+  File "/app/run.py", line 77, in run_tasks
+    await asyncio.gather(*children)
+  File "/app/run.py", line 39, in _run_one
+    await factory()
+  File "/tmp/t/sigint_script_raw.py", line 8, in job
+    await asyncio.sleep(60)
+  File "/usr/local/lib/python3.13/asyncio/tasks.py", line 718, in sleep
+    return await future
+           ^^^^^^^^^^^^
+asyncio.exceptions.CancelledError
+
+  markers: ['cleanup_0', 'cleanup_1', 'cleanup_2']
+[?2004hroot@ef8d5f20da59:/app# python3 /tmp/t/test_run_tasks.py && python3 /tmp/t/test_async_cleanup.py
+[?2004lnormal: PASS
+concurrency_limit: PASS
+direct_cancel_cleanup: PASS
+exception_cancel_cleanup: PASS
+empty: PASS
+bad_max_concurrent: PASS
+direct cancel, async cleanup: PASS
+[?2004hroot@ef8d5f20da59:/app# python3 - <<'EOF'
+[?2004l[?2004h> import asyncio, signal, sys
+[?2004l[?2004h> sys.path.insert(0, "/app")
+[?2004l[?2004h> from run import run_tasks
+[?2004l[?2004h> 
+[?2004l[?2004h> prev = signal.getsignal(signal.SIGINT)
+[?2004l[?2004h> loop = asyncio.new_event_loop()
+[?2004l[?2004h> asyncio.set_event_loop(loop)
+[?2004l[?2004h> 
+[?2004l[?2004h> async def main():
+[?2004l[?2004h>     await run_tasks([lambda: asyncio.sleep(0.01)], 1)
+[?2004l[?2004h> 
+[?2004l[?2004h> loop.run_until_complete(main())
+[?2004l[?2004h> print("handler restored after normal completion:", signal.getsignal(signal.SIGINT) is prev)
+[?2004l[?2004h> loop.close()
+[?2004l[?2004h> EOF
+[?2004lhandler restored after normal completion: True
+[?2004hroot@ef8d5f20da59:/app# cat > /tmp/t/sigint_double.sh <<'EOF'
+[?2004l[?2004h> set -e
+[?2004l[?2004h> cd /app
+[?2004l[?2004h> MARKER=/tmp/t/marker_double.log
+[?2004l[?2004h> rm -f $MARKER
+[?2004l[?2004h> python3 - <<'PY'
+[?2004l[?2004h> import os, signal, subprocess, sys, time
+[?2004l[?2004h> env = dict(os.environ, MARKER="/tmp/t/marker_double.log", PYTHONPATH="/app")
+[?2004l[?2004h> p = subprocess.Popen([sys.executable, "/tmp/t/sigint_async.py"], env=env,
+[?2004l[?2004h>                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+[?2004l[?2004h> time.sleep(1.5)
+[?2004l[?2004h> p.send_signal(signal.SIGINT)
+[?2004l[?2004h> time.sleep(0.4)
+[?2004l[?2004h> p.send_signal(signal.SIGINT)
+[?2004l[?2004h> out, _ = p.communicate(timeout=15)
+[?2004l[?2004h> print("exit:", p.returncode)
+[?2004l[?2004h> print("markers:", sorted(set(open(os.environ["MARKER"]).read().split())) if os.path.exists(os.environ["MARKER"]) else [])
+[?2004l[?2004h> PY
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ef8d5f20da59:/app# bash /tmp/t/sigint_double.sh
+[?2004lexit: -2
+Traceback (most recent call last):
+  File [35m"<stdin>"[0m, line [35m11[0m, in [35m<module>[0m
+  File [35m"<frozen os>"[0m, line [35m717[0m, in [35m__getitem__[0m
+[1;35mKeyError[0m: [35m'MARKER'[0m
+[?2004hroot@ef8d5f20da59:/app# python3 - <<'EOF'
+[?2004l[?2004h> import os, signal, subprocess, sys, time
+[?2004l[?2004h> marker = "/tmp/t/marker_double.log"
+[?2004l[?2004h> if os.path.exists(marker): os.remove(marker)
+[?2004l[?2004h> env = dict(os.environ, MARKER=marker, PYTHONPATH="/app")
+[?2004l[?2004h> p = subprocess.Popen([sys.executable, "/tmp/t/sigint_async.py"], env=env,
+[?2004l[?2004h>                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+[?2004l[?2004h> time.sleep(1.5)
+[?2004l[?2004h> p.send_signal(signal.SIGINT)
+[?2004l[?2004h> time.sleep(0.5)
+[?2004l[?2004h> p.send_signal(signal.SIGINT)
+[?2004l[?2004h> out, _ = p.communicate(timeout=15)
+[?2004l[?2004h> print("exit:", p.returncode)
+[?2004l[?2004h> print("markers:", sorted(set(open(marker).read().split())) if os.path.exists(marker) else [])
+[?2004l[?2004h> print("tail of output:")
+[?2004l[?2004h> print(out[-1500:] if out else "")
+[?2004l[?2004h> EOF
+[?2004lexit: -2
+markers: ['cleanup_0', 'cleanup_1']
+tail of output:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/base_events.py", line 725, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/tmp/t/sigint_async.py", line 15, in main
+    await run_tasks(tasks, 2)
+  File "/app/run.py", line 77, in run_tasks
+    await asyncio.gather(*children)
+  File "/app/run.py", line 38, in _run_one
+    async with sem:
+               ^^^
+  File "/usr/local/lib/python3.13/asyncio/locks.py", line 14, in __aenter__
+    await self.acquire()
+  File "/usr/local/lib/python3.13/asyncio/locks.py", line 407, in acquire
+    await fut
+asyncio.exceptions.CancelledError
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/tmp/t/sigint_async.py", line 17, in <module>
+    asyncio.run(main())
+    ~~~~~~~~~~~^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 195, in run
+    return runner.run(main)
+           ~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 123, in run
+    raise KeyboardInterrupt()
+KeyboardInterrupt
+
+[?2004hroot@ef8d5f20da59:/app# rm -rf /app/__pycache__ && ls -la /app && cat /app/run.py
+[?2004ltotal 12
+drwxr-xr-x 1 root root 4096 Nov 27 15:50 .
+drwxr-xr-x 1 root root 4096 Nov 27 15:21 ..
+-rw-r--r-- 1 root root 3621 Nov 27 15:46 run.py
+"""Run async jobs with bounded concurrency, cleaning up on interrupt.
+
+Usage:
+    from run import run_tasks
+
+    async def main():
+        await run_tasks([task_a, task_b, task_c], max_concurrent=2)
+
+    asyncio.run(main())
+
+Each task is a zero-argument callable returning an awaitable
+(an async function, or a plain function returning an awaitable).
+At most `max_concurrent` tasks run at the same time.
+
+Keyboard interrupt (Ctrl+C) cancels the run; in-flight tasks are
+cancelled and awaited so their cleanup code (finally blocks, async
+context managers) still runs before this function raises.
+"""
+
+import asyncio
+import signal
+import threading
+from collections.abc import Awaitable, Callable
+
+
+async def run_tasks(
+    tasks: list[Callable[[], Awaitable[None]]],
+    max_concurrent: int,
+) -> None:
+    if not isinstance(max_concurrent, int) or max_concurrent < 1:
+        raise ValueError("max_concurrent must be a positive integer")
+
+    loop = asyncio.get_running_loop()
+
+    sem = asyncio.Semaphore(max_concurrent)
+
+    async def _run_one(factory: Callable[[], Awaitable[None]]) -> None:
+        async with sem:
+            await factory()
+
+    children: list[asyncio.Task] = []
+    outer_task = asyncio.current_task(loop)
+
+    # Best-effort SIGINT handling for callers that do not use
+    # asyncio.run (e.g. a raw event loop). When a custom/known
+    # handler is already installed (e.g. asyncio.run), leave it alone.
+    prev_handler = None
+    interrupt_count = 0
+
+    def _on_sigint(signum, frame):
+        # Mirrors asyncio.run's own handler: first Ctrl+C cancels the
+        # run, a second one propagates KeyboardInterrupt.
+        nonlocal interrupt_count
+        interrupt_count += 1
+        if interrupt_count == 1 and not outer_task.done():
+            outer_task.cancel()
+            # Wake up the loop if it is blocked in select() with a long timeout.
+            loop.call_soon_threadsafe(lambda: None)
+            return
+        raise KeyboardInterrupt()
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            current_handler = signal.getsignal(signal.SIGINT)
+            if current_handler is signal.default_int_handler:
+                prev_handler = current_handler
+                signal.signal(signal.SIGINT, _on_sigint)
+    except (ValueError, OSError):
+        # Signals unavailable (non-main thread, embedded interpreter).
+        prev_handler = None
+
+    try:
+        for factory in tasks:
+            children.append(asyncio.ensure_future(_run_one(factory)))
+
+        try:
+            await asyncio.gather(*children)
+        except BaseException:
+            # One or more tasks failed/were cancelled. Remaining tasks
+            # whose bodies never started must be cancelled so their
+            # cleanup code (finally/async-with) runs. Children that were
+            # already cancelled (e.g. by an outer cancellation) must NOT be
+            # re-cancelled -- cancelling them again would throw
+            # CancelledError into their cleanup code and stop it early.
+            for child in children:
+                if child.done() or child.cancelling() > 0:
+                    continue
+                child.cancel()
+            if children:
+                # return_exceptions=True so cleanup errors don't mask the
+                # original exception/cancellation.
+                await asyncio.gather(*children, return_exceptions=True)
+            raise
+    finally:
+        if (
+            prev_handler is not None
+            and signal.getsignal(signal.SIGINT) is _on_sigint
+        ):
+            signal.signal(signal.SIGINT, prev_handler)
+[?2004hroot@ef8d5f20da59:/app# python3 /tmp/t/test_run_tasks.py && python3 /tmp/t/test_async_cleanup.py && python3 /tmp/t/driver2.py 2>&1 | tail -40 && python3 /tmp/t/driver_async.py
+[?2004lnormal: PASS
+concurrency_limit: PASS
+direct_cancel_cleanup: PASS
+exception_cancel_cleanup: PASS
+empty: PASS
+bad_max_concurrent: PASS
+direct cancel, async cleanup: PASS
+asyncio.exceptions.CancelledError
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/tmp/t/sigint_script_asyncio.py", line 17, in <module>
+    asyncio.run(main())
+    ~~~~~~~~~~~^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 195, in run
+    return runner.run(main)
+           ~~~~~~~~~~^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/runners.py", line 123, in run
+    raise KeyboardInterrupt()
+KeyboardInterrupt
+
+  markers: ['cleanup_0', 'cleanup_1', 'cleanup_2']
+== /tmp/t/sigint_script_raw.py
+  exit code: 1
+  output:
+Traceback (most recent call last):
+  File "/tmp/t/sigint_script_raw.py", line 20, in <module>
+    loop.run_until_complete(main())
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+  File "/usr/local/lib/python3.13/asyncio/base_events.py", line 725, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/tmp/t/sigint_script_raw.py", line 15, in main
+    await run_tasks(tasks, 3)
+  File "/app/run.py", line 77, in run_tasks
+    await asyncio.gather(*children)
+  File "/app/run.py", line 39, in _run_one
+    await factory()
+  File "/tmp/t/sigint_script_raw.py", line 8, in job
+    await asyncio.sleep(60)
+  File "/usr/local/lib/python3.13/asyncio/tasks.py", line 718, in sleep
+    return await future
+           ^^^^^^^^^^^^
+asyncio.exceptions.CancelledError
+
+  markers: ['cleanup_0', 'cleanup_1', 'cleanup_2']
+exit: -2
+markers: ['cleanup_0', 'cleanup_1']
+[?2004hroot@ef8d5f20da59:/app# 
