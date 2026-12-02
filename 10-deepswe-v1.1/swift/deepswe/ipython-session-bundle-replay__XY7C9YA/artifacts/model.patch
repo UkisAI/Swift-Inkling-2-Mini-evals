@@ -1,0 +1,818 @@
+diff --git a/IPython/core/interactiveshell.py b/IPython/core/interactiveshell.py
+index 9f7c7254d..f21c94eb2 100644
+--- a/IPython/core/interactiveshell.py
++++ b/IPython/core/interactiveshell.py
+@@ -692,6 +692,7 @@ def __init__(self, ipython_dir=None, profile_dir=None,
+         # `ipykernel.kernelapp`.
+         self.trio_runner = None
+         self.showing_traceback = False
++        self._session_bundle_recorder = None
+ 
+     @property
+     def user_ns(self):
+@@ -2431,7 +2432,7 @@ def init_magics(self):
+             m.ConfigMagics, m.DisplayMagics, m.ExecutionMagics,
+             m.ExtensionMagics, m.HistoryMagics, m.LoggingMagics,
+             m.NamespaceMagics, m.OSMagics, m.PackagingMagics,
+-            m.PylabMagics, m.ScriptMagics,
++            m.PylabMagics, m.ScriptMagics, m.SessionBundleMagics,
+         )
+         self.register_magics(m.AsyncMagics)
+ 
+@@ -2458,6 +2459,50 @@ def register_magic_function(self, func, magic_kind='line', magic_name=None):
+             func, magic_kind=magic_kind, magic_name=magic_name
+         )
+ 
++    #-------------------------------------------------------------------------
++    # Session bundle support
++    #-------------------------------------------------------------------------
++    def start_session_bundle(self, path, *, overwrite=False, redact=None):
++        """Start recording an IPython session to a bundle at ``path``.
++
++        Raises
++        ------
++        RuntimeError
++            If a recording is already active.
++        FileExistsError
++            If ``path`` exists and ``overwrite`` is False.
++        """
++        from IPython.core.sessionbundle import SessionBundleRecorder
++
++        existing = getattr(self, '_session_bundle_recorder', None)
++        if existing is not None and existing.active:
++            raise RuntimeError("a session bundle recording is already active")
++        recorder = SessionBundleRecorder(
++            self, path, overwrite=overwrite, redact=redact
++        )
++        recorder.start()
++        self._session_bundle_recorder = recorder
++        return str(recorder.path)
++
++    def stop_session_bundle(self):
++        """Stop the active recording and write the bundle.
++
++        Returns the bundle path.
++        """
++        recorder = getattr(self, '_session_bundle_recorder', None)
++        if recorder is None or not recorder.active:
++            raise RuntimeError("no session bundle recording is active")
++        path = recorder.stop()
++        self._session_bundle_recorder = None
++        return str(path)
++
++    def session_bundle_status(self):
++        """Return the current recording status as a dict."""
++        recorder = getattr(self, '_session_bundle_recorder', None)
++        if recorder is not None and recorder.active:
++            return {"recording": True, "path": str(recorder.path)}
++        return {"recording": False, "path": None}
++
+     def _find_with_lazy_load(self, /, type_, magic_name: str):
+         """
+         Try to find a magic potentially lazy-loading it.
+diff --git a/IPython/core/magics/__init__.py b/IPython/core/magics/__init__.py
+index a6c5f474c..6e4b50f5d 100644
+--- a/IPython/core/magics/__init__.py
++++ b/IPython/core/magics/__init__.py
+@@ -27,6 +27,7 @@
+ from .packaging import PackagingMagics
+ from .pylab import PylabMagics
+ from .script import ScriptMagics
++from .sessionbundle import SessionBundleMagics
+ 
+ #-----------------------------------------------------------------------------
+ # Magic implementation classes
+diff --git a/IPython/core/magics/sessionbundle.py b/IPython/core/magics/sessionbundle.py
+new file mode 100644
+index 000000000..0f29cfeac
+--- /dev/null
++++ b/IPython/core/magics/sessionbundle.py
+@@ -0,0 +1,56 @@
++"""Implementation of the session bundle magic.
++"""
++#-----------------------------------------------------------------------------
++#  Copyright (c) 2025 The IPython Development Team.
++#
++#  Distributed under the terms of the Modified BSD License.
++#
++#  The full license is in the file COPYING.txt, distributed with this software.
++#-----------------------------------------------------------------------------
++
++# Stdlib
++
++# Our own packages
++from IPython.core.error import UsageError
++from IPython.core.magic import Magics, magics_class, line_magic
++from IPython.core.magic_arguments import (argument, magic_arguments,
++                                          parse_argstring)
++
++#-----------------------------------------------------------------------------
++# Magic implementation classes
++#-----------------------------------------------------------------------------
++
++@magics_class
++class SessionBundleMagics(Magics):
++    """Record and replay IPython sessions as single files."""
++
++    @magic_arguments()
++    @argument('command', help='start | status | stop')
++    @argument('path', nargs='?', help='bundle path (required for start)')
++    @argument('--overwrite', action='store_true', default=False,
++              help='replace the bundle if it already exists')
++    @argument('--redact', action='append', default=None, metavar='PATTERN',
++              help='redact occurrences of PATTERN from the bundle (repeatable)')
++    @line_magic
++    def session_bundle(self, parameter_s=''):
++        """Record the current session to a single bundle file.
++
++        %session_bundle start <path> [--overwrite] [--redact PATTERN]...
++        %session_bundle status
++        %session_bundle stop
++        """
++        args = parse_argstring(self.session_bundle, parameter_s)
++        shell = self.shell
++        if args.command == 'start':
++            if not args.path:
++                raise UsageError('start requires a bundle path')
++            return shell.start_session_bundle(
++                args.path, overwrite=args.overwrite, redact=args.redact
++            )
++        if args.command == 'status':
++            return shell.session_bundle_status()
++        if args.command == 'stop':
++            return shell.stop_session_bundle()
++        raise UsageError(
++            f"unknown command {args.command!r}; expected start | status | stop"
++        )
+diff --git a/IPython/core/sessionbundle.py b/IPython/core/sessionbundle.py
+new file mode 100644
+index 000000000..894e58410
+--- /dev/null
++++ b/IPython/core/sessionbundle.py
+@@ -0,0 +1,547 @@
++"""Record an IPython session to a single ``.ipybundle`` file and replay it.
++
++A session bundle is a ZIP archive containing::
++
++    metadata.json   - bundle metadata (format, version, timestamps, ...)
++    events.jsonl    - one JSON object per recorded cell, in execution order
++
++The helpers in this module are intentionally side-effect free (apart from
++the recording context manager) so they can be imported and used directly.
++"""
++
++#-----------------------------------------------------------------------------
++#  Copyright (c) 2025 The IPython Development Team.
++#
++#  Distributed under the terms of the Modified BSD License.
++#
++#  The full license is in the file COPYING.txt, distributed with this software.
++#-----------------------------------------------------------------------------
++
++# Stdlib
++import io
++import json
++import platform
++import sys
++import tempfile
++import zipfile
++from contextlib import contextmanager
++from datetime import datetime, timezone
++from pathlib import Path
++
++# Our own packages
++from IPython.core.release import version as _ipython_version
++
++FORMAT = "ipython-session-bundle"
++FORMAT_VERSION = 1
++DEFAULT_REDACT_MARKER = "<redacted>"
++
++
++class SessionBundleValidationError(ValueError):
++    """Raised by :func:`validate_session_bundle` in strict mode.
++
++    Attributes
++    ----------
++    bundle_path : Path
++        The bundle that failed validation.
++    errors : list of str
++        Human-readable validation error strings.
++    """
++
++    def __init__(self, bundle_path, errors):
++        self.bundle_path = Path(bundle_path)
++        self.errors = list(errors)
++        super().__init__(
++            f"Invalid session bundle {self.bundle_path}: "
++            f"{len(self.errors)} error(s)"
++        )
++
++
++def _iso_now():
++    return datetime.now(timezone.utc).isoformat()
++
++
++def _redact_text(text, patterns):
++    if not text or not patterns:
++        return text
++    for pattern in patterns:
++        if pattern:
++            text = text.replace(pattern, DEFAULT_REDACT_MARKER)
++    return text
++
++
++def _redact_value(value, patterns):
++    if isinstance(value, str):
++        return _redact_text(value, patterns)
++    if isinstance(value, list):
++        return [_redact_value(item, patterns) for item in value]
++    if isinstance(value, dict):
++        return {key: _redact_value(item, patterns) for key, item in value.items()}
++    return value
++
++
++def _redact_event(event, patterns):
++    return _redact_value(event, patterns)
++
++
++def _json_default(obj):
++    return str(obj)
++
++
++#-----------------------------------------------------------------------------
++# Save / load
++#-----------------------------------------------------------------------------
++
++def save_session_bundle(path, meta, events, *, overwrite=False):
++    """Write ``metadata.json`` and ``events.jsonl`` into a bundle at ``path``.
++
++    Parameters
++    ----------
++    path : str or Path
++        Destination ``.ipybundle`` file.
++    meta : dict
++        Metadata for the bundle. Must contain at least ``format`` and
++        ``format_version``. If it contains a ``redactions`` list of strings,
++        those patterns are applied to the events before writing.
++    events : list of dict
++        Cell events, in execution order.
++    overwrite : bool
++        If False (default) and the target exists, raise ``FileExistsError``.
++
++    Returns
++    -------
++    Path
++        The final bundle path.
++    """
++    path = Path(path)
++    if path.exists() and not overwrite:
++        raise FileExistsError(path)
++    meta = dict(meta)
++    redactions = meta.get("redactions") or []
++    events = [_redact_event(event, redactions) for event in events]
++    meta["event_count"] = len(events)
++    parent = path.parent
++    parent.mkdir(parents=True, exist_ok=True)
++    with tempfile.TemporaryDirectory() as tmpdir:
++        tmp = Path(tmpdir)
++        metadata_path = tmp / "metadata.json"
++        events_path = tmp / "events.jsonl"
++        metadata_path.write_text(json.dumps(meta, indent=2, default=_json_default))
++        lines = [json.dumps(event, default=_json_default) for event in events]
++        events_path.write_text("\n".join(lines) + ("\n" if lines else ""))
++        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
++            zf.write(metadata_path, "metadata.json")
++            zf.write(events_path, "events.jsonl")
++    return path
++
++
++def load_session_bundle(path):
++    """Load a bundle without executing any code.
++
++    Returns
++    -------
++    (metadata, events)
++        ``metadata`` is the parsed ``metadata.json``; ``events`` is the list
++        of parsed ``events.jsonl`` lines.
++    """
++    path = Path(path)
++    with zipfile.ZipFile(path, "r") as zf:
++        metadata = json.loads(zf.read("metadata.json"))
++        raw = zf.read("events.jsonl").decode("utf-8")
++    events = [json.loads(line) for line in raw.splitlines() if line.strip()]
++    return metadata, events
++
++
++def _iso_parseable(value):
++    if not isinstance(value, str) or not value:
++        return False
++    try:
++        datetime.fromisoformat(value)
++    except ValueError:
++        try:
++            # Handle trailing 'Z' (ISO-8601) on older parsers
++            datetime.fromisoformat(value.replace("Z", "+00:00"))
++        except ValueError:
++            return False
++    return True
++
++
++def validate_session_bundle(path, *, strict=True):
++    """Validate the bundle at ``path``.
++
++    Returns the list of human-readable error strings. When ``strict`` is True
++    and any errors are found, raises :class:`SessionBundleValidationError`
++    with the same list.
++    """
++    path = Path(path)
++    errors = []
++    try:
++        with zipfile.ZipFile(path, "r") as zf:
++            names = zf.namelist()
++            if "metadata.json" not in names:
++                errors.append("metadata.json is missing from the bundle")
++            if "events.jsonl" not in names:
++                errors.append("events.jsonl is missing from the bundle")
++            metadata = None
++            raw_events = None
++            if "metadata.json" in names:
++                try:
++                    metadata = json.loads(zf.read("metadata.json"))
++                except Exception as exc:
++                    errors.append(f"metadata.json is not valid JSON: {exc}")
++                    metadata = None
++            if "events.jsonl" in names:
++                try:
++                    raw_events = zf.read("events.jsonl").decode("utf-8")
++                except Exception as exc:
++                    errors.append(f"events.jsonl is not readable: {exc}")
++                    raw_events = None
++    except Exception as exc:
++        errors.append(f"cannot open bundle: {exc}")
++        if strict:
++            raise SessionBundleValidationError(path, errors)
++        return errors
++
++    if metadata is not None:
++        if not isinstance(metadata, dict):
++            errors.append("metadata.json must contain a JSON object")
++            metadata = None
++    if metadata is not None:
++        if metadata.get("format") != FORMAT:
++            errors.append(
++                f"metadata.format must be {FORMAT!r}, got {metadata.get('format')!r}"
++            )
++        format_version = metadata.get("format_version")
++        if not isinstance(format_version, int) or isinstance(format_version, bool):
++            errors.append("metadata.format_version must be an integer")
++        elif format_version < 1:
++            errors.append("metadata.format_version must be >= 1")
++        if not _iso_parseable(metadata.get("created_at")):
++            errors.append("metadata.created_at must be an ISO-8601 string")
++        if not isinstance(metadata.get("ipython_version"), str):
++            errors.append("metadata.ipython_version must be a string")
++        if not isinstance(metadata.get("python_version"), str):
++            errors.append("metadata.python_version must be a string")
++        if not isinstance(metadata.get("platform"), str):
++            errors.append("metadata.platform must be a string")
++        redactions = metadata.get("redactions")
++        if not isinstance(redactions, list) or any(
++            not isinstance(item, str) for item in redactions
++        ):
++            errors.append("metadata.redactions must be a list of strings")
++        event_count = metadata.get("event_count")
++        if event_count is not None and (
++            not isinstance(event_count, int) or isinstance(event_count, bool)
++        ):
++            errors.append("metadata.event_count must be an integer")
++
++    events = []
++    if raw_events is not None:
++        for line_no, line in enumerate(raw_events.splitlines(), start=1):
++            if not line.strip():
++                continue
++            try:
++                event = json.loads(line)
++            except Exception as exc:
++                errors.append(f"events.jsonl line {line_no} is not valid JSON: {exc}")
++                continue
++            if not isinstance(event, dict):
++                errors.append(f"events.jsonl line {line_no} must be a JSON object")
++                continue
++            events.append(event)
++
++    for index, event in enumerate(events, start=1):
++        prefix = f"event #{index}"
++        if event.get("type") != "cell":
++            errors.append(f"{prefix}: type must be 'cell'")
++        seq = event.get("seq")
++        if not isinstance(seq, int) or isinstance(seq, bool):
++            errors.append(f"{prefix}: seq must be an integer")
++        elif seq != index:
++            errors.append(f"{prefix}: seq must be {index} (contiguous, starting at 1)")
++        if not _iso_parseable(event.get("recorded_at")):
++            errors.append(f"{prefix}: recorded_at must be an ISO-8601 string")
++        execution_count = event.get("execution_count")
++        if execution_count is not None and (
++            not isinstance(execution_count, int) or isinstance(execution_count, bool)
++        ):
++            errors.append(f"{prefix}: execution_count must be an integer or null")
++        if not isinstance(event.get("code"), str):
++            errors.append(f"{prefix}: code must be a string")
++        if not isinstance(event.get("success"), bool):
++            errors.append(f"{prefix}: success must be a boolean")
++        if not isinstance(event.get("stdout"), str):
++            errors.append(f"{prefix}: stdout must be a string")
++        if not isinstance(event.get("stderr"), str):
++            errors.append(f"{prefix}: stderr must be a string")
++        execute_result = event.get("execute_result")
++        if not isinstance(execute_result, dict):
++            errors.append(f"{prefix}: execute_result must be an object")
++        elif execute_result and not isinstance(execute_result.get("text/plain"), str):
++            errors.append(
++                f"{prefix}: execute_result must include text/plain as a string"
++            )
++        if event.get("success") is False:
++            err = event.get("error")
++            if not isinstance(err, dict):
++                errors.append(f"{prefix}: failed event must include an error object")
++            else:
++                if not isinstance(err.get("ename"), str):
++                    errors.append(f"{prefix}: error.ename must be a string")
++                if not isinstance(err.get("evalue"), str):
++                    errors.append(f"{prefix}: error.evalue must be a string")
++                traceback = err.get("traceback")
++                if (
++                    not isinstance(traceback, list)
++                    or not traceback
++                    or any(not isinstance(line, str) for line in traceback)
++                ):
++                    errors.append(
++                        f"{prefix}: error.traceback must be a non-empty list of strings"
++                    )
++
++    if metadata is not None:
++        event_count = metadata.get("event_count")
++        if isinstance(event_count, int) and not isinstance(event_count, bool):
++            if event_count != len(events):
++                errors.append(
++                    f"metadata.event_count is {event_count} but events.jsonl "
++                    f"contains {len(events)} event(s)"
++                )
++
++    if strict and errors:
++        raise SessionBundleValidationError(path, errors)
++    return errors
++
++
++#-----------------------------------------------------------------------------
++# Replay
++#-----------------------------------------------------------------------------
++
++def replay_session_bundle(shell, path, *, stop_on_error=True, store_history=True):
++    """Re-execute the recorded cells of the bundle at ``path`` in ``shell``.
++
++    Parameters
++    ----------
++    stop_on_error : bool
++        If True, raise the first cell failure; otherwise continue.
++    store_history : bool
++        If True, replayed cells are stored in history and
++        ``shell.execution_count`` advances once per replayed cell; if False,
++        no history is stored and ``execution_count`` is not advanced.
++
++    Returns
++    -------
++    list of ExecutionResult
++    """
++    metadata, events = load_session_bundle(path)
++    results = []
++    for event in events:
++        code = event.get("code", "") if isinstance(event, dict) else ""
++        result = shell.run_cell(code, store_history=store_history)
++        results.append(result)
++        if stop_on_error and not result.success:
++            result.raise_error()
++    return results
++
++
++#-----------------------------------------------------------------------------
++# Recording
++#-----------------------------------------------------------------------------
++
++class SessionBundleRecorder:
++    """Records an IPython session to a bundle file.
++
++    Usable directly (``recorder.start()`` ... ``recorder.stop()``) or through
++    the :func:`session_bundle_recorder` context manager.
++    """
++
++    def __init__(self, shell, path, *, overwrite=False, redact=None):
++        self.shell = shell
++        self.path = Path(path)
++        self.overwrite = overwrite
++        self.redact = list(redact) if redact else []
++        self.events = []
++        self.seq = 0
++        self.created_at = None
++        self._active = False
++        self._orig_run_cell = None
++
++    @property
++    def active(self):
++        return self._active
++
++    def start(self):
++        if self._active:
++            raise RuntimeError("a session bundle recording is already active")
++        if self.path.exists() and not self.overwrite:
++            raise FileExistsError(self.path)
++        self.events = []
++        self.seq = 0
++        self.created_at = _iso_now()
++        shell = self.shell
++        self._orig_run_cell = shell.run_cell
++        shell.run_cell = self._wrapped_run_cell
++        self._orig_showtraceback = shell._showtraceback
++        orig_showtraceback = self._orig_showtraceback
++
++        def wrapped_showtraceback(etype, evalue, stb):
++            shell.showing_traceback = True
++            try:
++                return orig_showtraceback(etype, evalue, stb)
++            finally:
++                shell.showing_traceback = False
++
++        shell._showtraceback = wrapped_showtraceback
++        self._active = True
++        return self
++
++    def _wrapped_run_cell(self, raw_cell, *args, **kwargs):
++        shell = self.shell
++        out_buf = io.StringIO()
++        err_buf = io.StringIO()
++        orig_out_write = sys.stdout.write
++        orig_err_write = sys.stderr.write
++
++        def out_write(data, *a, **k):
++            orig_out_write(data, *a, **k)
++            if shell.displayhook.is_active or shell.showing_traceback:
++                return
++            if data:
++                out_buf.write(data)
++
++        def err_write(data, *a, **k):
++            orig_err_write(data, *a, **k)
++            if shell.displayhook.is_active or shell.showing_traceback:
++                return
++            if data:
++                err_buf.write(data)
++
++        sys.stdout.write = out_write
++        sys.stderr.write = err_write
++        try:
++            result = self._orig_run_cell(raw_cell, *args, **kwargs)
++        finally:
++            sys.stdout.write = orig_out_write
++            sys.stderr.write = orig_err_write
++        try:
++            event = self._build_event(result, out_buf.getvalue(), err_buf.getvalue())
++            if event is not None:
++                self.events.append(event)
++        except Exception:
++            # Never let recording break cell execution
++            pass
++        return result
++
++    def _build_event(self, result, stdout, stderr):
++        if result is None:
++            return None
++        info = result.info
++        raw_cell = info.raw_cell if info is not None else ""
++        execution_count = result.execution_count
++        execute_result = {}
++        if result.result is not None:
++            try:
++                format_dict, _ = self.shell.display_formatter.format(result.result)
++                if isinstance(format_dict, dict):
++                    execute_result = {
++                        key: value for key, value in format_dict.items()
++                        if value is not None
++                    }
++            except Exception:
++                execute_result = {}
++        success = bool(result.success)
++        event = {
++            "type": "cell",
++            "seq": self.seq + 1,
++            "recorded_at": _iso_now(),
++            "execution_count": execution_count,
++            "code": raw_cell,
++            "success": success,
++            "stdout": stdout,
++            "stderr": stderr,
++            "execute_result": execute_result,
++        }
++        if not success:
++            err = result.error_before_exec or result.error_in_exec
++            if err is not None:
++                event["error"] = self._format_error(err)
++        self.seq += 1
++        return _redact_event(event, self.redact)
++
++    def _format_error(self, err):
++        try:
++            info = self.shell._format_exception_for_storage(err)
++            if (
++                isinstance(info, dict)
++                and isinstance(info.get("ename"), str)
++                and isinstance(info.get("evalue"), str)
++                and isinstance(info.get("traceback"), list)
++                and info.get("traceback")
++            ):
++                return {
++                    "ename": info["ename"],
++                    "evalue": info["evalue"],
++                    "traceback": [str(line) for line in info["traceback"]],
++                }
++        except Exception:
++            pass
++        import traceback as _traceback
++
++        return {
++            "ename": type(err).__name__,
++            "evalue": str(err),
++            "traceback": _traceback.format_exception(
++                type(err), err, err.__traceback__
++            ),
++        }
++
++    def stop(self):
++        if not self._active:
++            raise RuntimeError("no session bundle recording is active")
++        self._active = False
++        try:
++            del self.shell.run_cell
++        except Exception:
++            pass
++        try:
++            self.shell._showtraceback = self._orig_showtraceback
++        except Exception:
++            pass
++        meta = {
++            "format": FORMAT,
++            "format_version": FORMAT_VERSION,
++            "created_at": self.created_at,
++            "ipython_version": _ipython_version,
++            "python_version": platform.python_version(),
++            "platform": platform.platform(),
++            "redactions": list(self.redact),
++            "event_count": len(self.events),
++        }
++        path = save_session_bundle(
++            self.path, meta, self.events, overwrite=self.overwrite
++        )
++        return path
++
++    def __enter__(self):
++        self.start()
++        return self
++
++    def __exit__(self, exc_type, exc_value, traceback):
++        self.stop()
++        return False
++
++
++@contextmanager
++def session_bundle_recorder(shell, path, *, overwrite=False, redact=None):
++    """Record a session bundle around a block of code.
++
++    Starts recording on enter and stops recording on exit, equivalent to
++    ``start_session_bundle`` / ``stop_session_bundle``.
++
++    Yields the active :class:`SessionBundleRecorder`.
++    """
++    shell.start_session_bundle(path, overwrite=overwrite, redact=redact)
++    try:
++        yield shell._session_bundle_recorder
++    finally:
++        shell.stop_session_bundle()
+diff --git a/tests/test_sessionbundle.py b/tests/test_sessionbundle.py
+new file mode 100644
+index 000000000..43bc57ec6
+--- /dev/null
++++ b/tests/test_sessionbundle.py
+@@ -0,0 +1,113 @@
++"""Tests for the session bundle feature."""
++import json
++import zipfile
++
++import pytest
++
++from IPython import get_ipython
++
++from IPython.core.sessionbundle import (
++    SessionBundleValidationError,
++    load_session_bundle,
++    replay_session_bundle,
++    save_session_bundle,
++    session_bundle_recorder,
++    validate_session_bundle,
++)
++
++
++@pytest.fixture
++def shell():
++    return get_ipython()
++
++
++def test_record_and_replay(shell, tmp_path):
++    path = tmp_path / "test.ipybundle"
++    shell.start_session_bundle(path)
++    shell.run_cell("a = 1\nprint('one')")
++    shell.run_cell("b = 2\nraise ValueError('boom')")
++    shell.stop_session_bundle()
++
++    meta, events = load_session_bundle(path)
++    assert meta["format"] == "ipython-session-bundle"
++    assert meta["format_version"] >= 1
++    assert meta["event_count"] == 2
++    assert [e["seq"] for e in events] == [1, 2]
++    assert events[0]["stdout"] == "one\n"
++    assert events[0]["execute_result"] == {}
++    assert events[1]["success"] is False
++    assert events[1]["error"]["ename"] == "ValueError"
++    assert isinstance(events[1]["error"]["traceback"], list)
++    assert len(events[1]["error"]["traceback"]) > 0
++
++    before = shell.execution_count
++    with pytest.raises(ValueError):
++        replay_session_bundle(shell, path)
++    assert shell.execution_count - before == 2
++
++
++def test_start_overwrite(shell, tmp_path):
++    path = tmp_path / "test.ipybundle"
++    shell.start_session_bundle(path)
++    shell.stop_session_bundle()
++    with pytest.raises(FileExistsError):
++        shell.start_session_bundle(path)
++    shell.start_session_bundle(path, overwrite=True)
++    assert shell.session_bundle_status()["recording"] is True
++    shell.stop_session_bundle()
++
++
++def test_active_recording_raises(shell, tmp_path):
++    shell.start_session_bundle(tmp_path / "a.ipybundle")
++    with pytest.raises(RuntimeError):
++        shell.start_session_bundle(tmp_path / "b.ipybundle")
++    shell.stop_session_bundle()
++
++
++def test_redaction(shell, tmp_path):
++    path = tmp_path / "test.ipybundle"
++    shell.start_session_bundle(path, redact=["secret-token"])
++    shell.run_cell("print('secret-token')")
++    shell.stop_session_bundle()
++    with zipfile.ZipFile(path) as zf:
++        raw = zf.read("events.jsonl").decode()
++    assert "secret-token" not in raw
++    assert "<redacted>" in raw
++
++
++def test_save_overwrite_false_raises(tmp_path):
++    path = tmp_path / "test.ipybundle"
++    meta = {
++        "format": "ipython-session-bundle",
++        "format_version": 1,
++        "created_at": "2026-01-01T00:00:00+00:00",
++        "ipython_version": "9",
++        "python_version": "3.12",
++        "platform": "linux",
++        "redactions": [],
++    }
++    save_session_bundle(path, meta, [])
++    with pytest.raises(FileExistsError):
++        save_session_bundle(path, meta, [])
++
++
++def test_validate_strict(tmp_path):
++    path = tmp_path / "test.ipybundle"
++    with zipfile.ZipFile(path, "w") as zf:
++        zf.writestr("metadata.json", json.dumps({"format": "wrong"}))
++        zf.writestr("events.jsonl", "")
++    errors = validate_session_bundle(path, strict=False)
++    assert errors
++    with pytest.raises(SessionBundleValidationError) as exc_info:
++        validate_session_bundle(path)
++    assert exc_info.value.bundle_path == path
++    assert exc_info.value.errors == errors
++
++
++def test_context_manager(shell, tmp_path):
++    path = tmp_path / "test.ipybundle"
++    with session_bundle_recorder(shell, path) as recorder:
++        shell.run_cell("x = 1")
++        assert shell.session_bundle_status()["recording"] is True
++    assert shell.session_bundle_status()["recording"] is False
++    assert path.exists()

@@ -1,0 +1,763 @@
+diff --git a/kombu/entity.py b/kombu/entity.py
+index a6a9606a..cad169a2 100644
+--- a/kombu/entity.py
++++ b/kombu/entity.py
+@@ -401,6 +401,8 @@ class Queue(MaybeChannelBound):
+         max_length (int): See :attr:`max_length`.
+         max_length_bytes (int): See :attr:`max_length_bytes`.
+         max_priority (int): See :attr:`max_priority`.
++        dead_letter_exchange (str): See :attr:`dead_letter_exchange`.
++        dead_letter_routing_key (str): See :attr:`dead_letter_routing_key`.
+ 
+     Attributes
+     ----------
+@@ -514,6 +516,20 @@ class Queue(MaybeChannelBound):
+ 
+             **RabbitMQ extension**: Only available when using RabbitMQ.
+ 
++        dead_letter_exchange (str): Name of the dead letter exchange used
++            when messages are dead-lettered from this queue.
++
++            Can also be set via the ``x-dead-letter-exchange``
++            queue argument.
++
++        dead_letter_routing_key (str): Routing key used when dead-lettering
++            messages to the dead letter exchange.
++
++            Defaults to the queue's own routing key.
++
++            Can also be set via the ``x-dead-letter-routing-key``
++            queue argument.
++
+         queue_arguments (Dict): Additional arguments used when declaring
+             the queue.  Can be used to to set the arguments value
+             for RabbitMQ/AMQP's ``queue.declare``.
+@@ -569,7 +585,9 @@ class Queue(MaybeChannelBound):
+         ('message_ttl', float),
+         ('max_length', int),
+         ('max_length_bytes', int),
+-        ('max_priority', int)
++        ('max_priority', int),
++        ('dead_letter_exchange', None),
++        ('dead_letter_routing_key', None)
+     )
+ 
+     def __init__(self, name='', exchange=None, routing_key='',
+@@ -651,6 +669,8 @@ class Queue(MaybeChannelBound):
+             max_length=self.max_length,
+             max_length_bytes=self.max_length_bytes,
+             max_priority=self.max_priority,
++            dead_letter_exchange=self.dead_letter_exchange,
++            dead_letter_routing_key=self.dead_letter_routing_key,
+         )
+         ret = channel.queue_declare(
+             queue=self.name,
+@@ -667,6 +687,77 @@ class Queue(MaybeChannelBound):
+             self.on_declared(*ret)
+         return ret
+ 
++    @property
++    def has_dead_letter_exchange(self):
++        """Return True if a dead letter exchange is configured.
++
++        The dead letter exchange can be set via the
++        ``dead_letter_exchange`` attribute or the ``x-dead-letter-exchange``
++        queue argument.
++        """
++        return bool(self.effective_dead_letter_exchange)
++
++    @property
++    def effective_dead_letter_exchange(self):
++        """Get the effective dead letter exchange name.
++
++        The ``dead_letter_exchange`` attribute takes precedence over the
++        ``x-dead-letter-exchange`` queue argument.
++        """
++        return (
++            self.dead_letter_exchange or
++            (self.queue_arguments or {}).get('x-dead-letter-exchange') or
++            None
++        )
++
++    @property
++    def effective_dead_letter_routing_key(self):
++        """Get the effective dead letter routing key.
++
++        Falls back to the queue's own routing key.
++        """
++        return (
++            self.dead_letter_routing_key or
++            (self.queue_arguments or {}).get('x-dead-letter-routing-key') or
++            self.routing_key
++        )
++
++    @property
++    def effective_message_ttl(self):
++        """Get the effective message TTL in seconds, or None if unset.
++
++        The ``message_ttl`` attribute is used as-is (seconds), while a
++        ``x-message-ttl`` queue argument is converted from milliseconds.
++        """
++        if self.message_ttl is not None:
++            return self.message_ttl
++        value = (self.queue_arguments or {}).get('x-message-ttl')
++        if value is None:
++            return None
++        try:
++            return float(value) / 1000.0
++        except (TypeError, ValueError):
++            return None
++
++    @classmethod
++    def with_dead_letter(cls, name, dead_letter_exchange,
++                         dead_letter_routing_key=None, **kwargs):
++        """Create a new queue with dead letter configuration.
++
++        Arguments:
++        ---------
++            name (str): Name of the queue.
++            dead_letter_exchange (str): Name of the dead letter exchange.
++            dead_letter_routing_key (str): Routing key for dead letters.
++                Defaults to None (falls back to the queue's routing key).
++            **kwargs: Additional queue attributes (e.g. exchange,
++                routing_key, queue_arguments).
++        """
++        kwargs['dead_letter_exchange'] = dead_letter_exchange
++        if dead_letter_routing_key is not None:
++            kwargs['dead_letter_routing_key'] = dead_letter_routing_key
++        return cls(name, **kwargs)
++
+     def queue_bind(self, nowait=False, channel=None):
+         """Create the queue binding on the server."""
+         return self.bind_to(self.exchange, self.routing_key,
+@@ -875,7 +966,9 @@ class Queue(MaybeChannelBound):
+                      queue_arguments=q_arguments,
+                      binding_arguments=b_arguments,
+                      consumer_arguments=c_arguments,
+-                     bindings=bindings)
++                     bindings=bindings,
++                     dead_letter_exchange=options.get('dead_letter_exchange'),
++                     dead_letter_routing_key=options.get('dead_letter_routing_key'))
+ 
+     def as_dict(self, recurse=False):
+         res = super().as_dict(recurse)
+diff --git a/kombu/transport/memory.py b/kombu/transport/memory.py
+index 9bfaff8d..6f811ed9 100644
+--- a/kombu/transport/memory.py
++++ b/kombu/transport/memory.py
+@@ -84,6 +84,15 @@ class Channel(virtual.Channel):
+     def after_reply_message_received(self, queue):
+         pass
+ 
++    def expire_messages(self, queue):
++        """Scan `queue` and dead-letter all expired messages.
++
++        Returns
++        -------
++            int: the number of messages that were expired.
++        """
++        return self.drain_expired(queue)
++
+ 
+ class Transport(virtual.Transport):
+     """In-memory Transport."""
+diff --git a/kombu/transport/virtual/base.py b/kombu/transport/virtual/base.py
+index 4c3ede51..a7530ac3 100644
+--- a/kombu/transport/virtual/base.py
++++ b/kombu/transport/virtual/base.py
+@@ -14,7 +14,7 @@ from collections import OrderedDict, defaultdict, namedtuple
+ from itertools import count
+ from multiprocessing.util import Finalize
+ from queue import Empty
+-from time import monotonic, sleep
++from time import monotonic, sleep, time
+ from typing import TYPE_CHECKING
+ 
+ from amqp.protocol import queue_declare_ok_t
+@@ -23,6 +23,7 @@ from kombu.exceptions import ChannelError, ResourceError
+ from kombu.log import get_logger
+ from kombu.transport import base
+ from kombu.utils.div import emergency_dump_state
++from kombu.utils.time import maybe_s_to_ms
+ from kombu.utils.encoding import bytes_to_str, str_to_bytes
+ from kombu.utils.scheduling import FairCycle
+ from kombu.utils.uuid import uuid
+@@ -53,6 +54,45 @@ RESTORE_PANIC_FMT = 'UNABLE TO RESTORE {0} MESSAGES: {1}'
+ 
+ logger = get_logger(__name__)
+ 
++
++def _ms_to_seconds(value):
++    return float(value) / 1000.0
++
++
++#: Mapping of ``x-*`` queue arguments to (short name, converter) pairs.
++_QUEUE_PROPERTY_ARGUMENTS = {
++    'x-dead-letter-exchange': ('dead_letter_exchange', None),
++    'x-dead-letter-routing-key': ('dead_letter_routing_key', None),
++    'x-message-ttl': ('message_ttl', _ms_to_seconds),
++    'x-max-length': ('max_length', int),
++    'x-max-length-bytes': ('max_length_bytes', int),
++    'x-expires': ('expires', _ms_to_seconds),
++    'x-max-priority': ('max_priority', int),
++}
++
++#: Mapping of short property names to (``x-*`` argument, converter) pairs.
++_QUEUE_PROPERTY_ARGUMENTS_REVERSE = {
++    'dead_letter_exchange': ('x-dead-letter-exchange', None),
++    'dead_letter_routing_key': ('x-dead-letter-routing-key', None),
++    'message_ttl': ('x-message-ttl', maybe_s_to_ms),
++    'max_length': ('x-max-length', int),
++    'max_length_bytes': ('x-max-length-bytes', int),
++    'expires': ('x-expires', maybe_s_to_ms),
++    'max_priority': ('x-max-priority', int),
++}
++
++#: Mapping of short property names to (``x-*`` argument, converter) pairs
++#: used by :meth:`Channel.prepare_queue_arguments`.
++_QUEUE_ARGUMENT_KEYWORDS = {
++    'dead_letter_exchange': ('x-dead-letter-exchange', None),
++    'dead_letter_routing_key': ('x-dead-letter-routing-key', None),
++    'message_ttl': ('x-message-ttl', maybe_s_to_ms),
++    'max_length': ('x-max-length', int),
++    'max_length_bytes': ('x-max-length-bytes', int),
++    'expires': ('x-expires', maybe_s_to_ms),
++    'max_priority': ('x-max-priority', int),
++}
++
+ #: Key format used for queue argument lookups in BrokerState.bindings.
+ binding_key_t = namedtuple('binding_key_t', (
+     'queue', 'exchange', 'routing_key',
+@@ -111,15 +151,34 @@ class BrokerState:
+     #:     }
+     queue_index = None
+ 
++    #: Mapping of queue name to its parsed queue properties.
++    #: The properties are stored using short (non-``x-``) names, e.g.
++    #: ``{'message_ttl': 60.0, 'max_length': 100}``.
++    queue_properties = None
++
+     def __init__(self, exchanges=None):
+         self.exchanges = {} if exchanges is None else exchanges
+         self.bindings = {}
+         self.queue_index = defaultdict(set)
++        self.queue_properties = {}
+ 
+     def clear(self):
+         self.exchanges.clear()
+         self.bindings.clear()
+         self.queue_index.clear()
++        self.queue_properties.clear()
++
++    def queue_properties_set(self, queue, **props):
++        """Store queue properties, replacing any previously stored value."""
++        self.queue_properties[queue] = dict(props)
++
++    def queue_properties_get(self, queue):
++        """Return the properties stored for `queue` (empty dict if unset)."""
++        return dict(self.queue_properties.get(queue) or {})
++
++    def queue_properties_delete(self, queue):
++        """Delete the properties stored for `queue`."""
++        self.queue_properties.pop(queue, None)
+ 
+     def has_binding(self, queue, exchange, routing_key):
+         return (queue, exchange, routing_key) in self.bindings
+@@ -145,6 +204,7 @@ class BrokerState:
+             pass
+         else:
+             [self.bindings.pop(binding, None) for binding in bindings]
++        self.queue_properties_delete(queue)
+ 
+     def queue_bindings(self, queue):
+         return (
+@@ -248,8 +308,53 @@ class QoS:
+         """Remove from transactional state and requeue message."""
+         if requeue:
+             self.channel._restore_at_beginning(self._delivered[delivery_tag])
++        else:
++            message = self._delivered.get(delivery_tag)
++            if message is not None:
++                try:
++                    queue = self._origin_queue_of(message)
++                    self.channel.dead_letter(message, queue, 'rejected')
++                except Exception:
++                    pass
+         self._quick_ack(delivery_tag)
+ 
++    def redelivery_count(self, delivery_tag):
++        """Get the total number of times the message was redelivered.
++
++        This is the sum of all ``x-death`` counts on the message.
++
++        Returns
++        -------
++            int: total redelivery count (0 if unknown).
++        """
++        message = self._delivered.get(delivery_tag)
++        if message is None:
++            return 0
++        headers = self._headers_of(message)
++        x_death = headers.get('x-death') or []
++        total = 0
++        for entry in x_death:
++            if isinstance(entry, dict):
++                try:
++                    total += int(entry.get('count', 0) or 0)
++                except (TypeError, ValueError):
++                    pass
++        return total
++
++    @staticmethod
++    def _origin_queue_of(message):
++        if isinstance(message, dict):
++            info = (message.get('properties') or {}).get('delivery_info') or {}
++            return info.get('queue')
++        info = getattr(message, 'delivery_info', None) or {}
++        return info.get('queue')
++
++    @staticmethod
++    def _headers_of(message):
++        if isinstance(message, dict):
++            return message.get('headers') or {}
++        return getattr(message, 'headers', None) or {}
++
+     def restore_unacked(self):
+         """Restore all unacknowledged messages."""
+         self._flush()
+@@ -457,8 +562,13 @@ class Channel(AbstractChannel, base.StdChannel):
+     #: Set by ``transport_options['deadletter_queue']``.
+     deadletter_queue = None
+ 
++    #: Maximum number of dead-letter hops a message may traverse before it
++    #: is discarded.  Set by ``transport_options['dead_letter_max_hops']``.
++    dead_letter_max_hops = None
++
+     # List of options to transfer from :attr:`transport_options`.
+-    from_transport_options = ('body_encoding', 'deadletter_queue')
++    from_transport_options = ('body_encoding', 'deadletter_queue',
++                             'dead_letter_max_hops')
+ 
+     # Priority defaults
+     default_priority = 0
+@@ -535,8 +645,336 @@ class Channel(AbstractChannel, base.StdChannel):
+             )
+         else:
+             self._new_queue(queue, **kwargs)
++            if not passive:
++                self.state.queue_properties_set(
++                    queue, **self._parse_queue_properties(kwargs.get('arguments')))
+         return queue_declare_ok_t(queue, self._size(queue), 0)
+ 
++    def get_queue_properties(self, queue):
++        """Return the stored queue properties for `queue` (empty dict if unset)."""
++        return self.state.queue_properties_get(queue)
++
++    def queue_properties_for_declare(self, queue):
++        """Reconstruct the ``x-*`` arguments from stored queue properties."""
++        return self._queue_properties_for_declare(
++            self.state.queue_properties_get(queue))
++
++    def _parse_queue_properties(self, arguments):
++        """Parse ``x-*`` arguments into short property names."""
++        props = {}
++        for arg, value in (arguments or {}).items():
++            spec = _QUEUE_PROPERTY_ARGUMENTS.get(arg)
++            if spec is None or value is None:
++                continue
++            name, convert = spec
++            try:
++                props[name] = convert(value) if convert else value
++            except (TypeError, ValueError):
++                pass
++        return props
++
++    @staticmethod
++    def _queue_properties_for_declare(properties):
++        """Convert short property names back to ``x-*`` arguments."""
++        result = {}
++        for name, value in (properties or {}).items():
++            if value is None:
++                continue
++            spec = _QUEUE_PROPERTY_ARGUMENTS_REVERSE.get(name)
++            if spec is None:
++                continue
++            arg, convert = spec
++            try:
++                result[arg] = convert(value) if convert else value
++            except (TypeError, ValueError):
++                pass
++        return result
++
++    def prepare_queue_arguments(self, arguments, **kwargs):
++        """Convert short property keyword arguments to ``x-*`` arguments.
++
++        Keyword Arguments:
++            dead_letter_exchange (str): Dead letter exchange name.
++                Converted to ``x-dead-letter-exchange``.
++            dead_letter_routing_key (str): Dead letter routing key.
++                Converted to ``x-dead-letter-routing-key``.
++            message_ttl (float): Message TTL in seconds.
++                Converted to ``x-message-ttl`` in int milliseconds.
++            max_length (int): Max number of messages.
++                Converted to ``x-max-length``.
++            max_length_bytes (int): Max total message size in bytes.
++                Converted to ``x-max-length-bytes``.
++            expires (float): Queue expiry time in seconds.
++                Converted to ``x-expires`` in int milliseconds.
++            max_priority (int): Max priority.
++                Converted to ``x-max-priority``.
++        """
++        prepared = dict(arguments or {})
++        for key, value in kwargs.items():
++            if value is None:
++                continue
++            spec = _QUEUE_ARGUMENT_KEYWORDS.get(key)
++            if spec is None:
++                continue
++            arg, convert = spec
++            try:
++                prepared[arg] = convert(value) if convert else value
++            except (TypeError, ValueError):
++                pass
++        return prepared
++
++    def put(self, queue, message, **kwargs):
++        """Put `message` onto `queue`.
++
++        Applies per-queue enforcement:
++
++        * per-queue ``x-message-ttl`` (unless the message has its own
++          ``expiration`` property), and
++        * ``x-max-length`` eviction (evicted messages are dead-lettered
++          with reason ``"maxlen"``).
++        """
++        raw = message.serializable() if isinstance(message, self.Message) else message
++        if not isinstance(raw, dict):
++            # Not a dict-like message (e.g. a mock): store as-is.
++            return self._put(queue, raw, **kwargs)
++        message = self._prepare_for_queue(queue, raw)
++        properties = message.get('properties') or {}
++        stored = self.get_queue_properties(queue)
++
++        # Apply per-queue message TTL (unless per-message expiration set)
++        ttl = stored.get('message_ttl')
++        if ttl is not None and 'expiration' not in properties:
++            try:
++                ttl_s = float(ttl)
++            except (TypeError, ValueError):
++                ttl_s = None
++            if ttl_s is not None:
++                properties['x-expires-at'] = time() + ttl_s
++
++        # Enforce x-max-length (evicting the oldest messages)
++        max_length = stored.get('max_length')
++        if max_length is not None:
++            try:
++                max_length = int(max_length)
++            except (TypeError, ValueError):
++                max_length = None
++            if max_length is not None and max_length >= 0:
++                size = self._size(queue)
++                while size >= max_length:
++                    try:
++                        old = self._get(queue)
++                    except Empty:
++                        break
++                    self.dead_letter(old, queue, 'maxlen')
++                    size = self._size(queue)
++
++        self._put(queue, message, **kwargs)
++        return message
++
++    def message_ttl_remaining(self, message):
++        """Get the remaining TTL of `message` in seconds.
++
++        Returns None if the message has no expiration, or a negative
++        value if the message is already expired.
++        """
++        props = self._message_properties(message)
++        expires_at = props.get('x-expires-at')
++        if expires_at is None:
++            return None
++        try:
++            return float(expires_at) - time()
++        except (TypeError, ValueError):
++            return None
++
++    def drain_expired(self, queue):
++        """Remove expired messages from `queue`.
++
++        Expired messages are dead-lettered (reason ``"expired"``).
++
++        Returns
++        -------
++            int: the number of messages that were removed.
++        """
++        messages = []
++        while True:
++            try:
++                messages.append(self._get(queue))
++            except Empty:
++                break
++        count = 0
++        for message in messages:
++            if self._is_expired(message):
++                self.dead_letter(message, queue, 'expired')
++                count += 1
++            else:
++                self._put(queue, message)
++        return count
++
++    def dead_letter(self, message, queue, reason):
++        """Route `message` to the dead letter exchange configured for `queue`.
++
++        Arguments:
++        ---------
++            message: The message to dead-letter (raw dict or Message).
++            queue (str): The origin queue.
++            reason (str): One of ``"rejected"``, ``"expired"`` or ``"maxlen"``.
++
++        Returns
++        -------
++            dict: the (possibly mutated) raw message that was routed.
++        """
++        if isinstance(message, self.Message):
++            raw = message.serializable()
++        elif isinstance(message, dict):
++            raw = message
++        else:
++            return None
++
++        raw = self._copy_raw(raw)
++        properties = dict(raw.get('properties') or {})
++        headers = dict(raw.get('headers') or {})
++        delivery_info = dict(properties.get('delivery_info') or {})
++
++        stored = self.get_queue_properties(queue)
++        dlx = stored.get('dead_letter_exchange')
++        dlx_routing_key = stored.get('dead_letter_routing_key')
++        original_routing_key = delivery_info.get('routing_key')
++        routing_key = dlx_routing_key or original_routing_key
++
++        # Build/update the x-death header
++        x_death = []
++        for entry in headers.get('x-death') or []:
++            if isinstance(entry, dict):
++                x_death.append(dict(entry))
++        time_now = time()
++        matched = False
++        for entry in x_death:
++            if entry.get('queue') == queue and entry.get('reason') == reason:
++                try:
++                    entry['count'] = int(entry.get('count', 0) or 0) + 1
++                except (TypeError, ValueError):
++                    entry['count'] = 1
++                entry['time'] = time_now
++                matched = True
++                break
++        if not matched:
++            x_death.append({
++                'queue': queue,
++                'reason': reason,
++                'exchange': dlx,
++                'routing-key': routing_key,
++                'count': 1,
++                'time': time_now,
++            })
++        headers['x-death'] = x_death
++
++        # Set first-death headers (never overwritten)
++        if 'x-first-death-reason' not in headers:
++            headers['x-first-death-reason'] = reason
++            headers['x-first-death-queue'] = queue
++            headers['x-first-death-exchange'] = dlx
++
++        # Clear expiration and expiry timestamp
++        properties.pop('expiration', None)
++        properties.pop('x-expires-at', None)
++
++        # Cap cumulative dead-letter count
++        total_deaths = 0
++        for entry in x_death:
++            try:
++                total_deaths += int(entry.get('count', 0) or 0)
++            except (TypeError, ValueError):
++                pass
++        if (self.dead_letter_max_hops is not None
++                and total_deaths > self.dead_letter_max_hops):
++            raw['properties'] = properties
++            raw['headers'] = headers
++            return raw
++
++        # No dead letter exchange: silently discarded
++        if not dlx:
++            raw['properties'] = properties
++            raw['headers'] = headers
++            return raw
++
++        # Missing dead letter exchange: silently dropped
++        if dlx not in self.state.exchanges:
++            raw['properties'] = properties
++            raw['headers'] = headers
++            return raw
++
++        # Cycle detection: do not visit a queue this message already visited
++        visited = {queue}
++        for entry in x_death:
++            if isinstance(entry, dict) and entry.get('queue') is not None:
++                visited.add(entry.get('queue'))
++
++        try:
++            matching = self.typeof(dlx).lookup(
++                self.get_table(dlx), dlx, routing_key, None)
++        except KeyError:
++            matching = set()
++
++        delivery_info['exchange'] = dlx
++        delivery_info['routing_key'] = routing_key
++        properties['delivery_info'] = delivery_info
++
++        for dest in matching or set():
++            if not dest or dest in visited:
++                continue
++            raw['properties'] = properties
++            raw['headers'] = headers
++            self.put(dest, raw)
++
++        return raw
++
++    def _is_expired(self, message):
++        props = self._message_properties(message)
++        expires_at = props.get('x-expires-at')
++        if expires_at is None:
++            return False
++        try:
++            return float(expires_at) <= time()
++        except (TypeError, ValueError):
++            return False
++
++    def _message_properties(self, message):
++        if isinstance(message, self.Message):
++            return message.properties or {}
++        if isinstance(message, dict):
++            return message.get('properties') or {}
++        return {}
++
++    def _prepare_for_queue(self, queue, message):
++        """Return a copy of `message` annotated with its destination queue."""
++        raw = message.serializable() if isinstance(message, self.Message) else message
++        raw = self._copy_raw(raw)
++        properties = raw.get('properties') or {}
++        delivery_info = dict(properties.get('delivery_info') or {})
++        delivery_info['queue'] = queue
++        properties['delivery_info'] = delivery_info
++        raw['properties'] = properties
++        return raw
++
++    def _copy_raw(self, raw):
++        """Shallow-copy a raw message (dict), copying nested dicts."""
++        copied = dict(raw)
++        properties = raw.get('properties')
++        if isinstance(properties, dict):
++            properties = dict(properties)
++            delivery_info = properties.get('delivery_info')
++            if isinstance(delivery_info, dict):
++                properties['delivery_info'] = dict(delivery_info)
++            copied['properties'] = properties
++        headers = raw.get('headers')
++        if isinstance(headers, dict):
++            headers = dict(headers)
++            x_death = headers.get('x-death')
++            if isinstance(x_death, list):
++                headers['x-death'] = [dict(e) for e in x_death if isinstance(e, dict)]
++            copied['headers'] = headers
++        return copied
++
+     def queue_delete(self, queue, if_unused=False, if_empty=False, **kwargs):
+         """Delete queue."""
+         if if_empty and self._size(queue):
+@@ -611,7 +1049,7 @@ class Channel(AbstractChannel, base.StdChannel):
+                 message, exchange, routing_key, **kwargs
+             )
+         # anon exchange: routing_key is the destination queue
+-        return self._put(routing_key, message, **kwargs)
++        return self.put(routing_key, message, **kwargs)
+ 
+     def _inplace_augment_message(self, message, exchange, routing_key):
+         message['body'], body_encoding = self.encode_body(
+@@ -657,13 +1095,18 @@ class Channel(AbstractChannel, base.StdChannel):
+ 
+     def basic_get(self, queue, no_ack=False, **kwargs):
+         """Get message by direct access (synchronous)."""
+-        try:
+-            message = self.Message(self._get(queue), channel=self)
++        while True:
++            try:
++                raw = self._get(queue)
++            except Empty:
++                return None
++            if self._is_expired(raw):
++                self.dead_letter(raw, queue, 'expired')
++                continue
++            message = self.Message(raw, channel=self)
+             if not no_ack:
+                 self.qos.append(message, message.delivery_tag)
+             return message
+-        except Empty:
+-            pass
+ 
+     def basic_ack(self, delivery_tag, multiple=False):
+         """Acknowledge message."""
+@@ -767,6 +1210,16 @@ class Channel(AbstractChannel, base.StdChannel):
+         properties.setdefault('delivery_info', {})
+         properties.setdefault('priority', priority or self.default_priority)
+ 
++        # Apply per-message expiration: store an absolute x-expires-at
++        expiration = properties.get('expiration')
++        if expiration is not None:
++            try:
++                ttl_ms = float(expiration)
++            except (TypeError, ValueError):
++                ttl_ms = None
++            if ttl_ms is not None:
++                properties['x-expires-at'] = time() + ttl_ms / 1000.0
++
+         return {'body': body,
+                 'content-encoding': content_encoding,
+                 'content-type': content_type,
+diff --git a/kombu/transport/virtual/exchange.py b/kombu/transport/virtual/exchange.py
+index e7cfd373..ea53a7f4 100644
+--- a/kombu/transport/virtual/exchange.py
++++ b/kombu/transport/virtual/exchange.py
+@@ -70,7 +70,7 @@ class DirectExchange(ExchangeType):
+ 
+     def deliver(self, message, exchange, routing_key, **kwargs):
+         _lookup = self.channel._lookup
+-        _put = self.channel._put
++        _put = self.channel.put
+         for queue in _lookup(exchange, routing_key):
+             _put(queue, message, **kwargs)
+ 
+@@ -100,7 +100,7 @@ class TopicExchange(ExchangeType):
+ 
+     def deliver(self, message, exchange, routing_key, **kwargs):
+         _lookup = self.channel._lookup
+-        _put = self.channel._put
++        _put = self.channel.put
+         deadletter = self.channel.deadletter_queue
+         for queue in [q for q in _lookup(exchange, routing_key)
+                       if q and q != deadletter]:
+diff --git a/t/unit/transport/virtual/test_exchange.py b/t/unit/transport/virtual/test_exchange.py
+index 422aa026..47208ac1 100644
+--- a/t/unit/transport/virtual/test_exchange.py
++++ b/t/unit/transport/virtual/test_exchange.py
+@@ -96,7 +96,7 @@ class test_Topic(ExchangeCase):
+         message = Mock()
+         self.e.deliver(message, 'exchange', 'rkey')
+ 
+-        assert self.e.channel._put.call_args_list == [
++        assert self.e.channel.put.call_args_list == [
+             (('a', message), {}),
+             (('b', message), {}),
+         ]

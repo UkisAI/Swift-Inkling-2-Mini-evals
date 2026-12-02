@@ -1,0 +1,1216 @@
+diff --git a/rego/profile.go b/rego/profile.go
+new file mode 100644
+index 000000000..b728fc9e2
+--- /dev/null
++++ b/rego/profile.go
+@@ -0,0 +1,37 @@
++// Copyright 2024 The OPA Authors.  All rights reserved.
++// Use of this source code is governed by an Apache2
++// license that can be found in the LICENSE file.
++
++//go:build profile
++
++package rego
++
++import (
++	v1 "github.com/open-policy-agent/opa/v1/rego"
++)
++
++// EvalProfile is a struct that maps each fully qualified rule path to a
++// *RuleStat with integer Evals and Successes counts.
++type EvalProfile = v1.EvalProfile
++
++// RuleStat holds the evaluation counts for a single rule.
++type RuleStat = v1.RuleStat
++
++// RuleStatDelta holds the difference between two RuleStat values. The values
++// are computed as (other minus receiver).
++type RuleStatDelta = v1.RuleStatDelta
++
++// ProfileDiff compares two EvalProfiles and captures the differences.
++type ProfileDiff = v1.ProfileDiff
++
++// EvalRuleProfile returns an EvalOption that enables or disables rule
++// evaluation profiling for a Prepared Query's evaluation.
++func EvalRuleProfile(yes bool) EvalOption {
++	return v1.EvalRuleProfile(yes)
++}
++
++// EnableRuleProfile returns a Rego option that enables or disables rule
++// evaluation profiling for the Rego object.
++func EnableRuleProfile(yes bool) func(r *Rego) {
++	return v1.EnableRuleProfile(yes)
++}
+diff --git a/rego/profile_test.go b/rego/profile_test.go
+new file mode 100644
+index 000000000..cee7ae329
+--- /dev/null
++++ b/rego/profile_test.go
+@@ -0,0 +1,86 @@
++// Copyright 2024 The OPA Authors.  All rights reserved.
++// Use of this source code is governed by an Apache2
++// license that can be found in the LICENSE file.
++
++//go:build profile
++
++package rego
++
++import (
++	"context"
++	"testing"
++)
++
++const regoProfileTestPolicy = `package authz
++import rego.v1
++
++allow if {
++    input.user == "admin"
++}
++`
++
++func TestRegoProfileOptionExports(t *testing.T) {
++	// Verify the exported types and option functions exist and work.
++	var _ EvalProfile
++	var _ RuleStat
++	var _ RuleStatDelta
++	var _ ProfileDiff
++	var _ EvalOption = EvalRuleProfile(true)
++	var _ func(r *Rego) = EnableRuleProfile(true)
++
++	r := New(
++		Query(`data.authz.allow`),
++		Module("authz.rego", regoProfileTestPolicy),
++		Input(map[string]any{"user": "admin"}),
++		EnableRuleProfile(true),
++	)
++	rs, err := r.Eval(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(rs) != 1 {
++		t.Fatalf("expected 1 result, got %d", len(rs))
++	}
++	if rs[0].Profile == nil {
++		t.Fatal("expected non-nil profile from construction option")
++	}
++	if !rs[0].Profile.ContainsRule("data.authz.allow") {
++		t.Errorf("expected data.authz.allow in profile, got %s", rs[0].Profile)
++	}
++	if rs[0].Profile.Summary() == "profile: disabled" {
++		t.Error("expected populated summary")
++	}
++
++	// Per-eval option through the prepared query.
++	pq, err := r.PrepareForEval(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	rs, err = pq.Eval(context.Background(), EvalRuleProfile(true))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(rs) != 1 {
++		t.Fatalf("expected 1 result, got %d", len(rs))
++	}
++	if rs[0].Profile == nil {
++		t.Fatal("expected non-nil profile from per-eval option")
++	}
++
++	// Disabled case.
++	r2 := New(
++		Query(`data.authz.allow`),
++		Module("authz.rego", regoProfileTestPolicy),
++		Input(map[string]any{"user": "admin"}),
++	)
++	rs, err = r2.Eval(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(rs) != 1 {
++		t.Fatalf("expected 1 result, got %d", len(rs))
++	}
++	if rs[0].Profile != nil {
++		t.Errorf("expected nil profile, got %s", rs[0].Profile)
++	}
++}
+diff --git a/v1/rego/profile.go b/v1/rego/profile.go
+new file mode 100644
+index 000000000..6378bacc6
+--- /dev/null
++++ b/v1/rego/profile.go
+@@ -0,0 +1,493 @@
++// Copyright 2024 The OPA Authors.  All rights reserved.
++// Use of this source code is governed by an Apache2
++// license that can be found in the LICENSE file.
++
++//go:build profile
++
++package rego
++
++import (
++	"fmt"
++	"slices"
++	"strings"
++
++	"github.com/open-policy-agent/opa/v1/ast"
++	"github.com/open-policy-agent/opa/v1/topdown"
++)
++
++// EvalProfile is a struct that maps each fully qualified rule path to a
++// *RuleStat with integer Evals and Successes counts. Every rule entered
++// during evaluation is tracked, including rules that fail. A rule with
++// multiple definitions is entered once per definition.
++type EvalProfile struct {
++	stats map[string]*RuleStat
++}
++
++// RuleStat holds the evaluation counts for a single rule.
++type RuleStat struct {
++	Evals     int
++	Successes int
++}
++
++// RuleStatDelta holds the difference between two RuleStat values. The values
++// are computed as (other minus receiver).
++type RuleStatDelta struct {
++	EvalsDelta     int
++	SuccessesDelta int
++}
++
++// ProfileDiff compares two EvalProfiles and captures the differences.
++// Added contains rules only in the other profile, Removed contains rules only
++// in the receiver profile, and Changed maps shared rules whose counts differ.
++// All three fields are nil when empty, not empty maps.
++type ProfileDiff struct {
++	Added   map[string]*RuleStat
++	Removed map[string]*RuleStat
++	Changed map[string]*RuleStatDelta
++}
++
++// packageOf returns the package portion of a fully qualified rule path,
++// e.g. "data.authz.allow" yields "data.authz".
++func packageOf(path string) string {
++	idx := strings.LastIndex(path, ".")
++	if idx < 0 {
++		return ""
++	}
++	return path[:idx]
++}
++
++// newEvalProfile creates an empty EvalProfile.
++func newEvalProfile() *EvalProfile {
++	return &EvalProfile{
++		stats: map[string]*RuleStat{},
++	}
++}
++
++// statFor returns the RuleStat for the given rule path, creating it if needed.
++func (p *EvalProfile) statFor(path string) *RuleStat {
++	s, ok := p.stats[path]
++	if !ok {
++		s = &RuleStat{}
++		p.stats[path] = s
++	}
++	return s
++}
++
++// Stat returns the *RuleStat for the given rule path, or nil if the rule
++// is not tracked. A nil receiver returns nil.
++func (p *EvalProfile) Stat(rule string) *RuleStat {
++	if p == nil {
++		return nil
++	}
++	return p.stats[rule]
++}
++
++// RulePaths returns the sorted tracked rule paths, nil if the profile is
++// empty. A nil receiver returns nil.
++func (p *EvalProfile) RulePaths() []string {
++	if p == nil || len(p.stats) == 0 {
++		return nil
++	}
++	paths := make([]string, 0, len(p.stats))
++	for path := range p.stats {
++		paths = append(paths, path)
++	}
++	slices.Sort(paths)
++	return paths
++}
++
++// SuccessRate returns Successes/Evals for the given rule, or 0 if the rule is
++// untracked or has zero evals. A nil receiver returns 0.
++func (p *EvalProfile) SuccessRate(rule string) float64 {
++	if p == nil {
++		return 0
++	}
++	s := p.stats[rule]
++	if s == nil {
++		return 0
++	}
++	return s.SuccessRate()
++}
++
++// OverallSuccessRate returns the aggregate Successes/Evals across all rules.
++// A nil receiver returns 0.
++func (p *EvalProfile) OverallSuccessRate() float64 {
++	if p == nil {
++		return 0
++	}
++	var evals, successes int
++	for _, s := range p.stats {
++		evals += s.Evals
++		successes += s.Successes
++	}
++	if evals == 0 {
++		return 0
++	}
++	return float64(successes) / float64(evals)
++}
++
++// HotRules returns the sorted rules with Evals >= minEvals, nil if none
++// qualify. A nil receiver returns nil.
++func (p *EvalProfile) HotRules(minEvals int) []string {
++	if p == nil {
++		return nil
++	}
++	var paths []string
++	for path, s := range p.stats {
++		if s.Evals >= minEvals {
++			paths = append(paths, path)
++		}
++	}
++	if len(paths) == 0 {
++		return nil
++	}
++	slices.Sort(paths)
++	return paths
++}
++
++// FailedRules returns the sorted rules with Evals > 0 and Successes == 0.
++// A nil receiver returns nil.
++func (p *EvalProfile) FailedRules() []string {
++	if p == nil {
++		return nil
++	}
++	var paths []string
++	for path, s := range p.stats {
++		if s.Evals > 0 && s.Successes == 0 {
++			paths = append(paths, path)
++		}
++	}
++	if len(paths) == 0 {
++		return nil
++	}
++	slices.Sort(paths)
++	return paths
++}
++
++// SucceededRules returns the sorted rules with Successes > 0. A nil receiver
++// returns nil.
++func (p *EvalProfile) SucceededRules() []string {
++	if p == nil {
++		return nil
++	}
++	var paths []string
++	for path, s := range p.stats {
++		if s.Successes > 0 {
++			paths = append(paths, path)
++		}
++	}
++	if len(paths) == 0 {
++		return nil
++	}
++	slices.Sort(paths)
++	return paths
++}
++
++// Packages returns the sorted unique package names from the rule paths,
++// e.g. "data.authz.allow" yields "data.authz". A nil receiver returns nil.
++func (p *EvalProfile) Packages() []string {
++	if p == nil {
++		return nil
++	}
++	seen := map[string]bool{}
++	var packages []string
++	for path := range p.stats {
++		pkg := packageOf(path)
++		if pkg == "" || seen[pkg] {
++			continue
++		}
++		seen[pkg] = true
++		packages = append(packages, pkg)
++	}
++	if len(packages) == 0 {
++		return nil
++	}
++	slices.Sort(packages)
++	return packages
++}
++
++// FilterByPackage returns a new profile with deep-copied stats for matching
++// rules. A nil receiver returns nil.
++func (p *EvalProfile) FilterByPackage(pkg string) *EvalProfile {
++	if p == nil {
++		return nil
++	}
++	out := &EvalProfile{stats: map[string]*RuleStat{}}
++	for path, s := range p.stats {
++		if packageOf(path) != pkg {
++			continue
++		}
++		out.stats[path] = &RuleStat{Evals: s.Evals, Successes: s.Successes}
++	}
++	return out
++}
++
++// Merge combines profiles summing counts. It returns nil when both profiles
++// are nil, and returns the non-nil side when only one side is nil.
++func (p *EvalProfile) Merge(other *EvalProfile) *EvalProfile {
++	if p == nil && other == nil {
++		return nil
++	}
++	if p == nil {
++		return other
++	}
++	if other == nil {
++		return p
++	}
++	out := &EvalProfile{stats: map[string]*RuleStat{}}
++	for path, s := range p.stats {
++		out.stats[path] = &RuleStat{Evals: s.Evals, Successes: s.Successes}
++	}
++	for path, s := range other.stats {
++		if existing, ok := out.stats[path]; ok {
++			existing.Evals += s.Evals
++			existing.Successes += s.Successes
++		} else {
++			out.stats[path] = &RuleStat{Evals: s.Evals, Successes: s.Successes}
++		}
++	}
++	return out
++}
++
++// PackageStats returns a map of aggregated stats per package. A nil receiver
++// returns nil.
++func (p *EvalProfile) PackageStats() map[string]*RuleStat {
++	if p == nil {
++		return nil
++	}
++	out := map[string]*RuleStat{}
++	for path, s := range p.stats {
++		pkg := packageOf(path)
++		if pkg == "" {
++			continue
++		}
++		if existing, ok := out[pkg]; ok {
++			existing.Evals += s.Evals
++			existing.Successes += s.Successes
++		} else {
++			out[pkg] = &RuleStat{Evals: s.Evals, Successes: s.Successes}
++		}
++	}
++	if len(out) == 0 {
++		return nil
++	}
++	return out
++}
++
++// ContainsRule reports membership of the given path. A nil receiver returns false.
++func (p *EvalProfile) ContainsRule(path string) bool {
++	if p == nil {
++		return false
++	}
++	_, ok := p.stats[path]
++	return ok
++}
++
++// Summary returns "profile: N rules, N evals, N successes". A nil receiver
++// returns "profile: disabled".
++func (p *EvalProfile) Summary() string {
++	if p == nil {
++		return "profile: disabled"
++	}
++	var evals, successes int
++	for _, s := range p.stats {
++		evals += s.Evals
++		successes += s.Successes
++	}
++	return fmt.Sprintf("profile: %d rules, %d evals, %d successes", len(p.stats), evals, successes)
++}
++
++// Equal tests structural equality. Two nil receivers are equal; a nil receiver
++// is not equal to a non-nil other.
++func (p *EvalProfile) Equal(other *EvalProfile) bool {
++	if p == nil && other == nil {
++		return true
++	}
++	if p == nil || other == nil {
++		return false
++	}
++	if len(p.stats) != len(other.stats) {
++		return false
++	}
++	for path, s := range p.stats {
++		var os *RuleStat
++		if other != nil {
++			os, _ = other.stats[path]
++		}
++		if os == nil {
++			return false
++		}
++		if s.Evals != os.Evals || s.Successes != os.Successes {
++			return false
++		}
++	}
++	return true
++}
++
++// String returns "Profile:\n" followed by sorted lines
++// "  path: evals=N successes=N\n" (each line newline-terminated). A nil
++// receiver returns "<nil>".
++func (p *EvalProfile) String() string {
++	if p == nil {
++		return "<nil>"
++	}
++	paths := p.RulePaths()
++	var buf strings.Builder
++	buf.WriteString("Profile:\n")
++	for _, path := range paths {
++		s := p.stats[path]
++		fmt.Fprintf(&buf, "  %s: evals=%d successes=%d\n", path, s.Evals, s.Successes)
++	}
++	return buf.String()
++}
++
++// Diff compares two profiles and returns a *ProfileDiff. Added contains rules
++// only in other, Removed contains rules only in the receiver, and Changed maps
++// shared rules with different counts. All three fields are nil when empty.
++// A nil receiver returns nil.
++func (p *EvalProfile) Diff(other *EvalProfile) *ProfileDiff {
++	if p == nil {
++		return nil
++	}
++	var added map[string]*RuleStat
++	var removed map[string]*RuleStat
++	var changed map[string]*RuleStatDelta
++
++	if other != nil {
++		for path, s := range other.stats {
++			if _, ok := p.stats[path]; !ok {
++				if added == nil {
++					added = map[string]*RuleStat{}
++				}
++				added[path] = &RuleStat{Evals: s.Evals, Successes: s.Successes}
++			}
++		}
++	}
++	for path, s := range p.stats {
++		var os *RuleStat
++		if other != nil {
++			os, _ = other.stats[path]
++		}
++		if os == nil {
++			if removed == nil {
++				removed = map[string]*RuleStat{}
++			}
++			removed[path] = &RuleStat{Evals: s.Evals, Successes: s.Successes}
++			continue
++		}
++		if s.Evals != os.Evals || s.Successes != os.Successes {
++			if changed == nil {
++				changed = map[string]*RuleStatDelta{}
++			}
++			changed[path] = &RuleStatDelta{
++				EvalsDelta:     os.Evals - s.Evals,
++				SuccessesDelta: os.Successes - s.Successes,
++			}
++		}
++	}
++
++	return &ProfileDiff{
++		Added:   added,
++		Removed: removed,
++		Changed: changed,
++	}
++}
++
++// HasChanges reports whether any field of the diff is populated. A nil
++// receiver returns false.
++func (d *ProfileDiff) HasChanges() bool {
++	if d == nil {
++		return false
++	}
++	return len(d.Added) > 0 || len(d.Removed) > 0 || len(d.Changed) > 0
++}
++
++// SuccessRate returns Successes/Evals, 0 if Evals is 0. A nil receiver returns 0.
++func (s *RuleStat) SuccessRate() float64 {
++	if s == nil || s.Evals == 0 {
++		return 0
++	}
++	return float64(s.Successes) / float64(s.Evals)
++}
++
++// String returns "evals=N successes=N". A nil receiver returns "<nil>".
++func (s *RuleStat) String() string {
++	if s == nil {
++		return "<nil>"
++	}
++	return fmt.Sprintf("evals=%d successes=%d", s.Evals, s.Successes)
++}
++
++// ruleProfiler is a topdown.QueryTracer that records rule entry and exit
++// events into an EvalProfile.
++type ruleProfiler struct {
++	profile *EvalProfile
++}
++
++// ruleProfilerForQuery attaches the rule profiler to the query when profiling
++// is enabled and returns the query along with the profiler (nil when
++// profiling is disabled).
++func ruleProfilerForQuery(q *topdown.Query, enabled bool) (*topdown.Query, *ruleProfiler) {
++	if !enabled {
++		return q, nil
++	}
++	p := newRuleProfiler()
++	return q.WithQueryTracer(p), p
++}
++
++// attachProfile copies the profiler's profile onto the result. It is a no-op
++// when profiling is disabled.
++func attachProfile(result *Result, profiler *ruleProfiler) {
++	if profiler == nil {
++		return
++	}
++	result.Profile = profiler.profile
++}
++
++func newRuleProfiler() *ruleProfiler {
++	return &ruleProfiler{profile: newEvalProfile()}
++}
++
++// Enabled always returns true; the profiler is only attached when profiling is
++// enabled.
++func (p *ruleProfiler) Enabled() bool {
++	return true
++}
++
++// Config returns no configuration (no local variable plugging).
++func (p *ruleProfiler) Config() topdown.TraceConfig {
++	return topdown.TraceConfig{}
++}
++
++// TraceEvent records rule entry and exit events into the profile.
++func (p *ruleProfiler) TraceEvent(evt topdown.Event) {
++	rule, ok := evt.Node.(*ast.Rule)
++	if !ok || rule == nil {
++		return
++	}
++	path := ast.RulePath(rule)
++	switch evt.Op {
++	case topdown.EnterOp:
++		s := p.profile.statFor(path)
++		s.Evals++
++	case topdown.ExitOp:
++		s := p.profile.statFor(path)
++		s.Successes++
++	}
++}
++
++// EvalRuleProfile returns an EvalOption that enables or disables rule
++// evaluation profiling for a Prepared Query's evaluation.
++func EvalRuleProfile(yes bool) EvalOption {
++	return func(e *EvalContext) {
++		e.ruleProfile = yes
++	}
++}
++
++// EnableRuleProfile returns a Rego option that enables or disables rule
++// evaluation profiling for the Rego object.
++func EnableRuleProfile(yes bool) func(r *Rego) {
++	return func(r *Rego) {
++		r.ruleProfile = yes
++	}
++}
+diff --git a/v1/rego/profile_noprofile.go b/v1/rego/profile_noprofile.go
+new file mode 100644
+index 000000000..6e7682a24
+--- /dev/null
++++ b/v1/rego/profile_noprofile.go
+@@ -0,0 +1,19 @@
++//go:build !profile
++
++package rego
++
++import (
++	"github.com/open-policy-agent/opa/v1/topdown"
++)
++
++// ruleProfiler is a no-op stub used when the profile build tag is not set.
++type ruleProfiler struct{}
++
++// ruleProfilerForQuery returns the query unchanged with a nil profiler when
++// the profile build tag is not set.
++func ruleProfilerForQuery(q *topdown.Query, enabled bool) (*topdown.Query, *ruleProfiler) {
++	return q, nil
++}
++
++// attachProfile is a no-op when the profile build tag is not set.
++func attachProfile(result *Result, profiler *ruleProfiler) {}
+diff --git a/v1/rego/profile_test.go b/v1/rego/profile_test.go
+new file mode 100644
+index 000000000..2865012ac
+--- /dev/null
++++ b/v1/rego/profile_test.go
+@@ -0,0 +1,458 @@
++// Copyright 2024 The OPA Authors.  All rights reserved.
++// Use of this source code is governed by an Apache2
++// license that can be found in the LICENSE file.
++
++//go:build profile
++
++package rego
++
++import (
++	"context"
++	"slices"
++	"strings"
++	"testing"
++)
++
++const profileTestPolicy = `package authz
++import rego.v1
++
++default allow := false
++
++allow if {
++    input.user == "admin"
++}
++
++allow if {
++    input.user == "editor"
++}
++
++deny if {
++    input.action == "delete"
++    not allow
++}
++`
++
++func newProfileTestRego(t *testing.T, query string, input any, opts ...func(r *Rego)) *Rego {
++	t.Helper()
++	opts = append(opts,
++		Query(query),
++		Module("authz.rego", profileTestPolicy),
++		Input(input),
++	)
++	return New(opts...)
++}
++
++func evalProfileQuery(t *testing.T, r *Rego, options ...EvalOption) ResultSet {
++	t.Helper()
++	pq, err := r.PrepareForEval(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	opts := append([]EvalOption{
++		EvalRuleIndexing(false),
++		EvalEarlyExit(false),
++	}, options...)
++	rs, err := pq.Eval(context.Background(), opts...)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return rs
++}
++
++func TestProfileEnableRuleProfileConstruction(t *testing.T) {
++	r := newProfileTestRego(t, `data.authz.allow`,
++		map[string]any{"user": "editor", "action": "delete"},
++		EnableRuleProfile(true),
++	)
++	rs := evalProfileQuery(t, r)
++	if len(rs) != 1 {
++		t.Fatalf("expected 1 result, got %d", len(rs))
++	}
++	p := rs[0].Profile
++	if p == nil {
++		t.Fatal("expected non-nil profile")
++	}
++	if !p.ContainsRule("data.authz.allow") {
++		t.Fatalf("expected data.authz.allow in profile, got %s", p)
++	}
++	s := p.Stat("data.authz.allow")
++	if s == nil {
++		t.Fatal("expected stat for data.authz.allow")
++	}
++	// 2 definitions of allow entered: admin (fails), editor (succeeds).
++	if s.Evals != 2 {
++		t.Errorf("expected 2 evals, got %d", s.Evals)
++	}
++	if s.Successes != 1 {
++		t.Errorf("expected 1 success, got %d", s.Successes)
++	}
++}
++
++func TestProfileEvalRuleProfilePerEval(t *testing.T) {
++	r := newProfileTestRego(t, `data.authz.allow`,
++		map[string]any{"user": "editor", "action": "delete"},
++	)
++	rs := evalProfileQuery(t, r, EvalRuleProfile(true))
++	if len(rs) != 1 {
++		t.Fatalf("expected 1 result, got %d", len(rs))
++	}
++	p := rs[0].Profile
++	if p == nil {
++		t.Fatal("expected non-nil profile")
++	}
++	if !p.ContainsRule("data.authz.allow") {
++		t.Fatalf("expected data.authz.allow in profile, got %s", p)
++	}
++}
++
++func TestProfileDisabledByDefault(t *testing.T) {
++	r := newProfileTestRego(t, `data.authz.allow`,
++		map[string]any{"user": "editor", "action": "delete"},
++	)
++	rs := evalProfileQuery(t, r)
++	if len(rs) != 1 {
++		t.Fatalf("expected 1 result, got %d", len(rs))
++	}
++	if rs[0].Profile != nil {
++		t.Errorf("expected nil profile, got %s", rs[0].Profile)
++	}
++}
++
++func TestProfilePerEvalOverridesConstruction(t *testing.T) {
++	r := newProfileTestRego(t, `data.authz.allow`,
++		map[string]any{"user": "editor", "action": "delete"},
++		EnableRuleProfile(true),
++	)
++	rs := evalProfileQuery(t, r, EvalRuleProfile(false))
++	if len(rs) != 1 {
++		t.Fatalf("expected 1 result, got %d", len(rs))
++	}
++	if rs[0].Profile != nil {
++		t.Errorf("expected nil profile, got %s", rs[0].Profile)
++	}
++}
++
++func TestProfileFailingRuleAppears(t *testing.T) {
++	r := newProfileTestRego(t, `data.authz.deny`,
++		map[string]any{"user": "guest", "action": "delete"},
++		EnableRuleProfile(true),
++	)
++	rs := evalProfileQuery(t, r)
++	if len(rs) != 1 {
++		t.Fatalf("expected 1 result, got %d", len(rs))
++	}
++	p := rs[0].Profile
++	if p == nil {
++		t.Fatal("expected non-nil profile")
++	}
++	// allow is referenced by deny via `not allow`; both definitions fail.
++	allow := p.Stat("data.authz.allow")
++	if allow == nil {
++		t.Fatal("expected data.authz.allow in profile")
++	}
++	if allow.Evals < 2 {
++		t.Errorf("expected at least 2 evals for allow, got %d", allow.Evals)
++	}
++	deny := p.Stat("data.authz.deny")
++	if deny == nil {
++		t.Fatal("expected data.authz.deny in profile")
++	}
++	if deny.Evals != 1 {
++		t.Errorf("expected 1 eval for deny, got %d", deny.Evals)
++	}
++	// deny succeeds here (action=delete, allow=false, not false=true).
++	if deny.Successes != 1 {
++		t.Errorf("expected 1 success for deny, got %d", deny.Successes)
++	}
++}
++
++func TestProfileNilReceiverMethods(t *testing.T) {
++	var p *EvalProfile
++	if p.Stat("data.a.b") != nil {
++		t.Error("Stat: expected nil")
++	}
++	if p.RulePaths() != nil {
++		t.Error("RulePaths: expected nil")
++	}
++	if p.SuccessRate("data.a.b") != 0 {
++		t.Error("SuccessRate: expected 0")
++	}
++	if p.OverallSuccessRate() != 0 {
++		t.Error("OverallSuccessRate: expected 0")
++	}
++	if p.HotRules(1) != nil {
++		t.Error("HotRules: expected nil")
++	}
++	if p.FailedRules() != nil {
++		t.Error("FailedRules: expected nil")
++	}
++	if p.SucceededRules() != nil {
++		t.Error("SucceededRules: expected nil")
++	}
++	if p.Packages() != nil {
++		t.Error("Packages: expected nil")
++	}
++	if p.FilterByPackage("data.authz") != nil {
++		t.Error("FilterByPackage: expected nil")
++	}
++	if p.Merge(nil) != nil {
++		t.Error("Merge: expected nil")
++	}
++	if p.PackageStats() != nil {
++		t.Error("PackageStats: expected nil")
++	}
++	if p.ContainsRule("data.a.b") {
++		t.Error("ContainsRule: expected false")
++	}
++	if p.Summary() != "profile: disabled" {
++		t.Errorf("Summary: expected 'profile: disabled', got %q", p.Summary())
++	}
++	if !p.Equal(nil) {
++		t.Error("Equal(nil): expected true")
++	}
++	if p.String() != "<nil>" {
++		t.Errorf("String: expected '<nil>', got %q", p.String())
++	}
++	if p.Diff(nil) != nil {
++		t.Error("Diff: expected nil")
++	}
++	var d *ProfileDiff
++	if d.HasChanges() {
++		t.Error("HasChanges: expected false")
++	}
++	var s *RuleStat
++	if s.SuccessRate() != 0 {
++		t.Error("RuleStat.SuccessRate: expected 0")
++	}
++	if s.String() != "<nil>" {
++		t.Errorf("RuleStat.String: expected '<nil>', got %q", s.String())
++	}
++}
++
++func newTestProfile(t *testing.T) *EvalProfile {
++	t.Helper()
++	p := &EvalProfile{}
++	p.stats = map[string]*RuleStat{
++		"data.authz.allow":  {Evals: 3, Successes: 2},
++		"data.authz.deny":   {Evals: 2, Successes: 0},
++		"data.authz.allow2": {Evals: 1, Successes: 1},
++		"data.other.thing":  {Evals: 5, Successes: 1},
++	}
++	return p
++}
++
++func TestProfileMethods(t *testing.T) {
++	p := newTestProfile(t)
++
++	wantPaths := []string{"data.authz.allow", "data.authz.allow2", "data.authz.deny", "data.other.thing"}
++	if got := p.RulePaths(); !slices.Equal(got, wantPaths) {
++		t.Errorf("RulePaths: expected %v, got %v", wantPaths, got)
++	}
++
++	if got := p.SuccessRate("data.authz.allow"); got != 2.0/3.0 {
++		t.Errorf("SuccessRate(allow): expected %f, got %f", 2.0/3.0, got)
++	}
++	if got := p.SuccessRate("data.authz.deny"); got != 0 {
++		t.Errorf("SuccessRate(deny): expected 0, got %f", got)
++	}
++	if got := p.SuccessRate("data.authz.missing"); got != 0 {
++		t.Errorf("SuccessRate(missing): expected 0, got %f", got)
++	}
++
++	totalEvals := 3 + 2 + 1 + 5
++	totalSuccesses := 2 + 0 + 1 + 1
++	if got := p.OverallSuccessRate(); got != float64(totalSuccesses)/float64(totalEvals) {
++		t.Errorf("OverallSuccessRate: expected %f, got %f", float64(totalSuccesses)/float64(totalEvals), got)
++	}
++
++	wantHot := []string{"data.authz.allow", "data.other.thing"}
++	if got := p.HotRules(3); !slices.Equal(got, wantHot) {
++		t.Errorf("HotRules(3): expected %v, got %v", wantHot, got)
++	}
++	if got := p.HotRules(10); got != nil {
++		t.Errorf("HotRules(10): expected nil, got %v", got)
++	}
++
++	wantFailed := []string{"data.authz.deny"}
++	if got := p.FailedRules(); !slices.Equal(got, wantFailed) {
++		t.Errorf("FailedRules: expected %v, got %v", wantFailed, got)
++	}
++
++	wantSucceeded := []string{"data.authz.allow", "data.authz.allow2", "data.other.thing"}
++	if got := p.SucceededRules(); !slices.Equal(got, wantSucceeded) {
++		t.Errorf("SucceededRules: expected %v, got %v", wantSucceeded, got)
++	}
++
++	wantPackages := []string{"data.authz", "data.other"}
++	if got := p.Packages(); !slices.Equal(got, wantPackages) {
++		t.Errorf("Packages: expected %v, got %v", wantPackages, got)
++	}
++
++	filtered := p.FilterByPackage("data.authz")
++	if filtered == nil {
++		t.Fatal("FilterByPackage: expected non-nil")
++	}
++	if got := filtered.RulePaths(); !slices.Equal(got, []string{"data.authz.allow", "data.authz.allow2", "data.authz.deny"}) {
++		t.Errorf("FilterByPackage(data.authz): got %v", got)
++	}
++	// deep copy check
++	filtered.stats["data.authz.allow"].Evals = 99
++	if p.Stat("data.authz.allow").Evals != 3 {
++		t.Error("FilterByPackage: stats must be deep-copied")
++	}
++
++	// Merge
++	other := newTestProfile(t)
++	merged := p.Merge(other)
++	if merged == nil {
++		t.Fatal("Merge: expected non-nil")
++	}
++	if got := merged.Stat("data.authz.allow").Evals; got != 6 {
++		t.Errorf("Merge: expected 6 evals for allow, got %d", got)
++	}
++	if got := merged.Stat("data.authz.deny").Successes; got != 0 {
++		t.Errorf("Merge: expected 0 successes for deny, got %d", got)
++	}
++	if got := merged.Stat("data.other.thing").Evals; got != 10 {
++		t.Errorf("Merge: expected 10 evals for thing, got %d", got)
++	}
++	if !p.Merge(nil).Equal(p) {
++		t.Error("Merge: one-nil merge should equal the other side")
++	}
++	if p.Merge(nil) != p {
++		t.Error("Merge: one-nil merge should return the non-nil side")
++	}
++	if !other.Merge(nil).Equal(other) {
++		t.Error("Merge: one-nil merge should equal the other side")
++	}
++
++	// PackageStats
++	ps := p.PackageStats()
++	if ps == nil {
++		t.Fatal("PackageStats: expected non-nil")
++	}
++	if got := ps["data.authz"].Evals; got != 6 {
++		t.Errorf("PackageStats(data.authz): expected 6 evals, got %d", got)
++	}
++	if got := ps["data.authz"].Successes; got != 3 {
++		t.Errorf("PackageStats(data.authz): expected 3 successes, got %d", got)
++	}
++	if got := ps["data.other"].Evals; got != 5 {
++		t.Errorf("PackageStats(data.other): expected 5 evals, got %d", got)
++	}
++
++	// ContainsRule
++	if !p.ContainsRule("data.authz.allow") {
++		t.Error("ContainsRule: expected true")
++	}
++	if p.ContainsRule("data.authz.missing") {
++		t.Error("ContainsRule: expected false")
++	}
++
++	// Summary
++	wantSummary := "profile: 4 rules, 11 evals, 4 successes"
++	if p.Summary() != wantSummary {
++		t.Errorf("Summary: expected %q, got %q", wantSummary, p.Summary())
++	}
++
++	// Equal
++	if !p.Equal(newTestProfile(t)) {
++		t.Error("Equal: expected true for identical profiles")
++	}
++	otherDiff := newTestProfile(t)
++	otherDiff.stats["data.authz.allow"].Evals = 99
++	if p.Equal(otherDiff) {
++		t.Error("Equal: expected false for different counts")
++	}
++
++	// String
++	wantString := "Profile:\n  data.authz.allow: evals=3 successes=2\n  data.authz.allow2: evals=1 successes=1\n  data.authz.deny: evals=2 successes=0\n  data.other.thing: evals=5 successes=1\n"
++	if p.String() != wantString {
++		t.Errorf("String: expected %q, got %q", wantString, p.String())
++	}
++
++	// Diff
++	diff := p.Diff(other)
++	if diff == nil {
++		t.Fatal("Diff: expected non-nil")
++	}
++	if diff.HasChanges() {
++		t.Errorf("Diff(identical): expected no changes, got %+v", diff)
++	}
++	if diff.Added != nil || diff.Removed != nil || diff.Changed != nil {
++		t.Errorf("Diff(identical): all fields must be nil, got %+v", diff)
++	}
++
++	other2 := newTestProfile(t)
++	other2.stats["data.authz.allow"] = &RuleStat{Evals: 5, Successes: 3}
++	other2.stats["data.authz.new"] = &RuleStat{Evals: 2, Successes: 1}
++	delete(other2.stats, "data.authz.allow2")
++	diff2 := p.Diff(other2)
++	if !diff2.HasChanges() {
++		t.Error("Diff: expected changes")
++	}
++	if diff2.Added == nil || diff2.Added["data.authz.new"] == nil || diff2.Added["data.authz.new"].Evals != 2 {
++		t.Errorf("Diff: expected added rule data.authz.new, got %+v", diff2.Added)
++	}
++	if diff2.Removed == nil || diff2.Removed["data.authz.allow2"] == nil || diff2.Removed["data.authz.allow2"].Evals != 1 {
++		t.Errorf("Diff: expected removed rule data.authz.allow2, got %+v", diff2.Removed)
++	}
++	delta := diff2.Changed["data.authz.allow"]
++	if delta == nil {
++		t.Fatal("Diff: expected changed rule data.authz.allow")
++	}
++	if delta.EvalsDelta != 2 || delta.SuccessesDelta != 1 {
++		t.Errorf("Diff: expected delta {2, 1}, got %+v", delta)
++	}
++}
++
++func TestRuleStatMethods(t *testing.T) {
++	s := &RuleStat{Evals: 4, Successes: 1}
++	if got := s.SuccessRate(); got != 0.25 {
++		t.Errorf("SuccessRate: expected 0.25, got %f", got)
++	}
++	if got := s.String(); got != "evals=4 successes=1" {
++		t.Errorf("String: expected %q, got %q", "evals=4 successes=1", got)
++	}
++	zero := &RuleStat{Evals: 0, Successes: 0}
++	if got := zero.SuccessRate(); got != 0 {
++		t.Errorf("SuccessRate(zero): expected 0, got %f", got)
++	}
++	if got := zero.String(); got != "evals=0 successes=0" {
++		t.Errorf("String(zero): expected %q, got %q", "evals=0 successes=0", got)
++	}
++}
++
++func TestProfileStringAndSummary(t *testing.T) {
++	p := newTestProfile(t)
++	str := p.String()
++	if !strings.HasPrefix(str, "Profile:\n") {
++		t.Errorf("String: expected 'Profile:\\n' prefix, got %q", str)
++	}
++	if !strings.Contains(str, "data.authz.allow: evals=3 successes=2\n") {
++		t.Errorf("String: expected allow line, got %q", str)
++	}
++	if p.Summary() != "profile: 4 rules, 11 evals, 4 successes" {
++		t.Errorf("Summary: unexpected %q", p.Summary())
++	}
++}
++
++func TestProfileDiffNilOther(t *testing.T) {
++	p := newTestProfile(t)
++	diff := p.Diff(nil)
++	if diff == nil {
++		t.Fatal("Diff(nil): expected non-nil")
++	}
++	if diff.Added != nil {
++		t.Errorf("Diff(nil): expected nil added, got %+v", diff.Added)
++	}
++	if diff.Removed == nil || len(diff.Removed) != 4 {
++		t.Errorf("Diff(nil): expected 4 removed rules, got %+v", diff.Removed)
++	}
++	if diff.Changed != nil {
++		t.Errorf("Diff(nil): expected nil changed, got %+v", diff.Changed)
++	}
++	if !diff.HasChanges() {
++		t.Error("Diff(nil): expected changes")
++	}
++}
+diff --git a/v1/rego/rego.go b/v1/rego/rego.go
+index a69dba1bb..613bfa156 100644
+--- a/v1/rego/rego.go
++++ b/v1/rego/rego.go
+@@ -125,6 +125,7 @@ type EvalContext struct {
+ 	baseCache                   topdown.BaseCache
+ 	tracing                     tracing.Options
+ 	externalCancel              topdown.Cancel // Note(philip): If non-nil, the cancellation is handled outside of this package.
++	ruleProfile                 bool
+ }
+ 
+ func (e *EvalContext) RawInput() *any {
+@@ -448,6 +449,7 @@ func (pq preparedQuery) newEvalContext(ctx context.Context, options []EvalOption
+ 		capabilities:             pq.r.capabilities,
+ 		strictBuiltinErrors:      pq.r.strictBuiltinErrors,
+ 		tracing:                  pq.r.distributedTracingOpts,
++		ruleProfile:              pq.r.ruleProfile,
+ 	}
+ 
+ 	for _, o := range options {
+@@ -667,6 +669,7 @@ type Rego struct {
+ 	compilerHook                func(*ast.Compiler)
+ 	evalMode                    *ast.CompilerEvalMode
+ 	filter                      filter.LoaderFilter
++	ruleProfile                 bool
+ }
+ 
+ func (r *Rego) RegoVersion() ast.RegoVersion {
+@@ -2285,6 +2288,8 @@ func (r *Rego) eval(ctx context.Context, ectx *EvalContext) (ResultSet, error) {
+ 		q = q.WithQueryTracer(ectx.queryTracers[i])
+ 	}
+ 
++	q, profiler := ruleProfilerForQuery(q, ectx.ruleProfile)
++
+ 	if ectx.parsedInput != nil {
+ 		q = q.WithInput(ast.NewTerm(ectx.parsedInput))
+ 	}
+@@ -2318,6 +2323,7 @@ func (r *Rego) eval(ctx context.Context, ectx *EvalContext) (ResultSet, error) {
+ 		if err != nil {
+ 			return err
+ 		}
++		attachProfile(&result, profiler)
+ 		rs = append(rs, result)
+ 		return nil
+ 	})
+diff --git a/v1/rego/result_noprofile.go b/v1/rego/result_noprofile.go
+new file mode 100644
+index 000000000..5b4e75a25
+--- /dev/null
++++ b/v1/rego/result_noprofile.go
+@@ -0,0 +1,9 @@
++//go:build !profile
++
++package rego
++
++// Result defines the output of Rego evaluation.
++type Result struct {
++	Expressions []*ExpressionValue `json:"expressions"`
++	Bindings    Vars               `json:"bindings,omitempty"`
++}
+diff --git a/v1/rego/result_profile.go b/v1/rego/result_profile.go
+new file mode 100644
+index 000000000..effefd8b1
+--- /dev/null
++++ b/v1/rego/result_profile.go
+@@ -0,0 +1,10 @@
++//go:build profile
++
++package rego
++
++// Result defines the output of Rego evaluation.
++type Result struct {
++	Expressions []*ExpressionValue `json:"expressions"`
++	Bindings    Vars               `json:"bindings,omitempty"`
++	Profile     *EvalProfile       `json:"-"`
++}
+diff --git a/v1/rego/resultset.go b/v1/rego/resultset.go
+index f1618799e..aa9d75eff 100644
+--- a/v1/rego/resultset.go
++++ b/v1/rego/resultset.go
+@@ -26,12 +26,6 @@ func (v Vars) WithoutWildcards() Vars {
+ 	return n
+ }
+ 
+-// Result defines the output of Rego evaluation.
+-type Result struct {
+-	Expressions []*ExpressionValue `json:"expressions"`
+-	Bindings    Vars               `json:"bindings,omitempty"`
+-}
+-
+ func newResult() Result {
+ 	return Result{
+ 		Bindings: Vars{},

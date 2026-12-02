@@ -1,0 +1,1552 @@
+diff --git a/pkg/orderedmap/jsonpath.go b/pkg/orderedmap/jsonpath.go
+new file mode 100644
+index 0000000..126d417
+--- /dev/null
++++ b/pkg/orderedmap/jsonpath.go
+@@ -0,0 +1,1183 @@
++// Copyright 2024 The Carvel Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package orderedmap
++
++import (
++	"fmt"
++	"math"
++	"strconv"
++	"strings"
++	"unicode/utf8"
++)
++
++// SyntaxError is returned when a JSONPath expression cannot be parsed.
++type SyntaxError struct {
++	Message  string
++	Position int
++}
++
++func (e *SyntaxError) Error() string {
++	return fmt.Sprintf("syntax error at position %d: %s", e.Position, e.Message)
++}
++
++// Query evaluates path against doc and returns the matching values.
++// An empty slice is returned when there are no matches.
++// A *SyntaxError is returned when the path is malformed.
++func Query(doc interface{}, path string) ([]interface{}, error) {
++	segments, err := parsePath(path)
++	if err != nil {
++		return nil, err
++	}
++	result := applySegments([]interface{}{doc}, segments)
++	if result == nil {
++		result = []interface{}{}
++	}
++	return result, nil
++}
++
++// QueryOne evaluates path against doc and returns the first matching value.
++// It returns (nil, false, nil) when there is no match.
++func QueryOne(doc interface{}, path string) (interface{}, bool, error) {
++	results, err := Query(doc, path)
++	if err != nil {
++		return nil, false, err
++	}
++	if len(results) == 0 {
++		return nil, false, nil
++	}
++	return results[0], true, nil
++}
++
++// --- AST ---
++
++type segment interface{}
++
++type keySegment struct{ key string }
++
++type unionItem struct {
++	isKey bool
++	key   string
++	index int
++}
++
++type unionSegment struct{ items []unionItem }
++
++type filterSegment struct{ expr expr }
++
++type recursiveKind int
++
++const (
++	recursiveStar recursiveKind = iota
++	recursiveKeys
++)
++
++type recursiveSegment struct {
++	kind recursiveKind
++	keys []string
++}
++
++type lengthSegment struct{}
++
++type scriptSegment struct{ expr expr }
++
++// --- expressions ---
++
++type expr interface{}
++
++type numberExpr struct{ value float64 }
++
++type stringExpr struct{ value string }
++
++type booleanExpr struct{ value bool }
++
++type nullExpr struct{}
++
++type atExpr struct{}
++
++type binaryExpr struct {
++	op    string
++	left  expr
++	right expr
++}
++
++type unaryExpr struct {
++	op      string
++	operand expr
++}
++
++type postfixExpr struct {
++	kind    string // "key", "index", "length"
++	value   string
++	index   int
++	operand expr
++}
++
++type callExpr struct {
++	name string
++	arg  expr
++}
++
++type comparisonExpr struct {
++	op    string
++	left  expr
++	right expr
++}
++
++type andExpr struct {
++	left  expr
++	right expr
++}
++
++type orExpr struct {
++	left  expr
++	right expr
++}
++
++// --- parser ---
++
++type parser struct {
++	input string
++	pos   int
++}
++
++func parsePath(input string) ([]segment, error) {
++	if len(input) == 0 {
++		return nil, &SyntaxError{Message: "path is empty", Position: 0}
++	}
++	if input[0] != '$' {
++		return nil, &SyntaxError{Message: "path must start with '$'", Position: 0}
++	}
++	p := &parser{input: input, pos: 1}
++	var segments []segment
++	p.skipSpace()
++	for p.pos < len(p.input) {
++		c := p.peek()
++		if c == '.' {
++			p.pos++
++			if p.peek() == '.' {
++				p.pos++
++				seg, err := p.parseRecursive()
++				if err != nil {
++					return nil, err
++				}
++				segments = append(segments, seg)
++			} else {
++				seg, err := p.parseDotSegment()
++				if err != nil {
++					return nil, err
++				}
++				segments = append(segments, seg)
++			}
++		} else if c == '[' {
++			p.pos++
++			seg, err := p.parseBracket()
++			if err != nil {
++				return nil, err
++			}
++			segments = append(segments, seg)
++		} else {
++			return nil, p.syntaxError("unexpected character %q", c)
++		}
++		p.skipSpace()
++	}
++	return segments, nil
++}
++
++func (p *parser) peek() byte {
++	if p.pos >= len(p.input) {
++		return 0
++	}
++	return p.input[p.pos]
++}
++
++func (p *parser) peekAt(n int) byte {
++	if p.pos+n >= len(p.input) {
++		return 0
++	}
++	return p.input[p.pos+n]
++}
++
++func (p *parser) skipSpace() {
++	for p.pos < len(p.input) {
++		c := p.input[p.pos]
++		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
++			p.pos++
++		} else {
++			break
++		}
++	}
++}
++
++func (p *parser) syntaxError(format string, args ...interface{}) *SyntaxError {
++	return &SyntaxError{Message: fmt.Sprintf(format, args...), Position: p.pos}
++}
++
++func (p *parser) parseRecursive() (segment, error) {
++	p.skipSpace()
++	c := p.peek()
++	if c == '*' {
++		p.pos++
++		return &recursiveSegment{kind: recursiveStar}, nil
++	}
++	if c == '[' {
++		p.pos++
++		items, err := p.parseUnion(true)
++		if err != nil {
++			return nil, err
++		}
++		p.skipSpace()
++		if p.peek() != ']' {
++			return nil, p.syntaxError("expected ']'")
++		}
++		p.pos++
++		keys := make([]string, 0, len(items))
++		for _, item := range items {
++			if !item.isKey {
++				return nil, p.syntaxError("indices are not allowed in recursive descent")
++			}
++			keys = append(keys, item.key)
++		}
++		return &recursiveSegment{kind: recursiveKeys, keys: keys}, nil
++	}
++	ident, err := p.parseIdent()
++	if err != nil {
++		return nil, err
++	}
++	if ident == "" {
++		return nil, p.syntaxError("expected identifier")
++	}
++	return &recursiveSegment{kind: recursiveKeys, keys: []string{ident}}, nil
++}
++
++func (p *parser) parseDotSegment() (segment, error) {
++	p.skipSpace()
++	if strings.HasPrefix(p.input[p.pos:], "length") {
++		rest := p.input[p.pos+len("length"):]
++		trimmed := strings.TrimLeft(rest, " \t")
++		if strings.HasPrefix(trimmed, "(") {
++			p.pos += len("length")
++			p.skipSpace()
++			p.pos++ // consume '('
++			p.skipSpace()
++			if p.peek() != ')' {
++				return nil, p.syntaxError("expected ')'")
++			}
++			p.pos++
++			return &lengthSegment{}, nil
++		}
++	}
++	ident, err := p.parseIdent()
++	if err != nil {
++		return nil, err
++	}
++	if ident == "" {
++		return nil, p.syntaxError("expected identifier")
++	}
++	return &keySegment{key: ident}, nil
++}
++
++func (p *parser) parseIdent() (string, error) {
++	start := p.pos
++	for p.pos < len(p.input) {
++		c := p.input[p.pos]
++		if isIdentChar(c) {
++			p.pos++
++		} else {
++			break
++		}
++	}
++	return p.input[start:p.pos], nil
++}
++
++func isIdentChar(c byte) bool {
++	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
++}
++
++func (p *parser) parseBracket() (segment, error) {
++	p.skipSpace()
++	c := p.peek()
++	if c == '?' {
++		p.pos++
++		p.skipSpace()
++		if p.peek() != '(' {
++			return nil, p.syntaxError("expected '('")
++		}
++		p.pos++
++		p.skipSpace()
++		filterExpr, err := p.parseFilterExpr()
++		if err != nil {
++			return nil, err
++		}
++		p.skipSpace()
++		if p.peek() != ')' {
++			return nil, p.syntaxError("expected ')'")
++		}
++		p.pos++
++		p.skipSpace()
++		if p.peek() != ']' {
++			return nil, p.syntaxError("expected ']'")
++		}
++		p.pos++
++		return &filterSegment{expr: filterExpr}, nil
++	}
++	if c == '(' {
++		p.pos++
++		p.skipSpace()
++		scriptExpr, err := p.parseScriptExpr()
++		if err != nil {
++			return nil, err
++		}
++		p.skipSpace()
++		if p.peek() != ')' {
++			return nil, p.syntaxError("expected ')'")
++		}
++		p.pos++
++		p.skipSpace()
++		if p.peek() != ']' {
++			return nil, p.syntaxError("expected ']'")
++		}
++		p.pos++
++		return &scriptSegment{expr: scriptExpr}, nil
++	}
++	items, err := p.parseUnion(false)
++	if err != nil {
++		return nil, err
++	}
++	p.skipSpace()
++	if p.peek() != ']' {
++		return nil, p.syntaxError("expected ']'")
++	}
++	p.pos++
++	return &unionSegment{items: items}, nil
++}
++
++func (p *parser) parseUnion(recursive bool) ([]unionItem, error) {
++	var items []unionItem
++	p.skipSpace()
++	if p.peek() == ']' {
++		return nil, p.syntaxError("empty union")
++	}
++	for {
++		p.skipSpace()
++		c := p.peek()
++		if c == '\'' || c == '"' {
++			s, err := p.parseQuotedString()
++			if err != nil {
++				return nil, err
++			}
++			items = append(items, unionItem{isKey: true, key: s})
++		} else if c == '-' || (c >= '0' && c <= '9') {
++			if recursive {
++				return nil, p.syntaxError("indices are not allowed in recursive descent")
++			}
++			n, err := p.parseNumber()
++			if err != nil {
++				return nil, err
++			}
++			if n != math.Trunc(n) {
++				return nil, p.syntaxError("index must be an integer")
++			}
++			items = append(items, unionItem{isKey: false, index: int(n)})
++		} else {
++			return nil, p.syntaxError("expected a string key or an index")
++		}
++		p.skipSpace()
++		if p.peek() == ',' {
++			p.pos++
++			continue
++		}
++		break
++	}
++	return items, nil
++}
++
++func (p *parser) parseNumber() (float64, error) {
++	start := p.pos
++	if p.peek() == '-' {
++		p.pos++
++	}
++	for p.pos < len(p.input) && p.input[p.pos] >= '0' && p.input[p.pos] <= '9' {
++		p.pos++
++	}
++	if p.peek() == '.' {
++		p.pos++
++		for p.pos < len(p.input) && p.input[p.pos] >= '0' && p.input[p.pos] <= '9' {
++			p.pos++
++		}
++	}
++	if p.pos == start || p.pos == start+1 && p.input[start] == '-' {
++		return 0, p.syntaxError("expected a number")
++	}
++	n, err := strconv.ParseFloat(p.input[start:p.pos], 64)
++	if err != nil {
++		return 0, p.syntaxError("invalid number %q", p.input[start:p.pos])
++	}
++	return n, nil
++}
++
++func (p *parser) parseQuotedString() (string, error) {
++	quote := p.input[p.pos]
++	p.pos++
++	var b strings.Builder
++	for {
++		if p.pos >= len(p.input) {
++			return "", p.syntaxError("unterminated string")
++		}
++		c := p.input[p.pos]
++		if c == quote {
++			p.pos++
++			return b.String(), nil
++		}
++		if c == '\\' {
++			p.pos++
++			if p.pos >= len(p.input) {
++				return "", p.syntaxError("unterminated escape")
++			}
++			e := p.input[p.pos]
++			p.pos++
++			switch e {
++			case 'n':
++				b.WriteByte('\n')
++			case 't':
++				b.WriteByte('\t')
++			case 'r':
++				b.WriteByte('\r')
++			case '\\':
++				b.WriteByte('\\')
++			case '\'':
++				b.WriteByte('\'')
++			case '"':
++				b.WriteByte('"')
++			case 'u':
++				if p.pos+4 > len(p.input) {
++					return "", p.syntaxError("invalid unicode escape")
++				}
++				hex := p.input[p.pos : p.pos+4]
++				p.pos += 4
++				cp, err := strconv.ParseInt(hex, 16, 32)
++				if err != nil {
++					return "", p.syntaxError("invalid unicode escape")
++				}
++				b.WriteString(string(rune(cp)))
++			default:
++				return "", p.syntaxError("unknown escape \\%c", e)
++			}
++			continue
++		}
++		b.WriteByte(c)
++		p.pos++
++	}
++}
++
++// --- expression parser ---
++
++func (p *parser) parseScriptExpr() (expr, error) {
++	return p.parseFilterExpr()
++}
++
++func (p *parser) parseFilterExpr() (expr, error) {
++	return p.parseOr()
++}
++
++func (p *parser) parseOr() (expr, error) {
++	left, err := p.parseAnd()
++	if err != nil {
++		return nil, err
++	}
++	for {
++		p.skipSpace()
++		if strings.HasPrefix(p.input[p.pos:], "||") {
++			p.pos += 2
++			right, err := p.parseAnd()
++			if err != nil {
++				return nil, err
++			}
++			left = orExpr{left, right}
++			continue
++		}
++		return left, nil
++	}
++}
++
++func (p *parser) parseAnd() (expr, error) {
++	left, err := p.parseComparison()
++	if err != nil {
++		return nil, err
++	}
++	for {
++		p.skipSpace()
++		if strings.HasPrefix(p.input[p.pos:], "&&") {
++			p.pos += 2
++			right, err := p.parseComparison()
++			if err != nil {
++				return nil, err
++			}
++			left = andExpr{left, right}
++			continue
++		}
++		return left, nil
++	}
++}
++
++func (p *parser) parseComparison() (expr, error) {
++	left, err := p.parseAdditive()
++	if err != nil {
++		return nil, err
++	}
++	p.skipSpace()
++	for _, op := range []string{"==", "!=", "<=", ">=", "<", ">"} {
++		if strings.HasPrefix(p.input[p.pos:], op) {
++			p.pos += len(op)
++			right, err := p.parseLiteral()
++			if err != nil {
++				return nil, err
++			}
++			return comparisonExpr{op: op, left: left, right: right}, nil
++		}
++	}
++	return left, nil
++}
++
++func (p *parser) parseLiteral() (expr, error) {
++	p.skipSpace()
++	c := p.peek()
++	if c == '\'' || c == '"' {
++		s, err := p.parseQuotedString()
++		if err != nil {
++			return nil, err
++		}
++		return stringExpr{s}, nil
++	}
++	if c == '-' || (c >= '0' && c <= '9') {
++		n, err := p.parseNumber()
++		if err != nil {
++			return nil, err
++		}
++		return numberExpr{n}, nil
++	}
++	if strings.HasPrefix(p.input[p.pos:], "true") && !isIdentChar(p.peekAt(4)) {
++		p.pos += 4
++		return booleanExpr{true}, nil
++	}
++	if strings.HasPrefix(p.input[p.pos:], "false") && !isIdentChar(p.peekAt(5)) {
++		p.pos += 5
++		return booleanExpr{false}, nil
++	}
++	if strings.HasPrefix(p.input[p.pos:], "null") && !isIdentChar(p.peekAt(4)) {
++		p.pos += 4
++		return nullExpr{}, nil
++	}
++	return nil, p.syntaxError("expected a literal value")
++}
++
++func (p *parser) parseAdditive() (expr, error) {
++	left, err := p.parseMultiplicative()
++	if err != nil {
++		return nil, err
++	}
++	for {
++		p.skipSpace()
++		c := p.peek()
++		if c == '+' || c == '-' {
++			p.pos++
++			right, err := p.parseMultiplicative()
++			if err != nil {
++				return nil, err
++			}
++			left = binaryExpr{op: string(c), left: left, right: right}
++			continue
++		}
++		return left, nil
++	}
++}
++
++func (p *parser) parseMultiplicative() (expr, error) {
++	left, err := p.parseUnary()
++	if err != nil {
++		return nil, err
++	}
++	for {
++		p.skipSpace()
++		c := p.peek()
++		if c == '*' || c == '/' || c == '%' {
++			p.pos++
++			right, err := p.parseUnary()
++			if err != nil {
++				return nil, err
++			}
++			left = binaryExpr{op: string(c), left: left, right: right}
++			continue
++		}
++		return left, nil
++	}
++}
++
++func (p *parser) parseUnary() (expr, error) {
++	p.skipSpace()
++	c := p.peek()
++	if c == '-' {
++		p.pos++
++		operand, err := p.parseUnary()
++		if err != nil {
++			return nil, err
++		}
++		return unaryExpr{op: "-", operand: operand}, nil
++	}
++	if c == '+' {
++		p.pos++
++		return p.parseUnary()
++	}
++	return p.parsePostfix()
++}
++
++func (p *parser) parsePostfix() (expr, error) {
++	left, err := p.parsePrimary()
++	if err != nil {
++		return nil, err
++	}
++	for {
++		p.skipSpace()
++		c := p.peek()
++		if c == '.' {
++			p.pos++
++			p.skipSpace()
++			if strings.HasPrefix(p.input[p.pos:], "length") {
++				rest := p.input[p.pos+len("length"):]
++				trimmed := strings.TrimLeft(rest, " \t")
++				if strings.HasPrefix(trimmed, "(") {
++					p.pos += len("length")
++					p.skipSpace()
++					p.pos++ // consume '('
++					p.skipSpace()
++					if p.peek() != ')' {
++						return nil, p.syntaxError("expected ')'")
++					}
++					p.pos++
++					left = postfixExpr{kind: "length", operand: left}
++					continue
++				}
++				if trimmed == "" || !isIdentChar(trimmed[0]) {
++					// bare .length (e.g. @.length in scripts)
++					p.pos += len("length")
++					left = postfixExpr{kind: "length", operand: left}
++					continue
++				}
++				if trimmed[0] == '-' && len(trimmed) > 1 && trimmed[1] >= '0' && trimmed[1] <= '9' {
++					// length - N (e.g. @.length-1)
++					p.pos += len("length")
++					left = postfixExpr{kind: "length", operand: left}
++					continue
++				}
++			}
++			ident, err := p.parseIdent()
++			if err != nil {
++				return nil, err
++			}
++			if ident == "" {
++				return nil, p.syntaxError("expected identifier")
++			}
++			if ident == "length" {
++				// bare .length acts as the length selector (e.g. @.length in scripts)
++				left = postfixExpr{kind: "length", operand: left}
++				continue
++			}
++			left = postfixExpr{kind: "key", value: ident, operand: left}
++			continue
++		}
++		if c == '[' {
++			p.pos++
++			p.skipSpace()
++			cc := p.peek()
++			if cc == '\'' || cc == '"' {
++				s, err := p.parseQuotedString()
++				if err != nil {
++					return nil, err
++				}
++				p.skipSpace()
++				if p.peek() != ']' {
++					return nil, p.syntaxError("expected ']'")
++				}
++				p.pos++
++				left = postfixExpr{kind: "key", value: s, operand: left}
++				continue
++			}
++			if cc == '-' || (cc >= '0' && cc <= '9') {
++				n, err := p.parseNumber()
++				if err != nil {
++					return nil, err
++				}
++				if n != math.Trunc(n) {
++					return nil, p.syntaxError("index must be an integer")
++				}
++				p.skipSpace()
++				if p.peek() != ']' {
++					return nil, p.syntaxError("expected ']'")
++				}
++				p.pos++
++				left = postfixExpr{kind: "index", index: int(n), operand: left}
++				continue
++			}
++			return nil, p.syntaxError("expected ']'")
++		}
++		return left, nil
++	}
++}
++
++func (p *parser) parsePrimary() (expr, error) {
++	p.skipSpace()
++	c := p.peek()
++	if c == '(' {
++		p.pos++
++		p.skipSpace()
++		inner, err := p.parseOr()
++		if err != nil {
++			return nil, err
++		}
++		p.skipSpace()
++		if p.peek() != ')' {
++			return nil, p.syntaxError("expected ')'")
++		}
++		p.pos++
++		return inner, nil
++	}
++	if c == '@' {
++		p.pos++
++		return atExpr{}, nil
++	}
++	if c == '\'' || c == '"' {
++		s, err := p.parseQuotedString()
++		if err != nil {
++			return nil, err
++		}
++		return stringExpr{s}, nil
++	}
++	if c == '-' || (c >= '0' && c <= '9') {
++		n, err := p.parseNumber()
++		if err != nil {
++			return nil, err
++		}
++		return numberExpr{n}, nil
++	}
++	if strings.HasPrefix(p.input[p.pos:], "true") && !isIdentChar(p.peekAt(4)) {
++		p.pos += 4
++		return booleanExpr{true}, nil
++	}
++	if strings.HasPrefix(p.input[p.pos:], "false") && !isIdentChar(p.peekAt(5)) {
++		p.pos += 5
++		return booleanExpr{false}, nil
++	}
++	if strings.HasPrefix(p.input[p.pos:], "null") && !isIdentChar(p.peekAt(4)) {
++		p.pos += 4
++		return nullExpr{}, nil
++	}
++	if strings.HasPrefix(p.input[p.pos:], "length") {
++		rest := p.input[p.pos+len("length"):]
++		trimmed := strings.TrimLeft(rest, " \t")
++		if strings.HasPrefix(trimmed, "(") {
++			p.pos += len("length")
++			p.skipSpace()
++			p.pos++ // consume '('
++			p.skipSpace()
++			arg, err := p.parseAdditive()
++			if err != nil {
++				return nil, err
++			}
++			p.skipSpace()
++			if p.peek() != ')' {
++				return nil, p.syntaxError("expected ')'")
++			}
++			p.pos++
++			return callExpr{name: "length", arg: arg}, nil
++		}
++	}
++	return nil, p.syntaxError("expected an expression")
++}
++
++// --- evaluation ---
++
++func applySegments(nodes []interface{}, segments []segment) []interface{} {
++	if len(segments) == 0 {
++		return nodes
++	}
++	seg := segments[0]
++	rest := segments[1:]
++	var out []interface{}
++	for _, node := range nodes {
++		switch s := seg.(type) {
++		case *keySegment:
++			m, ok := node.(*Map)
++			if !ok {
++				continue
++			}
++			if v, found := m.Get(s.key); found {
++				out = append(out, applySegments([]interface{}{v}, rest)...)
++			}
++		case *unionSegment:
++			for _, item := range s.items {
++				if item.isKey {
++					m, ok := node.(*Map)
++					if !ok {
++						continue
++					}
++					if v, found := m.Get(item.key); found {
++						out = append(out, applySegments([]interface{}{v}, rest)...)
++					}
++				} else {
++					arr, ok := node.([]interface{})
++					if !ok {
++						continue
++					}
++					idx := item.index
++					if idx < 0 {
++						idx += len(arr)
++					}
++					if idx < 0 || idx >= len(arr) {
++						continue
++					}
++					out = append(out, applySegments([]interface{}{arr[idx]}, rest)...)
++				}
++			}
++		case *filterSegment:
++			var children []interface{}
++			switch v := node.(type) {
++			case []interface{}:
++				children = v
++			case *Map:
++				v.Iterate(func(_, val interface{}) {
++					children = append(children, val)
++				})
++			}
++			for _, child := range children {
++				if truthy(evalExpr(child, s.expr)) {
++					out = append(out, applySegments([]interface{}{child}, rest)...)
++				}
++			}
++		case *recursiveSegment:
++			var descend []interface{}
++			if s.kind == recursiveStar {
++				descend = collectDescendants(node)
++			} else {
++				for _, d := range collectDescendants(node) {
++					m, ok := d.(*Map)
++					if !ok {
++						continue
++					}
++					for _, key := range s.keys {
++						if v, found := m.Get(key); found {
++							descend = append(descend, v)
++						}
++					}
++				}
++			}
++			for _, v := range descend {
++				out = append(out, applySegments([]interface{}{v}, rest)...)
++			}
++		case *lengthSegment:
++			if v, ok := lengthOf(node); ok {
++				out = append(out, applySegments([]interface{}{v}, rest)...)
++			}
++		case *scriptSegment:
++			if v, ok := evalScript(node, s.expr); ok {
++				n, ok := asNumber(v)
++				if !ok {
++					continue
++				}
++				arr, ok := node.([]interface{})
++				if !ok {
++					continue
++				}
++				idx := int(n)
++				if idx < 0 {
++					idx += len(arr)
++				}
++				if idx < 0 || idx >= len(arr) {
++					continue
++				}
++				out = append(out, applySegments([]interface{}{arr[idx]}, rest)...)
++			}
++		}
++	}
++	return out
++}
++
++func collectDescendants(node interface{}) []interface{} {
++	var out []interface{}
++	var visit func(n interface{})
++	visit = func(n interface{}) {
++		out = append(out, n)
++		switch v := n.(type) {
++		case *Map:
++			v.Iterate(func(_, val interface{}) {
++				visit(val)
++			})
++		case []interface{}:
++			for _, item := range v {
++				visit(item)
++			}
++		}
++	}
++	visit(node)
++	return out
++}
++
++func lengthOf(node interface{}) (int, bool) {
++	switch v := node.(type) {
++	case []interface{}:
++		return len(v), true
++	case *Map:
++		return v.Len(), true
++	case string:
++		return utf8.RuneCountInString(v), true
++	}
++	return 0, false
++}
++
++func asNumber(v interface{}) (float64, bool) {
++	switch n := v.(type) {
++	case int:
++		return float64(n), true
++	case float64:
++		return n, true
++	}
++	return 0, false
++}
++
++func evalExpr(node interface{}, e expr) interface{} {
++	switch expr := e.(type) {
++	case numberExpr:
++		if expr.value == math.Trunc(expr.value) && math.Abs(expr.value) < 1e15 {
++			return int(expr.value)
++		}
++		return expr.value
++	case stringExpr:
++		return expr.value
++	case booleanExpr:
++		return expr.value
++	case nullExpr:
++		return nil
++	case atExpr:
++		return node
++	case binaryExpr:
++		left := evalExpr(node, expr.left)
++		right := evalExpr(node, expr.right)
++		if expr.op == "+" {
++			if ls, ok := left.(string); ok {
++				if rs, ok := right.(string); ok {
++					return ls + rs
++				}
++			}
++		}
++		ln, lok := asNumber(left)
++		rn, rok := asNumber(right)
++		if !lok || !rok {
++			return nil
++		}
++		isInt := isInt(left) && isInt(right)
++		switch expr.op {
++		case "+":
++			if isInt {
++				return int(ln + rn)
++			}
++			return ln + rn
++		case "-":
++			if isInt {
++				return int(ln - rn)
++			}
++			return ln - rn
++		case "*":
++			if isInt {
++				return int(ln * rn)
++			}
++			return ln * rn
++		case "/":
++			return ln / rn
++		case "%":
++			if isInt {
++				return int(ln) % int(rn)
++			}
++			return math.Mod(ln, rn)
++		}
++		return nil
++	case unaryExpr:
++		operand := evalExpr(node, expr.operand)
++		n, ok := asNumber(operand)
++		if !ok {
++			return nil
++		}
++		if expr.op == "-" {
++			if isInt(operand) {
++				return -int(n)
++			}
++			return -n
++		}
++		return operand
++	case postfixExpr:
++		operand := evalExpr(node, expr.operand)
++		switch expr.kind {
++		case "key":
++			m, ok := operand.(*Map)
++			if !ok {
++				return nil
++			}
++			v, found := m.Get(expr.value)
++			if !found {
++				return nil
++			}
++			return v
++		case "index":
++			arr, ok := operand.([]interface{})
++			if !ok {
++				return nil
++			}
++			idx := expr.index
++			if idx < 0 {
++				idx += len(arr)
++			}
++			if idx < 0 || idx >= len(arr) {
++				return nil
++			}
++			return arr[idx]
++		case "length":
++			v, ok := lengthOf(operand)
++			if !ok {
++				return nil
++			}
++			return v
++		}
++		return nil
++	case callExpr:
++		if expr.name == "length" {
++			arg := evalExpr(node, expr.arg)
++			v, ok := lengthOf(arg)
++			if !ok {
++				return nil
++			}
++			return v
++		}
++		return nil
++	case comparisonExpr:
++		left := evalExpr(node, expr.left)
++		right := evalExpr(node, expr.right)
++		switch expr.op {
++		case "==":
++			return equalValues(left, right)
++		case "!=":
++			return !equalValues(left, right)
++		case "<", "<=", ">", ">=":
++			return orderedCompare(expr.op, left, right)
++		}
++		return nil
++	case andExpr:
++		return truthy(evalExpr(node, expr.left)) && truthy(evalExpr(node, expr.right))
++	case orExpr:
++		return truthy(evalExpr(node, expr.left)) || truthy(evalExpr(node, expr.right))
++	}
++	return nil
++}
++
++func isInt(v interface{}) bool {
++	_, ok := v.(int)
++	return ok
++}
++
++func evalScript(node interface{}, e expr) (interface{}, bool) {
++	v := evalExpr(node, e)
++	if v == nil {
++		return nil, false
++	}
++	switch v.(type) {
++	case int, float64:
++		return v, true
++	}
++	return nil, false
++}
++
++func equalValues(l, r interface{}) bool {
++	if l == nil && r == nil {
++		return true
++	}
++	if l == nil || r == nil {
++		return false
++	}
++	switch lv := l.(type) {
++	case int:
++		switch rv := r.(type) {
++		case int:
++			return lv == rv
++		case float64:
++			return float64(lv) == rv
++		}
++		return false
++	case float64:
++		switch rv := r.(type) {
++		case int:
++			return float64(rv) == lv
++		case float64:
++			return lv == rv
++		}
++		return false
++	case string:
++		rs, ok := r.(string)
++		return ok && lv == rs
++	case bool:
++		rb, ok := r.(bool)
++		return ok && lv == rb
++	}
++	return false
++}
++
++func orderedCompare(op string, l, r interface{}) bool {
++	ln, lok := asNumber(l)
++	rn, rok := asNumber(r)
++	if lok && rok {
++		switch op {
++		case "<":
++			return ln < rn
++		case "<=":
++			return ln <= rn
++		case ">":
++			return ln > rn
++		case ">=":
++			return ln >= rn
++		}
++		return false
++	}
++	ls, lok := l.(string)
++	rs, rok := r.(string)
++	if lok && rok {
++		switch op {
++		case "<":
++			return ls < rs
++		case "<=":
++			return ls <= rs
++		case ">":
++			return ls > rs
++		case ">=":
++			return ls >= rs
++		}
++		return false
++	}
++	return false
++}
++
++func truthy(v interface{}) bool {
++	if v == nil {
++		return false
++	}
++	switch vv := v.(type) {
++	case bool:
++		return vv
++	case int:
++		return vv != 0
++	case float64:
++		return vv != 0
++	case string:
++		return vv != ""
++	case []interface{}:
++		return len(vv) > 0
++	case *Map:
++		return vv.Len() > 0
++	}
++	return true
++}
+diff --git a/pkg/orderedmap/jsonpath_test.go b/pkg/orderedmap/jsonpath_test.go
+new file mode 100644
+index 0000000..5c8f456
+--- /dev/null
++++ b/pkg/orderedmap/jsonpath_test.go
+@@ -0,0 +1,158 @@
++// Copyright 2024 The Carvel Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package orderedmap
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++func mustGet(m *Map, k string) interface{} {
++	v, _ := m.Get(k)
++	return v
++}
++
++func sanityDoc() *Map {
++	first := NewMap()
++	first.Set("a", 1)
++	first.Set("b", "x")
++	second := NewMap()
++	second.Set("a", 2)
++	second.Set("b", "y")
++	nested := NewMap()
++	nested.Set("a", 1)
++	nested.Set("b", "x")
++
++	m := NewMap()
++	m.Set("name", "ytt")
++	m.Set("my-key", "dash")
++	m.Set("num", 42)
++	m.Set("arr", []interface{}{"a", "b", "c"})
++	m.Set("nested", nested)
++	m.Set("items", []interface{}{first, second})
++	return m
++}
++
++func deepEq(a, b interface{}) bool {
++	if a == nil || b == nil {
++		return a == nil && b == nil
++	}
++	if va, ok := a.([]interface{}); ok {
++		vb, ok := b.([]interface{})
++		if !ok || len(va) != len(vb) {
++			return false
++		}
++		for i := range va {
++			if !deepEq(va[i], vb[i]) {
++				return false
++			}
++		}
++		return true
++	}
++	if ma, ok := a.(*Map); ok {
++		mb, ok := b.(*Map)
++		if !ok || ma.Len() != mb.Len() {
++			return false
++		}
++		ok = true
++		ma.Iterate(func(k, v interface{}) {
++			w, found := mb.Get(k)
++			if !found || !deepEq(v, w) {
++				ok = false
++			}
++		})
++		return ok
++	}
++	return reflect.DeepEqual(a, b)
++}
++
++func TestQuery(t *testing.T) {
++	doc := sanityDoc()
++	first := mustGet(doc, "items").([]interface{})[0].(*Map)
++	second := mustGet(doc, "items").([]interface{})[1].(*Map)
++
++	cases := []struct {
++		path string
++		want []interface{}
++	}{
++		{"$", []interface{}{doc}},
++		{"$.name", []interface{}{"ytt"}},
++		{"$.my-key", []interface{}{"dash"}},
++		{"$['name']", []interface{}{"ytt"}},
++		{"$[\"name\"]", []interface{}{"ytt"}},
++		{"$.arr[1]", []interface{}{"b"}},
++		{"$.arr[-1]", []interface{}{"c"}},
++		{"$.arr[9]", []interface{}{}},
++		{"$.arr[-9]", []interface{}{}},
++		{"$['name','num']", []interface{}{"ytt", 42}},
++		{"$[1,2]", []interface{}{}},
++		{"$.nested.a", []interface{}{1}},
++		{"$.arr.length()", []interface{}{3}},
++		{"$.nested.length()", []interface{}{2}},
++		{"$.name.length()", []interface{}{3}},
++		{"$.arr[(@.length-1)]", []interface{}{"c"}},
++		{"$.arr[(@.length - 2)]", []interface{}{"b"}},
++		{"$..num", []interface{}{42}},
++		{"$..a", []interface{}{1, 1, 2}},
++		{"$..*", []interface{}{doc, "ytt", "dash", 42, []interface{}{"a", "b", "c"}, "a", "b", "c", mustGet(doc, "nested"), 1, "x", mustGet(doc, "items"), first, 1, "x", second, 2, "y"}},
++		{"$.items[?(@.a == 1)]", []interface{}{first}},
++		{"$.items[?(@.a != 1)]", []interface{}{second}},
++		{"$.items[?(@.a >= 2)]", []interface{}{second}},
++		{"$.items[?(@.a <= 0)]", []interface{}{}},
++		{"$.items[?(@.b == 'x')]", []interface{}{first}},
++		{"$.items[?(@.b != 'y')]", []interface{}{first}},
++		{"$.items[?(@.a > 1 && @.b == 'y')]", []interface{}{second}},
++		{"$.items[?(@.a == 1 || @.b == 'y')]", []interface{}{first, second}},
++		{"$.items[?(@.a == 1 || @.a == 2 && @.b == 'x')]", []interface{}{first}},
++		{"$.items[?(@.a)]", []interface{}{first, second}},
++		{"$.items[?(@.a == 1 && @.a != 2)]", []interface{}{first}},
++		{"$.items[?(length(@.b) == 1)]", []interface{}{first, second}},
++		{"$.items[?(@.b.length() == 1)]", []interface{}{first, second}},
++		{"$.arr[?(@ == 'b')]", []interface{}{"b"}},
++		{"$.arr[?(@ != 'a')]", []interface{}{"b", "c"}},
++		{"$.arr[?(length(@) > 0)]", []interface{}{"a", "b", "c"}},
++		{"$.nested[?(@.a == 1)]", []interface{}{}},
++	}
++	for _, tc := range cases {
++		got, err := Query(doc, tc.path)
++		if err != nil {
++			t.Errorf("Query(%q) returned error: %v", tc.path, err)
++			continue
++		}
++		if !deepEq(got, tc.want) {
++			t.Errorf("Query(%q) = %v, want %v", tc.path, got, tc.want)
++		}
++	}
++}
++
++func TestQueryOne(t *testing.T) {
++	doc := sanityDoc()
++	v, found, err := QueryOne(doc, "$.arr[1]")
++	if err != nil || !found || v != "b" {
++		t.Errorf("got v=%v found=%v err=%v", v, found, err)
++	}
++	v, found, err = QueryOne(doc, "$.missing")
++	if err != nil || found || v != nil {
++		t.Errorf("got v=%v found=%v err=%v", v, found, err)
++	}
++}
++
++func TestSyntaxErrors(t *testing.T) {
++	for _, path := range []string{"abc", "", "$.", "$[?(@.a == 1", "$[?(@.a == 1]", "$[(@.length-1]", "$..['a',0]", "$['a'", "$.a[b]"} {
++		_, err := Query(NewMap(), path)
++		if err == nil {
++			t.Errorf("Query(%q) expected syntax error", path)
++			continue
++		}
++		se, ok := err.(*SyntaxError)
++		if !ok {
++			t.Errorf("Query(%q) error is %T, want *SyntaxError", path, err)
++			continue
++		}
++		if !strings.HasPrefix(se.Error(), "syntax error at position ") {
++			t.Errorf("Query(%q) error format: %v", path, se)
++		}
++	}
++}
+diff --git a/pkg/yttlibrary/all.go b/pkg/yttlibrary/all.go
+index 905b65c..c000dea 100644
+--- a/pkg/yttlibrary/all.go
++++ b/pkg/yttlibrary/all.go
+@@ -53,11 +53,12 @@ func NewAPI(
+ 		"sha256": SHA256API,
+ 
+ 		// Serializations
+-		"base64": Base64API,
+-		"json":   JSONAPI,
+-		"yaml":   YAMLAPI,
+-		"url":    URLAPI,
+-		"ip":     IPAPI,
++		"base64":   Base64API,
++		"json":     JSONAPI,
++		"yaml":     YAMLAPI,
++		"jsonpath": JSONPathAPI,
++		"url":      URLAPI,
++		"ip":       IPAPI,
+ 
+ 		// Templating
+ 		"template": NewTemplateModule(replaceNodeFunc).AsModule(),
+diff --git a/pkg/yttlibrary/jsonpath.go b/pkg/yttlibrary/jsonpath.go
+new file mode 100644
+index 0000000..3d26a35
+--- /dev/null
++++ b/pkg/yttlibrary/jsonpath.go
+@@ -0,0 +1,84 @@
++// Copyright 2024 The Carvel Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package yttlibrary
++
++import (
++	"fmt"
++
++	"carvel.dev/ytt/pkg/orderedmap"
++	"carvel.dev/ytt/pkg/template/core"
++	"github.com/k14s/starlark-go/starlark"
++	"github.com/k14s/starlark-go/starlarkstruct"
++)
++
++var (
++	// JSONPathAPI contains the definition of the @ytt:jsonpath module
++	JSONPathAPI = starlark.StringDict{
++		"jsonpath": &starlarkstruct.Module{
++			Name: "jsonpath",
++			Members: starlark.StringDict{
++				"query":     starlark.NewBuiltin("jsonpath.query", core.ErrWrapper(jsonpathModule{}.Query)),
++				"query_one": starlark.NewBuiltin("jsonpath.query_one", core.ErrWrapper(jsonpathModule{}.QueryOne)),
++			},
++		},
++	}
++)
++
++type jsonpathModule struct{}
++
++// Query is a core.StarlarkFunc that evaluates a JSONPath against a dict/list document.
++// It returns a starlark.List of results (empty when there are no matches).
++func (m jsonpathModule) Query(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
++	if args.Len() != 2 {
++		return starlark.None, fmt.Errorf("expected exactly two arguments")
++	}
++
++	doc, err := core.NewStarlarkValue(args.Index(0)).AsGoValue()
++	if err != nil {
++		return starlark.None, err
++	}
++
++	path, err := core.NewStarlarkValue(args.Index(1)).AsString()
++	if err != nil {
++		return starlark.None, err
++	}
++
++	results, err := orderedmap.Query(doc, path)
++	if err != nil {
++		return starlark.None, err
++	}
++
++	elems := []starlark.Value{}
++	for _, result := range results {
++		elems = append(elems, core.NewGoValue(result).AsStarlarkValue())
++	}
++	return starlark.NewList(elems), nil
++}
++
++// QueryOne is a core.StarlarkFunc that evaluates a JSONPath against a dict/list document.
++// It returns the first matching value, or starlark.None when there is no match.
++func (m jsonpathModule) QueryOne(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
++	if args.Len() != 2 {
++		return starlark.None, fmt.Errorf("expected exactly two arguments")
++	}
++
++	doc, err := core.NewStarlarkValue(args.Index(0)).AsGoValue()
++	if err != nil {
++		return starlark.None, err
++	}
++
++	path, err := core.NewStarlarkValue(args.Index(1)).AsString()
++	if err != nil {
++		return starlark.None, err
++	}
++
++	result, found, err := orderedmap.QueryOne(doc, path)
++	if err != nil {
++		return starlark.None, err
++	}
++	if !found {
++		return starlark.None, nil
++	}
++	return core.NewGoValue(result).AsStarlarkValue(), nil
++}
+diff --git a/pkg/yttlibrary/jsonpath_test.go b/pkg/yttlibrary/jsonpath_test.go
+new file mode 100644
+index 0000000..b12bec8
+--- /dev/null
++++ b/pkg/yttlibrary/jsonpath_test.go
+@@ -0,0 +1,81 @@
++// Copyright 2024 The Carvel Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package yttlibrary
++
++import (
++	"testing"
++
++	"github.com/k14s/starlark-go/starlark"
++	"github.com/k14s/starlark-go/starlarkstruct"
++)
++
++func testDoc() *starlark.Dict {
++	doc := &starlark.Dict{}
++	doc.SetKey(starlark.String("name"), starlark.String("ytt"))
++	doc.SetKey(starlark.String("arr"), starlark.NewList([]starlark.Value{
++		starlark.String("a"), starlark.String("b"), starlark.String("c"),
++	}))
++	return doc
++}
++
++func TestJSONPathQuery(t *testing.T) {
++	m := jsonpathModule{}
++	val, err := m.Query(nil, nil, starlark.Tuple{testDoc(), starlark.String("$.arr[0]")}, nil)
++	if err != nil {
++		t.Fatalf("Query returned error: %v", err)
++	}
++	list, ok := val.(*starlark.List)
++	if !ok {
++		t.Fatalf("expected *starlark.List, got %T", val)
++	}
++	if list.Len() != 1 || list.Index(0) != starlark.String("a") {
++		t.Fatalf("got %v", list)
++	}
++
++	val, err = m.Query(nil, nil, starlark.Tuple{testDoc(), starlark.String("$.arr[9]")}, nil)
++	if err != nil {
++		t.Fatalf("Query returned error: %v", err)
++	}
++	list, ok = val.(*starlark.List)
++	if !ok {
++		t.Fatalf("expected *starlark.List, got %T", val)
++	}
++	if list.Len() != 0 {
++		t.Fatalf("expected empty list, got %v", list)
++	}
++
++	val, err = m.QueryOne(nil, nil, starlark.Tuple{testDoc(), starlark.String("$.arr[-1]")}, nil)
++	if err != nil {
++		t.Fatalf("QueryOne returned error: %v", err)
++	}
++	if val != starlark.String("c") {
++		t.Fatalf("got %v", val)
++	}
++
++	val, err = m.QueryOne(nil, nil, starlark.Tuple{testDoc(), starlark.String("$.missing")}, nil)
++	if err != nil {
++		t.Fatalf("QueryOne returned error: %v", err)
++	}
++	if val != starlark.None {
++		t.Fatalf("expected None, got %v", val)
++	}
++}
++
++func TestJSONPathRegistered(t *testing.T) {
++	api := NewAPI(nil, DataModule{}, starlark.StringDict{}, nil)
++	mod, err := api.FindModule("jsonpath")
++	if err != nil {
++		t.Fatalf("jsonpath module not registered: %v", err)
++	}
++	module, ok := mod["jsonpath"].(*starlarkstruct.Module)
++	if !ok {
++		t.Fatalf("jsonpath module is %T, want *starlarkstruct.Module", mod["jsonpath"])
++	}
++	if _, ok := module.Members["query"]; !ok {
++		t.Errorf("missing query member")
++	}
++	if _, ok := module.Members["query_one"]; !ok {
++		t.Errorf("missing query_one member")
++	}
++}

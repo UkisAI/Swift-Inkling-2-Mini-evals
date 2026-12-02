@@ -1,0 +1,951 @@
+diff --git a/command.go b/command.go
+index b68784e..4c968ac 100644
+--- a/command.go
++++ b/command.go
+@@ -139,6 +139,7 @@ func (cmd *Command) Main(args []string) int {
+ 	flags.BoolVar(&opts.Oneline, "oneline", false, "Use one line per one error. Useful for reading error messages from programs")
+ 	flags.StringVar(&opts.Format, "format", "", "Custom template to format error messages in Go template syntax. See the usage documentation for more details")
+ 	flags.StringVar(&opts.ConfigFile, "config-file", "", "File path to config file")
++	flags.StringVar(&opts.ActionPinningLevel, "action-pinning-level", "", "Pinning level for actions and reusable workflows: \"major-minor\", \"semver\", or \"commit-sha\". Overrides only the pinning level from the config file and enables the rule")
+ 	flags.BoolVar(&initConfig, "init-config", false, "Generate default config file at .github/actionlint.yaml in current project")
+ 	flags.BoolVar(&noColor, "no-color", false, "Disable colorful output")
+ 	flags.BoolVar(&color, "color", false, "Always enable colorful output. This is useful to force colorful outputs")
+@@ -158,6 +159,11 @@ func (cmd *Command) Main(args []string) int {
+ 		return ExitStatusInvalidCommandOption
+ 	}
+ 
++	if opts.ActionPinningLevel != "" && !IsValidActionPinningLevel(opts.ActionPinningLevel) {
++		fmt.Fprintf(cmd.Stderr, "invalid -action-pinning-level %q: must be \"major-minor\", \"semver\", or \"commit-sha\"\n", opts.ActionPinningLevel)
++		return ExitStatusInvalidCommandOption
++	}
++
+ 	if ver {
+ 		fmt.Fprintf(
+ 			cmd.Stdout,
+diff --git a/config.go b/config.go
+index 354a419..b37cb18 100644
+--- a/config.go
++++ b/config.go
+@@ -6,6 +6,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"regexp"
++	"sort"
+ 	"strings"
+ 
+ 	"github.com/bmatcuk/doublestar/v4"
+@@ -43,12 +44,46 @@ func (pats *IgnorePatterns) UnmarshalYAML(n *yaml.Node) error {
+ 	return nil
+ }
+ 
++// ActionPinningLevel is a pinning level of the action-pinning rule.
++type ActionPinningLevel string
++
++const (
++	// ActionPinningLevelMajorMinor requires vMAJOR.MINOR refs. It is the least strict level.
++	ActionPinningLevelMajorMinor ActionPinningLevel = "major-minor"
++	// ActionPinningLevelSemver requires vMAJOR.MINOR.PATCH refs including prerelease. This is the default level.
++	ActionPinningLevelSemver ActionPinningLevel = "semver"
++	// ActionPinningLevelCommitSHA requires full 40-character lowercase hex SHA refs. It is the strictest level.
++	ActionPinningLevelCommitSHA ActionPinningLevel = "commit-sha"
++)
++
++// ActionPinningConfig is configuration for the action-pinning rule.
++type ActionPinningConfig struct {
++	// Level is the pinning level. One of "major-minor", "semver", or "commit-sha". Empty means the default level
++	// ("semver").
++	Level ActionPinningLevel `yaml:"level"`
++	// AllowedOwners is a list of owner names whose actions are allowed (exempt from pinning checks). Names are
++	// compared case-insensitively.
++	AllowedOwners []string `yaml:"allowed-owners"`
++	// AllowedActions is a list of "owner/repo" actions allowed (exempt from pinning checks). Entries are compared
++	// case-insensitively.
++	AllowedActions []string `yaml:"allowed-actions"`
++	// DeniedOwners is a list of owner names which are not allowed (they are still subject to pinning checks).
++	// Entries take precedence over allowed-owners. Names are compared case-insensitively.
++	DeniedOwners []string `yaml:"denied-owners"`
++	// DeniedActions is a list of "owner/repo" actions which are not allowed (they are still subject to pinning
++	// checks). Entries take precedence over allowed-actions. Entries are compared case-insensitively.
++	DeniedActions []string `yaml:"denied-actions"`
++}
++
+ // PathConfig is a configuration for specific file path pattern. This is for values of the "paths" mapping
+ // in the configuration file.
+ type PathConfig struct {
+ 	// Ignore is a list of patterns. They are used for ignoring errors by matching to the error messages.
+ 	// It is similar to the "-ignore" command line option.
+ 	Ignore IgnorePatterns `yaml:"ignore"`
++	// ActionPinning is configuration for the action-pinning rule. It is used to override the pinning level
++	// of the global configuration. A per-path entry enables the rule even without a global section.
++	ActionPinning *ActionPinningConfig `yaml:"action-pinning"`
+ }
+ 
+ // Config is configuration of actionlint. This struct instance is parsed from "actionlint.yaml"
+@@ -64,6 +99,8 @@ type Config struct {
+ 	// listed here as undefined config variables.
+ 	// https://docs.github.com/en/actions/learn-github-actions/variables
+ 	ConfigVariables []string `yaml:"config-variables"`
++	// ActionPinning is configuration for the action-pinning rule. Nil means the rule is disabled.
++	ActionPinning *ActionPinningConfig `yaml:"action-pinning"`
+ 	// Paths is a "paths" mapping in the configuration file. The keys are glob patterns to match file paths.
+ 	// And the values are corresponding configurations applied to the file paths.
+ 	Paths map[string]PathConfig `yaml:"paths"`
+@@ -86,6 +123,60 @@ func (cfg *Config) PathConfigs(path string) []PathConfig {
+ 	return ret
+ }
+ 
++// IsValidActionPinningLevel returns true when the given string is a valid action-pinning level.
++func IsValidActionPinningLevel(s string) bool {
++	switch ActionPinningLevel(s) {
++	case ActionPinningLevelMajorMinor, ActionPinningLevelSemver, ActionPinningLevelCommitSHA:
++		return true
++	}
++	return false
++}
++
++// parseOwnerRepo parses an "owner/repo" action entry. The second return value is the repo part.
++func parseOwnerRepo(s string) (owner string, repo string, ok bool) {
++	idx := strings.Index(s, "/")
++	if idx < 1 {
++		return "", "", false
++	}
++	owner, repo = s[:idx], s[idx+1:]
++	if owner == "" || repo == "" || strings.Contains(repo, "/") {
++		return "", "", false
++	}
++	return owner, repo, true
++}
++
++// validateActionPinningConfig validates the given action-pinning configuration. The where argument is used
++// in the error message to identify the configuration section.
++func validateActionPinningConfig(c *ActionPinningConfig, where string) error {
++	if c == nil {
++		return nil
++	}
++	if c.Level != "" && !IsValidActionPinningLevel(string(c.Level)) {
++		return fmt.Errorf("invalid action-pinning level %q in %s: must be \"major-minor\", \"semver\", or \"commit-sha\"", c.Level, where)
++	}
++	for _, list := range []struct {
++		name string
++		ents []string
++	}{{"allowed-owners", c.AllowedOwners}, {"denied-owners", c.DeniedOwners}} {
++		for _, o := range list.ents {
++			if o == "" || strings.Contains(o, "/") {
++				return fmt.Errorf("invalid owner %q in action-pinning %q in %s: owner must not be empty nor contain \"/\"", o, list.name, where)
++			}
++		}
++	}
++	for _, list := range []struct {
++		name string
++		ents []string
++	}{{"allowed-actions", c.AllowedActions}, {"denied-actions", c.DeniedActions}} {
++		for _, a := range list.ents {
++			if _, _, ok := parseOwnerRepo(a); !ok {
++				return fmt.Errorf("invalid action %q in action-pinning %q in %s: must be in \"owner/repo\" format", a, list.name, where)
++			}
++		}
++	}
++	return nil
++}
++
+ // ParseConfig parses the given bytes as an actionlint config file. When deserializing the YAML file
+ // or the config validation fails, this function returns an error.
+ func ParseConfig(b []byte) (*Config, error) {
+@@ -94,10 +185,22 @@ func ParseConfig(b []byte) (*Config, error) {
+ 		msg := strings.ReplaceAll(err.Error(), "\n", " ")
+ 		return nil, errors.New(msg)
+ 	}
++	if err := validateActionPinningConfig(c.ActionPinning, `"action-pinning"`); err != nil {
++		return nil, err
++	}
++	// Sort glob patterns for deterministic validation order
++	patterns := make([]string, 0, len(c.Paths))
+ 	for pat := range c.Paths {
++		patterns = append(patterns, pat)
++	}
++	sort.Strings(patterns)
++	for _, pat := range patterns {
+ 		if !doublestar.ValidatePattern(pat) {
+ 			return nil, fmt.Errorf("invalid glob pattern %q in \"paths\"", pat)
+ 		}
++		if err := validateActionPinningConfig(c.Paths[pat].ActionPinning, fmt.Sprintf(`"paths"[%q].action-pinning`, pat)); err != nil {
++			return nil, err
++		}
+ 	}
+ 	return &c, nil
+ }
+@@ -143,6 +246,15 @@ func writeDefaultConfigFile(path string) error {
+ # Empty array means no configuration variable is allowed.
+ config-variables: null
+ 
++# Configuration for the action-pinning rule. ` + "`null`" + ` means disabling the rule. An empty
++# object enables the rule with default settings.
++# action-pinning:
++#   level: semver  # one of "major-minor", "semver", "commit-sha" (default "semver")
++#   allowed-owners: []
++#   allowed-actions: []
++#   denied-owners: []
++#   denied-actions: []
++
+ # Configuration for file paths. The keys are glob patterns to match to file
+ # paths relative to the repository root. The values are the configurations for
+ # the file paths. Note that the path separator is always '/'.
+diff --git a/config_test.go b/config_test.go
+index 76b3ce6..3931b18 100644
+--- a/config_test.go
++++ b/config_test.go
+@@ -288,3 +288,90 @@ func TestConfigGenerateDefaultConfigFileError(t *testing.T) {
+ 		t.Fatalf("unexpected error message: %q", msg)
+ 	}
+ }
++
++func TestConfigActionPinningValidation(t *testing.T) {
++	tests := []struct {
++		in   string
++		want string
++	}{
++		{
++			in:   "action-pinning:\n  level: bogus\n",
++			want: `invalid action-pinning level "bogus"`,
++		},
++		{
++			in:   "action-pinning:\n  allowed-owners: [foo/bar]\n",
++			want: `invalid owner "foo/bar"`,
++		},
++		{
++			in:   "action-pinning:\n  denied-owners: [foo/bar]\n",
++			want: `invalid owner "foo/bar"`,
++		},
++		{
++			in:   "action-pinning:\n  allowed-actions: [foo]\n",
++			want: `invalid action "foo"`,
++		},
++		{
++			in:   "action-pinning:\n  denied-actions: [foo/bar/baz]\n",
++			want: `invalid action "foo/bar/baz"`,
++		},
++		{
++			in:   "paths:\n  '*':\n    action-pinning:\n      level: bogus\n",
++			want: `invalid action-pinning level "bogus"`,
++		},
++		{
++			in:   "paths:\n  '*':\n    action-pinning:\n      denied-actions: [foo]\n",
++			want: `invalid action "foo"`,
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.want, func(t *testing.T) {
++			_, err := ParseConfig([]byte(tc.in))
++			if err == nil {
++				t.Fatal("no error occurred")
++			}
++			if !strings.Contains(err.Error(), tc.want) {
++				t.Fatalf("wanted error message %q to contain %q", err.Error(), tc.want)
++			}
++		})
++	}
++}
++
++func TestConfigActionPinningOK(t *testing.T) {
++	tests := []struct {
++		in   string
++		want bool
++	}{
++		{
++			in:   "action-pinning: null\n",
++			want: false,
++		},
++		{
++			in:   "action-pinning: {}\n",
++			want: true,
++		},
++		{
++			in:   "action-pinning:\n  level: commit-sha\n",
++			want: true,
++		},
++		{
++			in:   "action-pinning:\n  level: major-minor\n  allowed-owners: [foo]\n  denied-actions: [owner/repo]\n",
++			want: true,
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.in, func(t *testing.T) {
++			c, err := ParseConfig([]byte(tc.in))
++			if err != nil {
++				t.Fatal(err)
++			}
++			if tc.want && c.ActionPinning == nil {
++				t.Fatal("expected non-nil action-pinning config")
++			}
++			if !tc.want && c.ActionPinning != nil {
++				t.Fatal("expected nil action-pinning config")
++			}
++		})
++	}
++}
+diff --git a/docs/checks.md b/docs/checks.md
+index 9403b18..c0b21ea 100644
+--- a/docs/checks.md
++++ b/docs/checks.md
+@@ -43,6 +43,7 @@ List of checks:
+ - [Action metadata syntax validation](#action-metadata-syntax)
+ - [Deprecated inputs usage](#deprecated-inputs-usage)
+ - [YAML anchors](#yaml-anchors)
++- [Action pinning](#action-pinning)
+ 
+ Note that actionlint focuses on catching mistakes in workflow files. If you want some general code style checks, please consider
+ using a general YAML checker like [yamllint][].
+@@ -3230,3 +3231,33 @@ test.yaml:0:0: could not parse as YAML: yaml: unknown anchor 'credentials' refer
+ [dep-msg]: https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax#inputsinput_iddeprecationmessage
+ [anochor-support-announce]: https://github.blog/changelog/2025-09-18-actions-yaml-anchors-and-non-public-workflow-templates/
+ [yaml-anchor-spec]: https://yaml.org/spec/1.2.2/#71-alias-nodes
++
++<a id="action-pinning"></a>
++## Action pinning
++
++Checks that step-level action `uses:` references and job-level reusable workflow `uses:` references are pinned to a
++version. Local refs (`./`) and Docker refs (`docker://`) are skipped.
++
++Example input:
++
++```yaml
++on: push
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    steps:
++      # ERROR: ref is not pinned
++      - uses: actions/checkout@main
++```
++
++Output:
++
++```
++test.yaml:6:15: action "actions/checkout" uses unpinned ref "main". use a pinned version (e.g. actions/checkout@v6) [action-pinning]
++  |
++6 |       - uses: actions/checkout@main
++  |               ^~~~~~~~~~~~~~~~~~~~~
++```
++
++This check is configured with the `action-pinning` section of the configuration file. See
++[the configuration document](config.md) for details.
+diff --git a/docs/config.md b/docs/config.md
+index 2a2fdc4..b165d64 100644
+--- a/docs/config.md
++++ b/docs/config.md
+@@ -49,6 +49,18 @@ paths:
+     is available.
+ - `config-variables`: [Configuration variables][vars]. When an array is set, actionlint will check `vars` properties strictly.
+   An empty array means no variable is allowed. The default value `null` disables the check.
++- `action-pinning`: Configuration for the action-pinning rule. When `null` (the default), the rule is disabled.
++  An empty object `{}` enables the rule with default settings.
++  - `level`: Pinning level of the rule. One of `major-minor` (requires `vMAJOR.MINOR`), `semver` (requires
++    `vMAJOR.MINOR.PATCH` including prerelease), or `commit-sha` (requires full 40-character lowercase hex SHA).
++    The levels are ordered by increasing strictness; a ref satisfying a stricter level also satisfies a less strict
++    requirement. The default is `semver`.
++  - `allowed-owners`: List of owner names whose actions are allowed (exempt from pinning checks). Compared case-insensitively.
++  - `allowed-actions`: List of `owner/repo` actions allowed (exempt from pinning checks). Compared case-insensitively.
++  - `denied-owners`: List of owner names which are not allowed. They are still subject to pinning checks.
++    Takes precedence over `allowed-owners`.
++  - `denied-actions`: List of `owner/repo` actions which are not allowed. They are still subject to pinning checks.
++    Takes precedence over `allowed-actions`.
+ - `paths`: Configurations for specific file path patterns. This is a mapping from a glob pattern and the corresponding
+   configuration.
+   - `{glob}`: A file path glob pattern to apply the configuration. The path separator is always '/'. It is matched to the
+@@ -57,6 +69,9 @@ paths:
+     - `ignore`: The configuration to ignore (filter) the errors by the error messages. This is an array of regular
+       expressions. When one of the patterns matches the error message, the error will be ignored. It's similar to the
+       `-ignore` command line option.
++    - `action-pinning`: Configuration for the action-pinning rule. It enables the rule even without a global
++      `action-pinning` section and overrides the pinning level. The allow/deny lists are merged by union with the
++      global and other per-path configurations.
+ 
+ ## Generate the initial configuration
+ 
+diff --git a/docs/usage.md b/docs/usage.md
+index 7db93fc..2a1b817 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -34,6 +34,10 @@ The regular expression syntax is the same as [RE2][re2].
+ actionlint -ignore 'label ".+" is unknown' -ignore '".+" is potentially untrusted'
+ ```
+ 
++`-action-pinning-level` specifies the pinning level for the action-pinning rule (`major-minor`, `semver`, or
++`commit-sha`). It overrides only the pinning level from the configuration file and enables the rule even when it
++would otherwise be disabled. Allow/deny lists are not affected by this flag.
++
+ `-shellcheck` and `-pyflakes` specifies file paths of executables. Setting empty string to them disables `shellcheck` and
+ `pyflakes` rules. As a bonus, disabling them makes actionlint much faster Since these external linter integrations spawn many
+ processes.
+diff --git a/linter.go b/linter.go
+index 1eaa480..975c85d 100644
+--- a/linter.go
++++ b/linter.go
+@@ -91,24 +91,30 @@ type LinterOptions struct {
+ 	// function should return the modified rules.
+ 	// Note that syntax errors may be reported even if this function returns nil or an empty slice.
+ 	OnRulesCreated func([]Rule) []Rule
++	// ActionPinningLevel is the pinning level for the action-pinning rule. One of "major-minor",
++	// "semver", or "commit-sha". When empty, the level is taken from the configuration file. The
++	// flag overrides only the pinning level (not allow/deny lists) and enables the rule even when
++	// it would otherwise be disabled.
++	ActionPinningLevel string
+ 	// More options will come here
+ }
+ 
+ // Linter is struct to lint workflow files.
+ type Linter struct {
+-	projects       *Projects
+-	out            io.Writer
+-	logOut         io.Writer
+-	logLevel       LogLevel
+-	oneline        bool
+-	shellcheck     string
+-	pyflakes       string
+-	ignorePats     IgnorePatterns
+-	stdin          string
+-	defaultConfig  *Config
+-	errFmt         *ErrorFormatter
+-	cwd            string
+-	onRulesCreated func([]Rule) []Rule
++	projects           *Projects
++	out                io.Writer
++	logOut             io.Writer
++	logLevel           LogLevel
++	oneline            bool
++	shellcheck         string
++	pyflakes           string
++	ignorePats         IgnorePatterns
++	stdin              string
++	defaultConfig      *Config
++	errFmt             *ErrorFormatter
++	cwd                string
++	onRulesCreated     func([]Rule) []Rule
++	actionPinningLevel string
+ }
+ 
+ // NewLinter creates a new Linter instance.
+@@ -140,6 +146,10 @@ func NewLinter(out io.Writer, opts *LinterOptions) (*Linter, error) {
+ 		lout = opts.LogWriter
+ 	}
+ 
++	if opts.ActionPinningLevel != "" && !IsValidActionPinningLevel(opts.ActionPinningLevel) {
++		return nil, fmt.Errorf("invalid action-pinning level %q: must be \"major-minor\", \"semver\", or \"commit-sha\"", opts.ActionPinningLevel)
++	}
++
+ 	var cfg *Config
+ 	if opts.ConfigFile != "" {
+ 		c, err := ReadConfigFile(opts.ConfigFile)
+@@ -193,6 +203,7 @@ func NewLinter(out io.Writer, opts *LinterOptions) (*Linter, error) {
+ 		formatter,
+ 		cwd,
+ 		opts.OnRulesCreated,
++		opts.ActionPinningLevel,
+ 	}
+ 
+ 	l.debug("Create a Linter instance with option %#v", opts)
+@@ -570,6 +581,7 @@ func (l *Linter) check(
+ 			NewRuleExpression(localActions, localReusableWorkflows),
+ 			NewRuleDeprecatedCommands(),
+ 			NewRuleIfCond(),
++			NewRuleActionPinning(path, l.actionPinningLevel),
+ 		}
+ 		if l.shellcheck != "" {
+ 			r, err := NewRuleShellcheck(l.shellcheck, proc)
+diff --git a/man/actionlint.1.ronn b/man/actionlint.1.ronn
+index 49c1b3d..868af04 100644
+--- a/man/actionlint.1.ronn
++++ b/man/actionlint.1.ronn
+@@ -49,6 +49,10 @@ with Go template syntax.
+ 
+ ## FLAGS
+ 
++  * `-action-pinning-level` <LEVEL>:
++    Pinning level for actions and reusable workflows: "major-minor", "semver", or "commit-sha". Overrides only
++    the pinning level from the config file and enables the rule
++
+   * `-color`:
+     Always enable colorful output. This is useful to force colorful outputs
+ 
+diff --git a/rule_action_pinning.go b/rule_action_pinning.go
+new file mode 100644
+index 0000000..69f0ee9
+--- /dev/null
++++ b/rule_action_pinning.go
+@@ -0,0 +1,284 @@
++package actionlint
++
++import (
++	"fmt"
++	"path/filepath"
++	"regexp"
++	"sort"
++	"strconv"
++	"strings"
++
++	"github.com/bmatcuk/doublestar/v4"
++)
++
++var (
++	reActionPinningMajorMinor = regexp.MustCompile(`^v[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
++	reActionPinningSemver     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
++	reActionPinningCommitSHA  = regexp.MustCompile(`^[0-9a-f]{40}$`)
++	reActionPinningVersion    = regexp.MustCompile(`^v?([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?`)
++)
++
++// RuleActionPinning checks step-level action `uses:` references and job-level reusable workflow
++// `uses:` references for version pinning.
++type RuleActionPinning struct {
++	RuleBase
++	workflowPath string
++	cliLevel     string
++}
++
++// NewRuleActionPinning creates a new RuleActionPinning instance. The workflowPath is a file path to
++// the workflow which is relative to a project root directory or an absolute path. The cliLevel is the
++// pinning level specified by the "-action-pinning-level" command line flag. An empty string means
++// the flag was not given.
++func NewRuleActionPinning(workflowPath string, cliLevel string) *RuleActionPinning {
++	return &RuleActionPinning{
++		RuleBase: RuleBase{
++			name: "action-pinning",
++			desc: "Checks for pinned versions of actions and reusable workflows in uses:",
++		},
++		workflowPath: workflowPath,
++		cliLevel:     cliLevel,
++	}
++}
++
++type actionPinningResolved struct {
++	enabled        bool
++	level          ActionPinningLevel
++	allowedOwners  map[string]bool
++	allowedActions map[string]bool
++	deniedOwners   map[string]bool
++	deniedActions  map[string]bool
++}
++
++type actionPinningPathEntry struct {
++	pattern string
++	conf    *ActionPinningConfig
++}
++
++// actionPinningPathConfigs returns matching per-path action-pinning configs sorted by glob pattern.
++func (rule *RuleActionPinning) actionPinningPathConfigs() []actionPinningPathEntry {
++	cfg := rule.Config()
++	if cfg == nil || len(cfg.Paths) == 0 {
++		return nil
++	}
++	path := filepath.ToSlash(rule.workflowPath)
++	entries := make([]actionPinningPathEntry, 0, len(cfg.Paths))
++	for pat, p := range cfg.Paths {
++		if p.ActionPinning == nil {
++			continue
++		}
++		if doublestar.MatchUnvalidated(pat, path) {
++			entries = append(entries, actionPinningPathEntry{pat, p.ActionPinning})
++		}
++	}
++	sort.Slice(entries, func(i, j int) bool { return entries[i].pattern < entries[j].pattern })
++	return entries
++}
++
++// resolve computes the effective action-pinning configuration for this workflow file.
++func (rule *RuleActionPinning) resolve() *actionPinningResolved {
++	cfg := rule.Config()
++	r := &actionPinningResolved{
++		enabled:        rule.cliLevel != "",
++		allowedOwners:  map[string]bool{},
++		allowedActions: map[string]bool{},
++		deniedOwners:   map[string]bool{},
++		deniedActions:  map[string]bool{},
++	}
++	pathConfigs := rule.actionPinningPathConfigs()
++
++	if cfg != nil && cfg.ActionPinning != nil {
++		r.enabled = true
++	}
++	for range pathConfigs {
++		r.enabled = true
++	}
++
++	// Merge allow/deny lists by union across global and per-path configurations.
++	merge := func(c *ActionPinningConfig) {
++		if c == nil {
++			return
++		}
++		for _, o := range c.AllowedOwners {
++			r.allowedOwners[strings.ToLower(o)] = true
++		}
++		for _, a := range c.AllowedActions {
++			r.allowedActions[strings.ToLower(a)] = true
++		}
++		for _, o := range c.DeniedOwners {
++			r.deniedOwners[strings.ToLower(o)] = true
++		}
++		for _, a := range c.DeniedActions {
++			r.deniedActions[strings.ToLower(a)] = true
++		}
++	}
++	if cfg != nil {
++		merge(cfg.ActionPinning)
++	}
++	for _, e := range pathConfigs {
++		merge(e.conf)
++	}
++
++	// Resolve the pinning level: CLI flag > per-path override > global > default.
++	r.level = ActionPinningLevel(rule.cliLevel)
++	if r.level == "" {
++		for _, e := range pathConfigs {
++			if e.conf.Level != "" {
++				r.level = e.conf.Level
++			}
++		}
++	}
++	if r.level == "" && cfg != nil && cfg.ActionPinning != nil {
++		r.level = cfg.ActionPinning.Level
++	}
++	if r.level == "" {
++		r.level = ActionPinningLevelSemver
++	}
++	return r
++}
++
++func (r *actionPinningResolved) isExempt(owner string, actionKey string) bool {
++	o := strings.ToLower(owner)
++	k := strings.ToLower(actionKey)
++	// Denials take precedence over allowances.
++	if r.deniedOwners[o] || r.deniedActions[k] {
++		return false
++	}
++	return r.allowedOwners[o] || r.allowedActions[k]
++}
++
++// validRef returns whether the given ref satisfies the pinning level. A ref satisfying a stricter
++// level also satisfies any less strict requirement.
++func (r *actionPinningResolved) validRef(ref string) bool {
++	if reActionPinningCommitSHA.MatchString(ref) {
++		return true
++	}
++	switch r.level {
++	case ActionPinningLevelMajorMinor:
++		return reActionPinningMajorMinor.MatchString(ref)
++	case ActionPinningLevelCommitSHA:
++		return false
++	default: // ActionPinningLevelSemver
++		return reActionPinningSemver.MatchString(ref)
++	}
++}
++
++// VisitStep is callback when visiting Step node.
++func (rule *RuleActionPinning) VisitStep(n *Step) error {
++	e, ok := n.Exec.(*ExecAction)
++	if !ok || e.Uses == nil || e.Uses.Value == "" {
++		return nil
++	}
++	rule.checkUses(e.Uses, "action")
++	return nil
++}
++
++// VisitJobPre is callback when visiting Job node before visiting its children.
++func (rule *RuleActionPinning) VisitJobPre(n *Job) error {
++	c := n.WorkflowCall
++	if c == nil || c.Uses == nil || c.Uses.Value == "" {
++		return nil
++	}
++	rule.checkUses(c.Uses, "reusable workflow")
++	return nil
++}
++
++func (rule *RuleActionPinning) checkUses(u *String, kind string) {
++	cfg := rule.resolve()
++	if !cfg.enabled {
++		return
++	}
++
++	spec := u.Value
++	if strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "docker://") {
++		return
++	}
++
++	idx := strings.Index(spec, "@")
++	name, ref := spec, ""
++	if idx >= 0 {
++		name, ref = spec[:idx], spec[idx+1:]
++	}
++
++	// When the action name itself is an expression, skip it entirely.
++	if strings.Contains(name, "${{") {
++		return
++	}
++
++	// When only the version ref is a dynamic expression, flag it.
++	if strings.Contains(ref, "${{") {
++		rule.Errorf(u.Pos, "%s ref %q is a dynamic expression and cannot be verified for pinning", kind, ref)
++		return
++	}
++
++	// Extract owner and action key for allow/deny checks.
++	owner := ""
++	actionKey := ""
++	parts := strings.Split(name, "/")
++	if len(parts) >= 2 {
++		owner = parts[0]
++		actionKey = parts[0] + "/" + parts[1]
++	}
++	if cfg.isExempt(owner, actionKey) {
++		return
++	}
++
++	if ref != "" && cfg.validRef(ref) {
++		return
++	}
++
++	rule.Errorf(u.Pos, "%s %q uses unpinned ref %q. use a pinned version (e.g. %s)", kind, name, ref, rule.suggest(kind, name))
++}
++
++// suggest returns a suggested pinned reference for the given action/workflow name. For popular
++// actions in the known-actions data, it references the specific known version.
++func (rule *RuleActionPinning) suggest(kind string, name string) string {
++	parts := strings.Split(name, "/")
++	if len(parts) >= 2 && kind == "action" {
++		owner, repo := parts[0], parts[1]
++		if v := latestKnownVersion(owner, repo); v != "" {
++			return fmt.Sprintf("%s/%s@%s", owner, repo, v)
++		}
++	}
++	return fmt.Sprintf("%s@<pinned-version>", name)
++}
++
++// latestKnownVersion returns the latest known version of the given owner/repo from the
++// known-actions data. Returns an empty string when the action is not known.
++func latestKnownVersion(owner string, repo string) string {
++	prefix := strings.ToLower(owner) + "/" + strings.ToLower(repo) + "@"
++	best := ""
++	bestRank := -1
++	for spec := range PopularActions {
++		if !strings.HasPrefix(strings.ToLower(spec), prefix) {
++			continue
++		}
++		ref := spec[len(prefix):]
++		rank := versionRank(ref)
++		if rank > bestRank || (rank == bestRank && ref > best) {
++			bestRank = rank
++			best = ref
++		}
++	}
++	return best
++}
++
++// versionRank returns a numeric rank for a version ref. Higher is newer. Refs that do not look
++// like versions get rank 0.
++func versionRank(ref string) int {
++	m := reActionPinningVersion.FindStringSubmatch(ref)
++	if m == nil {
++		return 0
++	}
++	major := 0
++	minor := 0
++	patch := 0
++	major, _ = strconv.Atoi(m[1])
++	if len(m) > 2 && m[2] != "" {
++		minor, _ = strconv.Atoi(m[2])
++	}
++	if len(m) > 3 && m[3] != "" {
++		patch, _ = strconv.Atoi(m[3])
++	}
++	return major*1000000 + minor*1000 + patch
++}
+diff --git a/rule_action_pinning_test.go b/rule_action_pinning_test.go
+new file mode 100644
+index 0000000..91f8779
+--- /dev/null
++++ b/rule_action_pinning_test.go
+@@ -0,0 +1,158 @@
++package actionlint
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestRuleActionPinning(t *testing.T) {
++	tests := []struct {
++		name     string
++		cfg      string
++		cliLevel string
++		spec     string
++		kind     string // "action" or "workflow"
++		expected string // expected message substring; empty means no error
++	}{
++		{name: "disabled by default", spec: "owner/repo@main", expected: ""},
++		{name: "enabled by empty object", cfg: "action-pinning: {}", spec: "owner/repo@main", expected: "unpinned ref"},
++		{name: "null disables", cfg: "action-pinning: null", spec: "owner/repo@main", expected: ""},
++		{name: "semver default: major-minor ref flagged", cfg: "action-pinning: {}", spec: "owner/repo@v1.2", expected: "unpinned ref"},
++		{name: "semver default: full semver ok", cfg: "action-pinning: {}", spec: "owner/repo@v1.2.3", expected: ""},
++		{name: "semver default: prerelease ok", cfg: "action-pinning: {}", spec: "owner/repo@v1.2.3-rc.1", expected: ""},
++		{name: "semver default: sha ok", cfg: "action-pinning: {}", spec: "owner/repo@" + strings.Repeat("a", 40), expected: ""},
++		{name: "major-minor: v1.2 ok", cfg: "action-pinning:\n  level: major-minor", spec: "owner/repo@v1.2", expected: ""},
++		{name: "major-minor: v1.2.3 ok", cfg: "action-pinning:\n  level: major-minor", spec: "owner/repo@v1.2.3", expected: ""},
++		{name: "major-minor: v1 ok", cfg: "action-pinning:\n  level: major-minor", spec: "owner/repo@v1", expected: "unpinned ref"},
++		{name: "commit-sha: sha ok", cfg: "action-pinning:\n  level: commit-sha", spec: "owner/repo@" + strings.Repeat("a", 40), expected: ""},
++		{name: "commit-sha: sha uppercase flagged", cfg: "action-pinning:\n  level: commit-sha", spec: "owner/repo@" + strings.Repeat("A", 40), expected: "unpinned ref"},
++		{name: "commit-sha: semver flagged", cfg: "action-pinning:\n  level: commit-sha", spec: "owner/repo@v1.2.3", expected: "unpinned ref"},
++		{name: "commit-sha: short sha flagged", cfg: "action-pinning:\n  level: commit-sha", spec: "owner/repo@abc123", expected: "unpinned ref"},
++		{name: "local ref skipped", cfg: "action-pinning: {}", spec: "./local/action@v1", expected: ""},
++		{name: "docker ref skipped", cfg: "action-pinning: {}", spec: "docker://alpine:latest", expected: ""},
++		{name: "name expression skipped", cfg: "action-pinning: {}", spec: "${{ github.action }}@v1", expected: ""},
++		{name: "name expression with partial name skipped", cfg: "action-pinning: {}", spec: "owner/${{ repo }}@v1", expected: ""},
++		{name: "dynamic ref flagged", cfg: "action-pinning: {}", spec: "owner/repo@${{ matrix.ref }}", expected: "dynamic expression"},
++		{name: "no ref flagged", cfg: "action-pinning: {}", spec: "owner/repo", expected: "unpinned ref"},
++		{name: "allowed owner skipped", cfg: "action-pinning:\n  allowed-owners: [owner]", spec: "owner/repo@main", expected: ""},
++		{name: "allowed owner case-insensitive", cfg: "action-pinning:\n  allowed-owners: [OWNER]", spec: "owner/repo@main", expected: ""},
++		{name: "allowed action skipped", cfg: "action-pinning:\n  allowed-actions: [owner/repo]", spec: "owner/repo@main", expected: ""},
++		{name: "denied owner not exempt", cfg: "action-pinning:\n  allowed-owners: [owner]\n  denied-owners: [owner]", spec: "owner/repo@main", expected: "unpinned ref"},
++		{name: "denied action not exempt", cfg: "action-pinning:\n  allowed-actions: [owner/repo]\n  denied-actions: [owner/repo]", spec: "owner/repo@main", expected: "unpinned ref"},
++		{name: "denied action still checked", cfg: "action-pinning:\n  denied-actions: [owner/repo]", spec: "owner/repo@main", expected: "unpinned ref"},
++		{name: "allowed action not exempt for other action", cfg: "action-pinning:\n  allowed-actions: [owner/repo]", spec: "owner/other@main", expected: "unpinned ref"},
++		{name: "cli flag enables rule", cliLevel: "commit-sha", spec: "owner/repo@main", expected: "unpinned ref"},
++		{name: "cli flag overrides level", cliLevel: "major-minor", cfg: "action-pinning:\n  level: commit-sha", spec: "owner/repo@v1.2", expected: ""},
++		{name: "cli flag does not override allow lists", cliLevel: "major-minor", cfg: "action-pinning:\n  allowed-actions: [owner/repo]", spec: "owner/repo@main", expected: ""},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			var cfg *Config
++			if tc.cfg != "" {
++				c, err := ParseConfig([]byte(tc.cfg))
++				if err != nil {
++					t.Fatal(err)
++				}
++				cfg = c
++			}
++			r := NewRuleActionPinning("workflow.yml", tc.cliLevel)
++			r.SetConfig(cfg)
++			if tc.kind == "workflow" {
++				r.VisitJobPre(&Job{WorkflowCall: &WorkflowCall{Uses: &String{Value: tc.spec, Pos: &Pos{}}}})
++			} else {
++				r.VisitStep(&Step{Exec: &ExecAction{Uses: &String{Value: tc.spec, Pos: &Pos{}}}})
++			}
++			errs := r.Errs()
++			if tc.expected == "" {
++				if len(errs) > 0 {
++					t.Fatalf("unexpected errors: %v", errs)
++				}
++				return
++			}
++			if len(errs) != 1 {
++				t.Fatalf("wanted exactly one error but got %d: %v", len(errs), errs)
++			}
++			if !strings.Contains(errs[0].Message, tc.expected) {
++				t.Errorf("error message %q should contain %q", errs[0].Message, tc.expected)
++			}
++		})
++	}
++}
++
++func TestRuleActionPinningReusableWorkflow(t *testing.T) {
++	cfg, err := ParseConfig([]byte("action-pinning: {}\n"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := NewRuleActionPinning("workflow.yml", "")
++	r.SetConfig(cfg)
++	r.VisitJobPre(&Job{WorkflowCall: &WorkflowCall{Uses: &String{Value: "owner/repo/.github/workflows/ci.yml@main", Pos: &Pos{}}}})
++	errs := r.Errs()
++	if len(errs) != 1 {
++		t.Fatalf("wanted exactly one error, got %d: %v", len(errs), errs)
++	}
++	if !strings.Contains(errs[0].Message, "reusable workflow") {
++		t.Errorf("message should distinguish reusable workflows: %q", errs[0].Message)
++	}
++}
++
++func TestRuleActionPinningPopularActionSuggestion(t *testing.T) {
++	cfg, err := ParseConfig([]byte("action-pinning: {}\n"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := NewRuleActionPinning("workflow.yml", "")
++	r.SetConfig(cfg)
++	r.VisitStep(&Step{Exec: &ExecAction{Uses: &String{Value: "actions/checkout@main", Pos: &Pos{}}}})
++	errs := r.Errs()
++	if len(errs) != 1 {
++		t.Fatalf("wanted one error, got %d", len(errs))
++	}
++	if !strings.Contains(errs[0].Message, "actions/checkout@v") {
++		t.Errorf("suggestion should reference known version: %q", errs[0].Message)
++	}
++}
++
++func TestRuleActionPinningPerPath(t *testing.T) {
++	cfg, err := ParseConfig([]byte(`
++paths:
++  ".github/workflows/**":
++    action-pinning:
++      level: commit-sha
++`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Path matches the per-path config
++	r := NewRuleActionPinning(".github/workflows/test.yml", "")
++	r.SetConfig(cfg)
++	r.VisitStep(&Step{Exec: &ExecAction{Uses: &String{Value: "owner/repo@v1.2.3", Pos: &Pos{}}}})
++	if len(r.Errs()) != 1 {
++		t.Fatalf("wanted one error, got %v", r.Errs())
++	}
++	// Path does not match: rule disabled
++	r = NewRuleActionPinning("other/test.yml", "")
++	r.SetConfig(cfg)
++	r.VisitStep(&Step{Exec: &ExecAction{Uses: &String{Value: "owner/repo@main", Pos: &Pos{}}}})
++	if len(r.Errs()) > 0 {
++		t.Fatalf("unexpected errors: %v", r.Errs())
++	}
++}
++
++func TestRuleActionPinningPerPathEnablesWithoutGlobal(t *testing.T) {
++	cfg, err := ParseConfig([]byte(`
++paths:
++  "*.yml":
++    action-pinning: {}
++`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := NewRuleActionPinning("test.yml", "")
++	r.SetConfig(cfg)
++	r.VisitStep(&Step{Exec: &ExecAction{Uses: &String{Value: "owner/repo@main", Pos: &Pos{}}}})
++	if len(r.Errs()) != 1 {
++		t.Fatalf("wanted one error, got %v", r.Errs())
++	}
++}
+diff --git a/testdata/format/test.sarif b/testdata/format/test.sarif
+index 38a0ecb..32d7cc7 100644
+--- a/testdata/format/test.sarif
++++ b/testdata/format/test.sarif
+@@ -24,6 +24,21 @@
+               },
+               "helpUri": "https://github.com/rhysd/actionlint/blob/main/docs/checks.md"
+             },
++            {
++              "id": "action-pinning",
++              "name": "ActionPinning",
++              "defaultConfiguration": {
++                "level": "error"
++              },
++              "properties": {
++                "description": "Checks for pinned versions of actions and reusable workflows in uses:",
++                "queryURI": "https://github.com/rhysd/actionlint/blob/main/docs/checks.md"
++              },
++              "fullDescription": {
++                "text": "Checks for pinned versions of actions and reusable workflows in uses:"
++              },
++              "helpUri": "https://github.com/rhysd/actionlint/blob/main/docs/checks.md"
++            },
+             {
+               "id": "credentials",
+               "name": "Credentials",

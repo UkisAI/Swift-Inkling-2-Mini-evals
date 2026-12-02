@@ -1,0 +1,842 @@
+diff --git a/evaluator/functions.go b/evaluator/functions.go
+index 25cdbd1..dfaaf98 100644
+--- a/evaluator/functions.go
++++ b/evaluator/functions.go
+@@ -4,7 +4,6 @@ import (
+ 	"bufio"
+ 	"crypto/rand"
+ 	"encoding/csv"
+-	"encoding/json"
+ 	"fmt"
+ 	"math"
+ 	"math/big"
+@@ -12,7 +11,6 @@ import (
+ 	"os"
+ 	"os/exec"
+ 	"os/user"
+-	"path/filepath"
+ 	"sort"
+ 	"strconv"
+ 	"strings"
+@@ -31,13 +29,11 @@ import (
+ var scanner *bufio.Scanner
+ var tok token.Token
+ var scannerPosition int
+-var requireCache map[string]object.Object
+ 
+ func init() {
+ 	// TODO this sucks and I should be ashamed
+ 	// but let's worry about it another day...
+ 	scanner = bufio.NewScanner(os.Stdin)
+-	requireCache = make(map[string]object.Object)
+ }
+ 
+ /*
+@@ -493,6 +489,27 @@ func GetFns() map[string]*object.Builtin {
+ 			Standalone: true,
+ 			Doc:        "require a file without giving it access to the global environment",
+ 		},
++		// require_cache_info() -- returns cache stats: {hits, misses, size, inflight}
++		"require_cache_info": &object.Builtin{
++			Types:      []string{},
++			Fn:         requireCacheInfoFn,
++			Standalone: true,
++			Doc:        "returns module cache stats (hits, misses, size, inflight)",
++		},
++		// require_cache_keys() -- returns sorted canonical absolute paths of cached modules
++		"require_cache_keys": &object.Builtin{
++			Types:      []string{},
++			Fn:         requireCacheKeysFn,
++			Standalone: true,
++			Doc:        "returns sorted canonical absolute paths of cached modules",
++		},
++		// reset_require_cache() -- clears the module cache and loader state
++		"reset_require_cache": &object.Builtin{
++			Types:      []string{},
++			Fn:         resetRequireCacheFn,
++			Standalone: true,
++			Doc:        "clears the module cache and loader state",
++		},
+ 		// exec(command) -- execute command with interactive stdio
+ 		"exec": &object.Builtin{
+ 			Types: []string{object.STRING_OBJ},
+@@ -2235,53 +2252,6 @@ func sourceFn(tok token.Token, env *object.Environment, args ...object.Object) o
+ 	return doSource(tok, env, file, args...)
+ }
+ 
+-// require("file.abs")
+-var history = make(map[string]string)
+-
+-var packageAliases map[string]string
+-var packageAliasesLoaded bool
+-
+-func requireFn(tok token.Token, env *object.Environment, args ...object.Object) object.Object {
+-	if !packageAliasesLoaded {
+-		a, err := os.ReadFile("./packages.abs.json")
+-
+-		// We couldn't open the packages, file, possibly doesn't exists
+-		// and the code shouldn't fail
+-		if err == nil {
+-			// Try to decode the packages file:
+-			// if an error occurs we will simply
+-			// ignore it
+-			json.Unmarshal(a, &packageAliases)
+-		}
+-
+-		packageAliasesLoaded = true
+-	}
+-
+-	file := util.UnaliasPath(args[0].Inspect(), packageAliases)
+-
+-	if !strings.HasPrefix(file, "@") {
+-		file = filepath.Join(env.Dir, file)
+-	}
+-
+-	if evaluated, ok := requireCache[file]; ok {
+-		return evaluated
+-	}
+-
+-	e := object.NewEnvironment(object.SystemStdio, filepath.Dir(file), env.Version, env.Interactive)
+-	evaluated := doSource(tok, e, file, args...)
+-
+-	// If a module fails to be imported, let's
+-	// not cache the result
+-	switch ret := evaluated.(type) {
+-	case *object.Error:
+-		return ret
+-	default:
+-		requireCache[file] = evaluated
+-	}
+-
+-	return evaluated
+-}
+-
+ func doSource(tok token.Token, env *object.Environment, fileName string, args ...object.Object) object.Object {
+ 	err := validateArgs(tok, "source", args, 1, [][]string{{object.STRING_OBJ}})
+ 	if err != nil {
+@@ -2347,6 +2317,11 @@ func doSource(tok token.Token, env *object.Environment, fileName string, args ..
+ 	if evaluated != nil && evaluated.Type() == object.ERROR_OBJ {
+ 		// use errObj.Message instead of errObj.Inspect() to avoid nested "ERROR: " prefixes
+ 		evalErrMsg := evaluated.(*object.Error).Message
++		// Cycle-detection errors pass through unwrapped so that the
++		// message starts with the "cyclic module import detected:" prefix.
++		if strings.HasPrefix(evalErrMsg, "cyclic module import detected:") {
++			return evaluated
++		}
+ 		sourceErrMsg := newError(tok, "error found in eval block: %s", fileName).Message
+ 		errObj := &object.Error{Message: fmt.Sprintf("%s\n\t%s", sourceErrMsg, evalErrMsg)}
+ 		return errObj
+diff --git a/evaluator/module.go b/evaluator/module.go
+new file mode 100644
+index 0000000..e1124ca
+--- /dev/null
++++ b/evaluator/module.go
+@@ -0,0 +1,381 @@
++package evaluator
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++
++	"github.com/abs-lang/abs/object"
++	"github.com/abs-lang/abs/token"
++	"github.com/abs-lang/abs/util"
++)
++
++// Module loading machinery.
++//
++// The require() builtin resolves a module name against the
++// base directory (the directory of the currently executing
++// ABS file) and then against the directories listed in
++// ABS_MODULE_PATH (in order). Successfully loaded modules
++// are cached under their canonical absolute path so that
++// equivalent paths (eg. relative vs absolute vs symlinked)
++// reuse a single cache entry.
++
++var (
++	moduleCache                map[string]object.Object
++	moduleInflight             []string
++	moduleHits                 int
++	moduleMisses               int
++	modulePackageAliases       map[string]string
++	modulePackageAliasesLoaded bool
++)
++
++func init() {
++	moduleCache = make(map[string]object.Object)
++}
++
++// resetRequireCache clears the module cache and loader state.
++func resetRequireCache() {
++	moduleCache = make(map[string]object.Object)
++	moduleInflight = nil
++	moduleHits = 0
++	moduleMisses = 0
++	modulePackageAliases = nil
++	modulePackageAliasesLoaded = false
++}
++
++func requireCacheInfoFn(tok token.Token, env *object.Environment, args ...object.Object) object.Object {
++	if len(args) != 0 {
++		return newError(tok, "wrong number of arguments to require_cache_info(...): got=%d, want=0", len(args))
++	}
++
++	pairs := make(map[object.HashKey]object.HashPair)
++	setPair := func(k string, v float64) {
++		pairs[object.HashKey{Type: object.STRING_OBJ, Value: k}] = object.HashPair{
++			Key:   &object.String{Token: tok, Value: k},
++			Value: &object.Number{Token: tok, Value: v},
++		}
++	}
++	setPair("hits", float64(moduleHits))
++	setPair("misses", float64(moduleMisses))
++	setPair("size", float64(len(moduleCache)))
++	setPair("inflight", float64(len(moduleInflight)))
++
++	return &object.Hash{Token: tok, Pairs: pairs}
++}
++
++func requireCacheKeysFn(tok token.Token, env *object.Environment, args ...object.Object) object.Object {
++	if len(args) != 0 {
++		return newError(tok, "wrong number of arguments to require_cache_keys(...): got=%d, want=0", len(args))
++	}
++
++	keys := make([]string, 0, len(moduleCache))
++	for k := range moduleCache {
++		keys = append(keys, k)
++	}
++	sort.Strings(keys)
++
++	elements := make([]object.Object, 0, len(keys))
++	for _, k := range keys {
++		elements = append(elements, &object.String{Token: tok, Value: k})
++	}
++
++	return &object.Array{Token: tok, Elements: elements}
++}
++
++func resetRequireCacheFn(tok token.Token, env *object.Environment, args ...object.Object) object.Object {
++	if len(args) != 0 {
++		return newError(tok, "wrong number of arguments to reset_require_cache(...): got=%d, want=0", len(args))
++	}
++
++	resetRequireCache()
++
++	return object.NULL
++}
++
++// moduleDebugEnabled reports whether module debug tracing
++// is enabled, checking the runtime environment (ABS env
++// values first, OS environment fallback).
++func moduleDebugEnabled(env *object.Environment) bool {
++	raw := util.GetEnvVar(env, "ABS_MODULE_DEBUG", "")
++	return moduleTruthy(raw)
++}
++
++func moduleTruthy(s string) bool {
++	switch strings.ToLower(strings.TrimSpace(s)) {
++	case "1", "true", "yes", "on":
++		return true
++	}
++	return false
++}
++
++// moduleTrace writes a debug trace event to the runtime
++// stderr stream (the environment stderr), not process-global stderr.
++func moduleTrace(env *object.Environment, debug bool, event, msg string) {
++	if !debug {
++		return
++	}
++	if env == nil || env.Stdio == nil || env.Stdio.Stderr == nil {
++		return
++	}
++	fmt.Fprintf(env.Stdio.Stderr, "[module] %s: %s\n", event, msg)
++}
++
++// canonicalPath returns an absolute, symlink-resolved path.
++// Best-effort: if the path cannot be resolved (eg. it does
++// not exist yet), the absolute cleaned path is returned.
++func canonicalPath(path string) string {
++	// Expand ~ if present (best-effort)
++	if expanded, err := util.ExpandPath(path); err == nil && len(expanded) > 0 {
++		path = expanded
++	}
++	abs, err := filepath.Abs(path)
++	if err != nil {
++		return filepath.Clean(path)
++	}
++	resolved, err := filepath.EvalSymlinks(abs)
++	if err != nil {
++		return abs
++	}
++	return resolved
++}
++
++// splitQuotedList splits a path list on unquoted ":" separators,
++// honoring single- and double-quoted entries.
++func splitQuotedList(s string) []string {
++	var out []string
++	var cur strings.Builder
++	inQuote := false
++	var quoteChar byte
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if inQuote {
++			if c == quoteChar {
++				inQuote = false
++				quoteChar = 0
++				continue
++			}
++			cur.WriteByte(c)
++			continue
++		}
++		if c == '"' || c == '\'' {
++			inQuote = true
++			quoteChar = c
++			continue
++		}
++		if c == ':' {
++			out = append(out, cur.String())
++			cur.Reset()
++			continue
++		}
++		cur.WriteByte(c)
++	}
++	out = append(out, cur.String())
++	return out
++}
++
++// modulePathDirs parses ABS_MODULE_PATH (ABS env values first,
++// OS environment fallback), normalizing entries to canonical
++// directories and deduplicating equivalent ones while
++// preserving first-seen order.
++func modulePathDirs(env *object.Environment) []string {
++	raw := util.GetEnvVar(env, "ABS_MODULE_PATH", "")
++	if strings.TrimSpace(raw) == "" {
++		return nil
++	}
++
++	var dirs []string
++	seen := make(map[string]bool)
++	for _, entry := range splitQuotedList(raw) {
++		entry = strings.TrimSpace(entry)
++		if entry == "" {
++			continue
++		}
++		expanded, err := util.ExpandPath(entry)
++		if err != nil {
++			continue
++		}
++		if !filepath.IsAbs(expanded) {
++			expanded = filepath.Join(env.Dir, expanded)
++		}
++		canonical := canonicalPath(expanded)
++		if canonical == "" || seen[canonical] {
++			continue
++		}
++		seen[canonical] = true
++		dirs = append(dirs, canonical)
++	}
++	return dirs
++}
++
++// moduleSearchDirs returns the ordered list of directories used
++// for module resolution: the base directory first, then
++// ABS_MODULE_PATH entries in listed order, deduplicated.
++func moduleSearchDirs(env *object.Environment) []string {
++	dirs := []string{}
++	seen := make(map[string]bool)
++
++	base := canonicalPath(env.Dir)
++	if !seen[base] {
++		seen[base] = true
++		dirs = append(dirs, base)
++	}
++
++	for _, dir := range modulePathDirs(env) {
++		if seen[dir] {
++			continue
++		}
++		seen[dir] = true
++		dirs = append(dirs, dir)
++	}
++
++	return dirs
++}
++
++// applyIndexFile appends "/index.abs" if the path does not
++// already point at an .abs file.
++func applyIndexFile(path string) string {
++	if filepath.Ext(path) != ".abs" {
++		return filepath.Join(path, "index.abs")
++	}
++	return path
++}
++
++// moduleCandidates returns the ordered candidate paths for a
++// require target. A bare module name (no path separator and no
++// file extension) resolves as <name>/index.abs.
++func moduleCandidates(env *object.Environment, name string) []string {
++	if filepath.IsAbs(name) {
++		return []string{applyIndexFile(name)}
++	}
++
++	bare := !strings.ContainsAny(name, `/\`) && filepath.Ext(name) == ""
++
++	dirs := moduleSearchDirs(env)
++	candidates := make([]string, 0, len(dirs))
++	for _, dir := range dirs {
++		if bare {
++			candidates = append(candidates, filepath.Join(dir, name, "index.abs"))
++		} else {
++			candidates = append(candidates, applyIndexFile(filepath.Join(dir, name)))
++		}
++	}
++	return candidates
++}
++
++func fileExists(path string) bool {
++	fi, err := os.Stat(path)
++	return err == nil && !fi.IsDir()
++}
++
++// resolveModuleFile resolves a require target to a canonical
++// absolute file path. Returns the canonical path and true on
++// success, or "" and false when no candidate exists.
++func resolveModuleFile(env *object.Environment, name string) (string, bool) {
++	for _, candidate := range moduleCandidates(env, name) {
++		if fileExists(candidate) {
++			return canonicalPath(candidate), true
++		}
++	}
++	return "", false
++}
++
++// loadPackageAliases loads (once) the package aliases from the
++// ./packages.abs.json file, if any. Best-effort.
++func loadPackageAliases() {
++	if modulePackageAliasesLoaded {
++		return
++	}
++	a, err := os.ReadFile("./packages.abs.json")
++	if err == nil {
++		json.Unmarshal(a, &modulePackageAliases)
++	}
++	modulePackageAliasesLoaded = true
++}
++
++func requireFn(tok token.Token, env *object.Environment, args ...object.Object) object.Object {
++	if len(args) != 1 {
++		return newError(tok, "wrong number of arguments to require(...): got=%d, want=1", len(args))
++	}
++
++	debug := moduleDebugEnabled(env)
++	name := args[0].Inspect()
++
++	loadPackageAliases()
++
++	file := util.UnaliasPath(name, modulePackageAliases)
++
++	// Standard library modules start with '@' eg. require('@runtime')
++	if strings.HasPrefix(file, "@") {
++		key := file
++		if evaluated, ok := moduleCache[key]; ok {
++			moduleHits++
++			moduleTrace(env, debug, "cache-hit", key)
++			return evaluated
++		}
++		moduleMisses++
++		moduleTrace(env, debug, "resolve", name+" -> "+key)
++		moduleTrace(env, debug, "load", key)
++
++		e := object.NewEnvironment(object.SystemStdio, filepath.Dir(key), env.Version, env.Interactive)
++		evaluated := doSource(tok, e, key, args...)
++
++		// If a module fails to be imported, let's not cache the result
++		switch ret := evaluated.(type) {
++		case *object.Error:
++			return ret
++		default:
++			moduleCache[key] = evaluated
++		}
++
++		return evaluated
++	}
++
++	// Resolve the module file
++	key, found := resolveModuleFile(env, file)
++	if !found {
++		moduleTrace(env, debug, "resolve", name+" -> not found")
++		return newError(tok, "module not found: %s", name)
++	}
++
++	if evaluated, ok := moduleCache[key]; ok {
++		moduleHits++
++		moduleTrace(env, debug, "cache-hit", key)
++		return evaluated
++	}
++
++	// Cycle detection: fail if this module is already in the
++	// active load stack, reporting the chain in load order.
++	for _, p := range moduleInflight {
++		if p == key {
++			chain := make([]string, 0, len(moduleInflight)+1)
++			chain = append(chain, moduleInflight...)
++			chain = append(chain, key)
++			return newError(tok, "cyclic module import detected: %s", strings.Join(chain, " -> "))
++		}
++	}
++
++	moduleMisses++
++	moduleInflight = append(moduleInflight, key)
++	defer func() {
++		moduleInflight = moduleInflight[:len(moduleInflight)-1]
++	}()
++
++	moduleTrace(env, debug, "resolve", name+" -> "+key)
++	moduleTrace(env, debug, "load", key)
++
++	e := object.NewEnvironment(object.SystemStdio, filepath.Dir(key), env.Version, env.Interactive)
++	evaluated := doSource(tok, e, key, args...)
++
++	// If a module fails to be imported, let's not cache the result
++	switch ret := evaluated.(type) {
++	case *object.Error:
++		return ret
++	default:
++		moduleCache[key] = evaluated
++	}
++
++	return evaluated
++}
+diff --git a/evaluator/module_test.go b/evaluator/module_test.go
+new file mode 100644
+index 0000000..c59e05c
+--- /dev/null
++++ b/evaluator/module_test.go
+@@ -0,0 +1,176 @@
++package evaluator
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/abs-lang/abs/lexer"
++	"github.com/abs-lang/abs/object"
++	"github.com/abs-lang/abs/token"
++)
++
++func setupModuleDir(t *testing.T) (string, *object.Environment) {
++	t.Helper()
++	dir := t.TempDir()
++	env := object.NewEnvironment(object.SystemStdio, dir, "test_version", false)
++	// newError() needs the global lexer
++	lex = lexer.New("")
++	return dir, env
++}
++
++func writeModule(t *testing.T, path, content string) {
++	t.Helper()
++	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++		t.Fatalf("mkdir: %s", err)
++	}
++	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
++		t.Fatalf("write: %s", err)
++	}
++}
++
++func resetModuleStateForTest(t *testing.T) {
++	t.Helper()
++	resetRequireCache()
++	t.Cleanup(resetRequireCache)
++}
++
++func TestRequireBareNameResolvesIndexAbs(t *testing.T) {
++	dir, env := setupModuleDir(t)
++	resetModuleStateForTest(t)
++	writeModule(t, filepath.Join(dir, "demo", "index.abs"), `return 42`)
++
++	result := requireFn(token.Token{}, env, &object.String{Value: "demo"})
++	if n, ok := result.(*object.Number); !ok || n.Value != 42 {
++		t.Fatalf("expected 42, got %v", result)
++	}
++}
++
++func TestRequireCandidateOrder(t *testing.T) {
++	dir, env := setupModuleDir(t)
++	resetModuleStateForTest(t)
++	writeModule(t, filepath.Join(dir, "demo", "index.abs"), `return "base"`)
++
++	lib := filepath.Join(t.TempDir(), "lib")
++	writeModule(t, filepath.Join(lib, "demo", "index.abs"), `return "lib"`)
++
++	env.Set("ABS_MODULE_PATH", &object.String{Value: lib})
++
++	result := requireFn(token.Token{}, env, &object.String{Value: "demo"})
++	s, ok := result.(*object.String)
++	if !ok || s.Value != "base" {
++		t.Fatalf("expected base to win, got %v", result)
++	}
++}
++
++func TestRequireModulePathEntriesInOrder(t *testing.T) {
++	_, env := setupModuleDir(t)
++	resetModuleStateForTest(t)
++
++	lib1 := filepath.Join(t.TempDir(), "lib1")
++	lib2 := filepath.Join(t.TempDir(), "lib2")
++	writeModule(t, filepath.Join(lib1, "demo", "index.abs"), `return "lib1"`)
++	writeModule(t, filepath.Join(lib2, "demo", "index.abs"), `return "lib2"`)
++
++	env.Set("ABS_MODULE_PATH", &object.String{Value: lib1 + ":" + lib2})
++
++	result := requireFn(token.Token{}, env, &object.String{Value: "demo"})
++	s, ok := result.(*object.String)
++	if !ok || s.Value != "lib1" {
++		t.Fatalf("expected lib1 (listed first), got %v", result)
++	}
++}
++
++func TestRequireQuotedAndDedupedModulePath(t *testing.T) {
++	_, env := setupModuleDir(t)
++	resetModuleStateForTest(t)
++
++	lib := filepath.Join(t.TempDir(), "lib")
++	writeModule(t, filepath.Join(lib, "demo", "index.abs"), `return "lib"`)
++
++	// Quoted entry plus an equivalent spelling (trailing slash) of the
++	// same directory. Equivalent canonical dirs must be deduplicated
++	// while preserving first-seen order.
++	env.Set("ABS_MODULE_PATH", &object.String{Value: "\"" + lib + "\":" + lib + "/"})
++
++	dirs := modulePathDirs(env)
++	if len(dirs) != 1 {
++		t.Fatalf("expected deduped 1 entry, got %v", dirs)
++	}
++	if dirs[0] != canonicalPath(lib) {
++		t.Fatalf("expected canonical dir %s, got %s", canonicalPath(lib), dirs[0])
++	}
++}
++
++func TestRequireCacheKeysAreCanonical(t *testing.T) {
++	dir, env := setupModuleDir(t)
++	resetModuleStateForTest(t)
++	writeModule(t, filepath.Join(dir, "demo", "index.abs"), `return 1`)
++
++	symlink := filepath.Join(dir, "link.abs")
++	if err := os.Symlink(filepath.Join(dir, "demo", "index.abs"), symlink); err != nil {
++		t.Fatalf("symlink: %s", err)
++	}
++
++	requireFn(token.Token{}, env, &object.String{Value: "./demo/index.abs"})
++	requireFn(token.Token{}, env, &object.String{Value: "link.abs"})
++
++	info := requireCacheInfoFn(token.Token{}, env).(*object.Hash)
++	if size := info.Pairs[object.HashKey{Type: object.STRING_OBJ, Value: "size"}].Value.(*object.Number); size.Value != 1 {
++		t.Fatalf("expected 1 cache entry, got %v", size.Value)
++	}
++
++	keys := requireCacheKeysFn(token.Token{}, env).(*object.Array)
++	if len(keys.Elements) != 1 {
++		t.Fatalf("expected 1 key, got %v", keys.Elements)
++	}
++	key := keys.Elements[0].(*object.String).Value
++	if !filepath.IsAbs(key) {
++		t.Fatalf("expected canonical absolute key, got %s", key)
++	}
++}
++
++func TestRequireCycleError(t *testing.T) {
++	dir, env := setupModuleDir(t)
++	resetModuleStateForTest(t)
++	writeModule(t, filepath.Join(dir, "a.abs"), "m = require(\"b.abs\")\nreturn m")
++	writeModule(t, filepath.Join(dir, "b.abs"), "m = require(\"a.abs\")\nreturn m")
++
++	result := requireFn(token.Token{}, env, &object.String{Value: "a.abs"})
++	errObj, ok := result.(*object.Error)
++	if !ok {
++		t.Fatalf("expected Error, got %v", result)
++	}
++	if !strings.HasPrefix(errObj.Message, "cyclic module import detected:") {
++		t.Fatalf("unexpected message: %s", errObj.Message)
++	}
++	if !strings.Contains(errObj.Message, "a.abs") || !strings.Contains(errObj.Message, "b.abs") {
++		t.Fatalf("expected cycle chain, got %s", errObj.Message)
++	}
++}
++
++func TestRequireCacheInfoAndReset(t *testing.T) {
++	dir, env := setupModuleDir(t)
++	resetModuleStateForTest(t)
++	writeModule(t, filepath.Join(dir, "demo", "index.abs"), `return 1`)
++
++	requireFn(token.Token{}, env, &object.String{Value: "demo"})
++	requireFn(token.Token{}, env, &object.String{Value: "demo"})
++
++	info := requireCacheInfoFn(token.Token{}, env).(*object.Hash)
++	hits := info.Pairs[object.HashKey{Type: object.STRING_OBJ, Value: "hits"}].Value.(*object.Number)
++	misses := info.Pairs[object.HashKey{Type: object.STRING_OBJ, Value: "misses"}].Value.(*object.Number)
++	size := info.Pairs[object.HashKey{Type: object.STRING_OBJ, Value: "size"}].Value.(*object.Number)
++	inflight := info.Pairs[object.HashKey{Type: object.STRING_OBJ, Value: "inflight"}].Value.(*object.Number)
++	if hits.Value != 1 || misses.Value != 1 || size.Value != 1 || inflight.Value != 0 {
++		t.Fatalf("bad stats: hits=%v misses=%v size=%v inflight=%v", hits.Value, misses.Value, size.Value, inflight.Value)
++	}
++
++	resetRequireCacheFn(token.Token{}, env)
++	info = requireCacheInfoFn(token.Token{}, env).(*object.Hash)
++	size = info.Pairs[object.HashKey{Type: object.STRING_OBJ, Value: "size"}].Value.(*object.Number)
++	if size.Value != 0 {
++		t.Fatalf("expected cache to be cleared, got size=%v", size.Value)
++	}
++}
+diff --git a/repl/repl.go b/repl/repl.go
+index 66c6e4b..feafec9 100644
+--- a/repl/repl.go
++++ b/repl/repl.go
+@@ -14,6 +14,51 @@ import (
+ 	"github.com/abs-lang/abs/util"
+ )
+ 
++// invocationOptions holds the invocation-time options parsed
++// from the command line.
++type invocationOptions struct {
++	modulePaths []string
++	moduleDebug bool
++	script      string
++}
++
++// parseInvocationOptions parses argv (full command arguments,
++// including the program name at index 0) and returns the
++// invocation options and the script path, if any.
++//
++// Unknown flags before the script path are skipped so that
++// they do not prevent script-path detection.
++func parseInvocationOptions(argv []string) invocationOptions {
++	opts := invocationOptions{}
++
++	for i := 1; i < len(argv); i++ {
++		tok := argv[i]
++
++		if strings.HasPrefix(tok, "-") && tok != "-" {
++			switch {
++			case tok == "--module-debug":
++				opts.moduleDebug = true
++			case tok == "--module-path":
++				if i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") {
++					opts.modulePaths = append(opts.modulePaths, argv[i+1])
++					i++
++				}
++			case strings.HasPrefix(tok, "--module-path="):
++				opts.modulePaths = append(opts.modulePaths, strings.TrimPrefix(tok, "--module-path="))
++			default:
++				// unknown flag -- skip it
++			}
++			continue
++		}
++
++		// first non-flag token is the script path
++		opts.script = tok
++		return opts
++	}
++
++	return opts
++}
++
+ // support for ABS init file
+ const ABS_INIT_FILE = "~/.absrc"
+ 
+@@ -88,12 +133,12 @@ func printParserErrors(errors []string, env *object.Environment) {
+ // load the builtin Fns names for the use of command completion, and
+ // load the ABS_INIT_FILE into the global env
+ func BeginRepl(args []string, version string) {
+-	d, _ := os.Getwd()
+-	interactive := true
++	opts := parseInvocationOptions(args)
++	interactive := opts.script == ""
+ 
+-	if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
+-		interactive = false
+-		d = filepath.Dir(args[1])
++	d, _ := os.Getwd()
++	if !interactive {
++		d = filepath.Dir(opts.script)
+ 	}
+ 
+ 	env := object.NewEnvironment(object.SystemStdio, d, version, interactive)
+@@ -102,6 +147,15 @@ func BeginRepl(args []string, version string) {
+ 	// user may test ABS_INTERACTIVE to decide what code to run
+ 	getAbsInitFile(env)
+ 
++	// Apply invocation-time options (CLI flags take precedence over
++	// ABS env values and OS environment).
++	if len(opts.modulePaths) > 0 {
++		env.Set("ABS_MODULE_PATH", &object.String{Value: strings.Join(opts.modulePaths, ":")})
++	}
++	if opts.moduleDebug {
++		env.Set("ABS_MODULE_DEBUG", object.TRUE)
++	}
++
+ 	// This is a terminal / actual REPL
+ 	if interactive {
+ 		// launch the interactive terminal
+@@ -125,7 +179,7 @@ func BeginRepl(args []string, version string) {
+ 
+ 	// this is a script
+ 	// let's parse our argument as a file and run it
+-	code, err := os.ReadFile(args[1])
++	code, err := os.ReadFile(opts.script)
+ 	if err != nil {
+ 		fmt.Fprintln(env.Stdio.Stdout, err.Error())
+ 		os.Exit(99)
+diff --git a/repl/repl_test.go b/repl/repl_test.go
+new file mode 100644
+index 0000000..928b5e4
+--- /dev/null
++++ b/repl/repl_test.go
+@@ -0,0 +1,40 @@
++package repl
++
++import (
++	"slices"
++	"testing"
++)
++
++func TestParseInvocationOptions(t *testing.T) {
++	tests := []struct {
++		name   string
++		argv   []string
++		script string
++		paths  []string
++		debug  bool
++	}{
++		{"script only", []string{"abs", "script.abs"}, "script.abs", nil, false},
++		{"no args", []string{"abs"}, "", nil, false},
++		{"module-path flag", []string{"abs", "--module-path", "/lib", "script.abs"}, "script.abs", []string{"/lib"}, false},
++		{"module-path flag equals", []string{"abs", "--module-path=/lib", "script.abs"}, "script.abs", []string{"/lib"}, false},
++		{"repeated module-path flags", []string{"abs", "--module-path", "/a", "--module-path", "/b", "script.abs"}, "script.abs", []string{"/a", "/b"}, false},
++		{"module-debug flag", []string{"abs", "--module-debug", "script.abs"}, "script.abs", nil, true},
++		{"unknown flags skipped", []string{"abs", "--bogus", "--another", "script.abs"}, "script.abs", nil, false},
++		{"module flags with unknown flags", []string{"abs", "--bogus", "--module-debug", "--module-path", "/lib", "script.abs"}, "script.abs", []string{"/lib"}, true},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			opts := parseInvocationOptions(tt.argv)
++			if opts.script != tt.script {
++				t.Errorf("script: got %q, want %q", opts.script, tt.script)
++			}
++			if !slices.Equal(opts.modulePaths, tt.paths) {
++				t.Errorf("modulePaths: got %v, want %v", opts.modulePaths, tt.paths)
++			}
++			if opts.moduleDebug != tt.debug {
++				t.Errorf("moduleDebug: got %v, want %v", opts.moduleDebug, tt.debug)
++			}
++		})
++	}
++}

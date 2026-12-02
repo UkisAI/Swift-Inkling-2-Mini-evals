@@ -1,0 +1,1358 @@
+diff --git a/cmd/task/task.go b/cmd/task/task.go
+index b81e23dd..fe585867 100644
+--- a/cmd/task/task.go
++++ b/cmd/task/task.go
+@@ -195,6 +195,10 @@ func run() error {
+ 
+ 	ctx := context.Background()
+ 
++	if flags.Graph {
++		return e.Graph(calls...)
++	}
++
+ 	if flags.Status {
+ 		return e.Status(ctx, calls...)
+ 	}
+diff --git a/executor.go b/executor.go
+index 43b8bacf..9e04b5c3 100644
+--- a/executor.go
++++ b/executor.go
+@@ -55,6 +55,9 @@ type (
+ 		Concurrency         int
+ 		Interval            time.Duration
+ 		Failfast            bool
++		GraphFormat         string
++		GraphReverse        bool
++		GraphNoStatus       bool
+ 
+ 		// I/O
+ 		Stdin  io.Reader
+@@ -617,3 +620,45 @@ type failfastOption struct {
+ func (o *failfastOption) ApplyToExecutor(e *Executor) {
+ 	e.Failfast = o.failfast
+ }
++
++// WithGraphFormat sets the output format of the graph produced by [Executor.Graph].
++// Supported formats are "json" (default), "dot" and "text".
++func WithGraphFormat(format string) ExecutorOption {
++	return &graphFormatOption{format}
++}
++
++type graphFormatOption struct {
++	format string
++}
++
++func (o *graphFormatOption) ApplyToExecutor(e *Executor) {
++	e.GraphFormat = o.format
++}
++
++// WithGraphReverse tells the [Executor] whether or not to output the reversed
++// dependency graph (i.e. every task that depends on the given tasks).
++func WithGraphReverse(reverse bool) ExecutorOption {
++	return &graphReverseOption{reverse}
++}
++
++type graphReverseOption struct {
++	reverse bool
++}
++
++func (o *graphReverseOption) ApplyToExecutor(e *Executor) {
++	e.GraphReverse = o.reverse
++}
++
++// WithGraphNoStatus tells the [Executor] whether or not to omit the up_to_date
++// status of tasks in the graph output.
++func WithGraphNoStatus(noStatus bool) ExecutorOption {
++	return &graphNoStatusOption{noStatus}
++}
++
++type graphNoStatusOption struct {
++	noStatus bool
++}
++
++func (o *graphNoStatusOption) ApplyToExecutor(e *Executor) {
++	e.GraphNoStatus = o.noStatus
++}
+diff --git a/graph.go b/graph.go
+new file mode 100644
+index 00000000..d4ae5c1f
+--- /dev/null
++++ b/graph.go
+@@ -0,0 +1,703 @@
++package task
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"slices"
++	"sort"
++	"strings"
++
++	"github.com/go-task/task/v3/internal/fingerprint"
++	"github.com/go-task/task/v3/taskfile/ast"
++)
++
++// Graph format identifiers supported by [Executor.Graph].
++const (
++	GraphFormatJSON = "json"
++	GraphFormatDOT  = "dot"
++	GraphFormatText = "text"
++)
++
++// Edge types used in the dependency graph.
++const (
++	GraphEdgeTypeDep = "dep"
++	GraphEdgeTypeCmd = "cmd"
++)
++
++type (
++	// graphLocation describes where a task is defined in a Taskfile.
++	graphLocation struct {
++		Taskfile string `json:"taskfile"`
++		Line     int    `json:"line"`
++		Column   int    `json:"column"`
++	}
++	// graphNode describes a single task in the graph.
++	graphNode struct {
++		Name     string        `json:"name"`
++		Desc     string        `json:"desc"`
++		Location graphLocation `json:"location"`
++		UpToDate *bool         `json:"up_to_date,omitempty"`
++		Deps     []string      `json:"deps"`
++		Method   string        `json:"method"`
++	}
++	// graphEdge describes a single dependency edge in the graph.
++	graphEdge struct {
++		From string         `json:"from"`
++		To   string         `json:"to"`
++		Type string         `json:"type"`
++		Vars map[string]any `json:"vars"`
++	}
++	// graphOutput is the top-level JSON representation of the graph.
++	graphOutput struct {
++		Roots       []string              `json:"roots"`
++		Nodes       map[string]*graphNode `json:"nodes"`
++		Edges       []graphEdge           `json:"edges"`
++		DepthGroups [][]string            `json:"depth_groups"`
++		LongestPath []string              `json:"longest_path"`
++	}
++)
++
++// Graph outputs the dependency graph of the given tasks in the configured
++// format. If no calls are given, the default task is used. The graph is
++// built by resolving aliases and wildcards, expanding for-loops, and
++// following both dependency entries and task-calling commands.
++func (e *Executor) Graph(calls ...*Call) error {
++	format := e.GraphFormat
++	if format == "" {
++		format = GraphFormatJSON
++	}
++	switch format {
++	case GraphFormatJSON, GraphFormatDOT, GraphFormatText:
++	default:
++		return fmt.Errorf(`task: invalid graph format "%s" (expected "json", "dot" or "text")`, format)
++	}
++
++	// Use the default task if no tasks were given
++	if len(calls) == 0 {
++		calls = []*Call{{Task: "default"}}
++	}
++
++	// Resolve the roots (requested tasks) after applying aliases and wildcards
++	roots := []string{}
++	rootTasks := []*ast.Task{}
++	seenRoots := map[string]bool{}
++	for _, call := range calls {
++		t, err := e.FastCompiledTask(call)
++		if err != nil {
++			return err
++		}
++		name := graphTaskName(t)
++		if seenRoots[name] {
++			continue
++		}
++		seenRoots[name] = true
++		roots = append(roots, name)
++		rootTasks = append(rootTasks, t)
++	}
++
++	var nodes map[string]*ast.Task
++	var edges []graphEdge
++
++	if e.GraphReverse {
++		var err error
++		nodes, edges, err = e.buildReverseGraph(rootTasks)
++		if err != nil {
++			return err
++		}
++	} else {
++		collector := &graphCollector{
++			e:       e,
++			nodes:   map[string]*ast.Task{},
++			edges:   []graphEdge{},
++			visited: map[string]bool{},
++		}
++		for _, t := range rootTasks {
++			if err := collector.add(t, nil); err != nil {
++				return err
++			}
++		}
++		nodes = collector.nodes
++		edges = collector.edges
++	}
++
++	// Detect cycles in the displayed graph
++	if cycle := findCycle(edges); cycle != nil {
++		return fmt.Errorf("task: dependency cycle detected: %s", strings.Join(cycle, " -> "))
++	}
++
++	// Sort edges deterministically
++	sort.SliceStable(edges, func(i, j int) bool {
++		if edges[i].From != edges[j].From {
++			return edges[i].From < edges[j].From
++		}
++		if edges[i].To != edges[j].To {
++			return edges[i].To < edges[j].To
++		}
++		return edges[i].Type < edges[j].Type
++	})
++
++	// Compute depth groups and longest path on the displayed graph
++	depthGroups := computeDepthGroups(nodes, edges)
++	longestPath := computeLongestPath(roots, edges)
++
++	// Build the output nodes
++	output := &graphOutput{
++		Roots:       roots,
++		Nodes:       map[string]*graphNode{},
++		Edges:       edges,
++		DepthGroups: depthGroups,
++		LongestPath: longestPath,
++	}
++	for name, t := range nodes {
++		node, err := e.graphNode(t)
++		if err != nil {
++			return err
++		}
++		output.Nodes[name] = node
++	}
++
++	// Render the output
++	switch format {
++	case GraphFormatJSON:
++		return renderJSON(e.Stdout, output)
++	case GraphFormatDOT:
++		return renderDOT(e.Stdout, output, e.GraphNoStatus)
++	case GraphFormatText:
++		return renderText(e.Stdout, output)
++	}
++	return nil
++}
++
++// graphTaskName returns the fully qualified name of a compiled task.
++func graphTaskName(t *ast.Task) string {
++	if t == nil {
++		return ""
++	}
++	if t.FullName != "" {
++		return t.FullName
++	}
++	return t.Task
++}
++
++// graphVars converts a set of variables to a plain map for JSON output.
++func graphVars(vars *ast.Vars) map[string]any {
++	result := map[string]any{}
++	if vars == nil {
++		return result
++	}
++	for k, v := range vars.All() {
++		if v.Sh != nil && *v.Sh != "" {
++			result[k] = *v.Sh
++			continue
++		}
++		result[k] = v.Value
++	}
++	return result
++}
++
++// graphDeps returns the sorted, deduplicated list of outgoing task names
++// (from dependency entries and task-calling commands) for a compiled task.
++func graphDeps(t *ast.Task) []string {
++	seen := map[string]bool{}
++	deps := []string{}
++	add := func(name string) {
++		name = strings.TrimSpace(name)
++		if name == "" || seen[name] {
++			return
++		}
++		seen[name] = true
++		deps = append(deps, name)
++	}
++	for _, dep := range t.Deps {
++		if dep == nil {
++			continue
++		}
++		add(dep.Task)
++	}
++	for _, cmd := range t.Cmds {
++		if cmd == nil {
++			continue
++		}
++		add(cmd.Task)
++	}
++	slices.Sort(deps)
++	return deps
++}
++
++// graphNode builds the metadata for a single task.
++func (e *Executor) graphNode(t *ast.Task) (*graphNode, error) {
++	method := e.Taskfile.Method
++	if t.Method != "" {
++		method = t.Method
++	}
++	node := &graphNode{
++		Name:   graphTaskName(t),
++		Desc:   t.Desc,
++		Deps:   graphDeps(t),
++		Method: method,
++	}
++	if t.Location != nil {
++		node.Location = graphLocation{
++			Taskfile: t.Location.Taskfile,
++			Line:     t.Location.Line,
++			Column:   t.Location.Column,
++		}
++	}
++	if !e.GraphNoStatus {
++		upToDate, err := fingerprint.IsTaskUpToDate(context.Background(), t,
++			fingerprint.WithMethod(method),
++			fingerprint.WithTempDir(e.TempDir.Fingerprint),
++			fingerprint.WithDry(e.Dry),
++			fingerprint.WithLogger(e.Logger),
++		)
++		if err != nil {
++			return nil, err
++		}
++		node.UpToDate = &upToDate
++	}
++	return node, nil
++}
++
++// graphCollector builds the forward dependency graph for a set of tasks.
++type graphCollector struct {
++	e       *Executor
++	nodes   map[string]*ast.Task
++	edges   []graphEdge
++	visited map[string]bool
++}
++
++func (c *graphCollector) add(t *ast.Task, ancestors []string) error {
++	name := graphTaskName(t)
++	if name == "" {
++		return nil
++	}
++	if idx := slices.Index(ancestors, name); idx != -1 {
++		cycle := slices.Clone(ancestors[idx:])
++		cycle = append(cycle, name)
++		return fmt.Errorf("task: dependency cycle detected: %s", strings.Join(cycle, " -> "))
++	}
++	if c.visited[name] {
++		return nil
++	}
++	c.visited[name] = true
++	c.nodes[name] = t
++	newAncestors := append(slices.Clone(ancestors), name)
++	for _, dep := range t.Deps {
++		if dep == nil || strings.TrimSpace(dep.Task) == "" {
++			continue
++		}
++		target, err := c.e.FastCompiledTask(&Call{Task: dep.Task})
++		if err != nil {
++			return err
++		}
++		c.edges = append(c.edges, graphEdge{
++			From: name,
++			To:   graphTaskName(target),
++			Type: GraphEdgeTypeDep,
++			Vars: graphVars(dep.Vars),
++		})
++		if err := c.add(target, newAncestors); err != nil {
++			return err
++		}
++	}
++	for _, cmd := range t.Cmds {
++		if cmd == nil || strings.TrimSpace(cmd.Task) == "" {
++			continue
++		}
++		target, err := c.e.FastCompiledTask(&Call{Task: cmd.Task})
++		if err != nil {
++			return err
++		}
++		c.edges = append(c.edges, graphEdge{
++			From: name,
++			To:   graphTaskName(target),
++			Type: GraphEdgeTypeCmd,
++			Vars: graphVars(cmd.Vars),
++		})
++		if err := c.add(target, newAncestors); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// buildReverseGraph builds the reversed dependency graph for the given roots.
++// The graph shows the given tasks together with every task across the
++// entire Taskfile that depends on them.
++func (e *Executor) buildReverseGraph(rootTasks []*ast.Task) (map[string]*ast.Task, []graphEdge, error) {
++	// Build the forward graph of every task in the Taskfile
++	forwardNodes := map[string]*ast.Task{}
++	forwardEdges := []graphEdge{}
++	for t := range e.Taskfile.Tasks.Values(nil) {
++		if t == nil {
++			continue
++		}
++		compiled, err := e.FastCompiledTask(&Call{Task: t.Task})
++		if err != nil {
++			return nil, nil, err
++		}
++		name := graphTaskName(compiled)
++		if name == "" {
++			continue
++		}
++		forwardNodes[name] = compiled
++		for _, dep := range compiled.Deps {
++			if dep == nil || strings.TrimSpace(dep.Task) == "" {
++				continue
++			}
++			target, err := e.FastCompiledTask(&Call{Task: dep.Task})
++			if err != nil {
++				return nil, nil, err
++			}
++			forwardEdges = append(forwardEdges, graphEdge{
++				From: name,
++				To:   graphTaskName(target),
++				Type: GraphEdgeTypeDep,
++				Vars: graphVars(dep.Vars),
++			})
++		}
++		for _, cmd := range compiled.Cmds {
++			if cmd == nil || strings.TrimSpace(cmd.Task) == "" {
++				continue
++			}
++			target, err := e.FastCompiledTask(&Call{Task: cmd.Task})
++			if err != nil {
++				return nil, nil, err
++			}
++			forwardEdges = append(forwardEdges, graphEdge{
++				From: name,
++				To:   graphTaskName(target),
++				Type: GraphEdgeTypeCmd,
++				Vars: graphVars(cmd.Vars),
++			})
++		}
++	}
++
++	// Find every task that depends on any of the roots (transitively)
++	rootNames := make([]string, 0, len(rootTasks))
++	for _, t := range rootTasks {
++		rootNames = append(rootNames, graphTaskName(t))
++	}
++	dependents := map[string]bool{}
++	queue := slices.Clone(rootNames)
++	for len(queue) > 0 {
++		current := queue[0]
++		queue = queue[1:]
++		for _, edge := range forwardEdges {
++			if edge.To != current {
++				continue
++			}
++			if dependents[edge.From] {
++				continue
++			}
++			dependents[edge.From] = true
++			queue = append(queue, edge.From)
++		}
++	}
++
++	// Collect the nodes shown in the reversed graph
++	nodes := map[string]*ast.Task{}
++	for _, t := range rootTasks {
++		nodes[graphTaskName(t)] = t
++	}
++	for name := range dependents {
++		if t, ok := forwardNodes[name]; ok {
++			nodes[name] = t
++		}
++	}
++
++	// Reverse the forward edges within the node set
++	nodeSet := map[string]bool{}
++	for name := range nodes {
++		nodeSet[name] = true
++	}
++	edges := []graphEdge{}
++	for _, edge := range forwardEdges {
++		if !nodeSet[edge.From] || !nodeSet[edge.To] {
++			continue
++		}
++		edges = append(edges, graphEdge{
++			From: edge.To,
++			To:   edge.From,
++			Type: edge.Type,
++			Vars: edge.Vars,
++		})
++	}
++	return nodes, edges, nil
++}
++
++// findCycle returns the tasks involved in the first dependency cycle found in
++// the given edges, or nil if there is none.
++func findCycle(edges []graphEdge) []string {
++	// De-duplicate edges for the search
++	type key struct{ from, to string }
++	seen := map[key]bool{}
++	adj := map[string][]string{}
++	for _, e := range edges {
++		if seen[key{e.From, e.To}] {
++			continue
++		}
++		seen[key{e.From, e.To}] = true
++		adj[e.From] = append(adj[e.From], e.To)
++	}
++
++	type state int
++	const (
++		white state = iota // not visited
++		gray               // visiting (on the current path)
++		black              // done
++	)
++	color := map[string]state{}
++	var path []string
++
++	var dfs func(node string) []string
++	dfs = func(node string) []string {
++		color[node] = gray
++		path = append(path, node)
++		for _, next := range adj[node] {
++			if color[next] == gray {
++				// Found a cycle: extract from first occurrence of next
++				idx := slices.Index(path, next)
++				if idx == -1 {
++					idx = 0
++				}
++				cycle := slices.Clone(path[idx:])
++				cycle = append(cycle, next)
++				return cycle
++			}
++			if color[next] == white {
++				if cycle := dfs(next); cycle != nil {
++					return cycle
++				}
++			}
++		}
++		path = path[:len(path)-1]
++		color[node] = black
++		return nil
++	}
++
++	// Iterate in sorted order for determinism
++	nodes := []string{}
++	for node := range adj {
++		nodes = append(nodes, node)
++	}
++	slices.Sort(nodes)
++	for _, node := range nodes {
++		if color[node] == white {
++			if cycle := dfs(node); cycle != nil {
++				return cycle
++			}
++		}
++	}
++	return nil
++}
++
++// computeDepthGroups returns the tasks grouped by their dependency depth.
++// Level 0 contains tasks with no dependencies, level 1 contains tasks whose
++// dependencies are all at level 0, and so on. Tasks are sorted alphabetically
++// within each level.
++func computeDepthGroups(nodes map[string]*ast.Task, edges []graphEdge) [][]string {
++	// Build the outgoing adjacency list, de-duplicated
++	type key struct{ from, to string }
++	seen := map[key]bool{}
++	outgoing := map[string][]string{}
++	for _, e := range edges {
++		if seen[key{e.From, e.To}] {
++			continue
++		}
++		seen[key{e.From, e.To}] = true
++		outgoing[e.From] = append(outgoing[e.From], e.To)
++	}
++
++	level := map[string]int{}
++	var compute func(name string, stack map[string]bool) int
++	compute = func(name string, stack map[string]bool) int {
++		if l, ok := level[name]; ok {
++			return l
++		}
++		if stack[name] {
++			// Shouldn't happen (cycles are checked before this)
++			return 0
++		}
++		stack[name] = true
++		maxLevel := -1
++		for _, next := range outgoing[name] {
++			if l := compute(next, stack); l > maxLevel {
++				maxLevel = l
++			}
++		}
++		delete(stack, name)
++		l := 0
++		if len(outgoing[name]) > 0 {
++			l = maxLevel + 1
++		}
++		level[name] = l
++		return l
++	}
++
++	maxLevel := 0
++	for name := range nodes {
++		if l := compute(name, map[string]bool{}); l > maxLevel {
++			maxLevel = l
++		}
++	}
++	groups := make([][]string, maxLevel+1)
++	for name := range nodes {
++		l := compute(name, map[string]bool{})
++		groups[l] = append(groups[l], name)
++	}
++	for i := range groups {
++		slices.Sort(groups[i])
++	}
++	return groups
++}
++
++// computeLongestPath returns the longest chain of tasks from a root to a leaf,
++// root-first.
++func computeLongestPath(roots []string, edges []graphEdge) []string {
++	// Build the outgoing adjacency list, de-duplicated
++	type key struct{ from, to string }
++	seen := map[key]bool{}
++	outgoing := map[string][]string{}
++	for _, e := range edges {
++		if seen[key{e.From, e.To}] {
++			continue
++		}
++		seen[key{e.From, e.To}] = true
++		outgoing[e.From] = append(outgoing[e.From], e.To)
++	}
++	for name := range outgoing {
++		slices.Sort(outgoing[name])
++	}
++
++	memo := map[string][]string{}
++	var bestFrom func(name string) []string
++	bestFrom = func(name string) []string {
++		if p, ok := memo[name]; ok {
++			return p
++		}
++		succs := outgoing[name]
++		if len(succs) == 0 {
++			memo[name] = []string{name}
++			return memo[name]
++		}
++		best := []string{name}
++		bestLen := 1
++		for _, s := range succs {
++			p := bestFrom(s)
++			chain := make([]string, 0, len(p)+1)
++			chain = append(chain, name)
++			chain = append(chain, p...)
++			if len(chain) > bestLen {
++				best = chain
++				bestLen = len(chain)
++			}
++		}
++		memo[name] = best
++		return best
++	}
++
++	longest := []string{}
++	for _, r := range roots {
++		p := bestFrom(r)
++		if len(p) > len(longest) {
++			longest = p
++		}
++	}
++	if longest == nil {
++		longest = []string{}
++	}
++	return longest
++}
++
++// renderJSON writes the graph output as JSON.
++func renderJSON(w io.Writer, output *graphOutput) error {
++	enc := json.NewEncoder(w)
++	enc.SetIndent("", "  ")
++	return enc.Encode(output)
++}
++
++// renderDOT writes the graph output as a DOT digraph. Up-to-date nodes are
++// rendered with a dashed style unless no-status is set.
++func renderDOT(w io.Writer, output *graphOutput, noStatus bool) error {
++	names := make([]string, 0, len(output.Nodes))
++	for name := range output.Nodes {
++		names = append(names, name)
++	}
++	slices.Sort(names)
++	_, err := fmt.Fprintln(w, "digraph tasks {")
++	if err != nil {
++		return err
++	}
++	for _, name := range names {
++		node := output.Nodes[name]
++		style := ""
++		if !noStatus && node.UpToDate != nil && *node.UpToDate {
++			style = " [style=dashed]"
++		}
++		if _, err := fmt.Fprintf(w, "  %s%s;\n", dotQuote(name), style); err != nil {
++			return err
++		}
++	}
++	for _, edge := range output.Edges {
++		if _, err := fmt.Fprintf(w, "  %s -> %s;\n", dotQuote(edge.From), dotQuote(edge.To)); err != nil {
++			return err
++		}
++	}
++	_, err = fmt.Fprintln(w, "}")
++	return err
++}
++
++// dotQuote quotes a string for use as a DOT identifier.
++func dotQuote(s string) string {
++	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
++}
++
++// renderText writes the graph output as an indented tree. Tasks that appear
++// more than once are printed with a "(repeated)" suffix and their subtree is
++// not expanded again.
++func renderText(w io.Writer, output *graphOutput) error {
++	// Build the outgoing adjacency list, de-duplicated
++	type key struct{ from, to string }
++	seen := map[key]bool{}
++	outgoing := map[string][]string{}
++	for _, edge := range output.Edges {
++		if seen[key{edge.From, edge.To}] {
++			continue
++		}
++		seen[key{edge.From, edge.To}] = true
++		outgoing[edge.From] = append(outgoing[edge.From], edge.To)
++	}
++	// Sort the children for deterministic output
++	for name := range outgoing {
++		slices.Sort(outgoing[name])
++	}
++
++	printed := map[string]bool{}
++	var print func(name string, depth int) error
++	print = func(name string, depth int) error {
++		indent := strings.Repeat("  ", depth)
++		if printed[name] {
++			_, err := fmt.Fprintf(w, "%s%s (repeated)\n", indent, name)
++			return err
++		}
++		printed[name] = true
++		if _, err := fmt.Fprintf(w, "%s%s\n", indent, name); err != nil {
++			return err
++		}
++		for _, child := range outgoing[name] {
++			if err := print(child, depth+1); err != nil {
++				return err
++			}
++		}
++		return nil
++	}
++	for _, root := range output.Roots {
++		if err := print(root, 0); err != nil {
++			return err
++		}
++	}
++	return nil
++}
+diff --git a/graph_test.go b/graph_test.go
+new file mode 100644
+index 00000000..2d1c29b8
+--- /dev/null
++++ b/graph_test.go
+@@ -0,0 +1,315 @@
++package task_test
++
++import (
++	"bytes"
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/go-task/task/v3"
++)
++
++type graphLocation struct {
++	Taskfile string `json:"taskfile"`
++	Line     int    `json:"line"`
++	Column   int    `json:"column"`
++}
++
++type graphNode struct {
++	Name     string        `json:"name"`
++	Desc     string        `json:"desc"`
++	Location graphLocation `json:"location"`
++	UpToDate *bool         `json:"up_to_date"`
++	Deps     []string      `json:"deps"`
++	Method   string        `json:"method"`
++}
++
++type graphEdge struct {
++	From string         `json:"from"`
++	To   string         `json:"to"`
++	Type string         `json:"type"`
++	Vars map[string]any `json:"vars"`
++}
++
++type graphOutput struct {
++	Roots       []string              `json:"roots"`
++	Nodes       map[string]*graphNode `json:"nodes"`
++	Edges       []graphEdge           `json:"edges"`
++	DepthGroups [][]string            `json:"depth_groups"`
++	LongestPath []string              `json:"longest_path"`
++}
++
++func runGraph(t *testing.T, dir string, calls []*task.Call, opts ...task.ExecutorOption) (string, error) {
++	t.Helper()
++	var buf bytes.Buffer
++	opts = append([]task.ExecutorOption{
++		task.WithDir(dir),
++		task.WithStdout(&buf),
++		task.WithStderr(&buf),
++	}, opts...)
++	e := task.NewExecutor(opts...)
++	require.NoError(t, e.Setup())
++	err := e.Graph(calls...)
++	return buf.String(), err
++}
++
++func TestGraphJSON(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph", []*task.Call{{Task: "default"}},
++		task.WithGraphNoStatus(true),
++	)
++	require.NoError(t, err)
++
++	var output graphOutput
++	require.NoError(t, json.Unmarshal([]byte(out), &output))
++
++	assert.Equal(t, []string{"default"}, output.Roots)
++	assert.Contains(t, output.Nodes, "default")
++	assert.Contains(t, output.Nodes, "generate")
++	assert.Contains(t, output.Nodes, "build")
++	assert.Contains(t, output.Nodes, "clean")
++	assert.Contains(t, output.Nodes, "deploy")
++	assert.Equal(t, "Build everything", output.Nodes["default"].Desc)
++	assert.Equal(t, []string{"build", "generate"}, output.Nodes["default"].Deps)
++	assert.Equal(t, []string{"clean", "deploy"}, output.Nodes["build"].Deps)
++	assert.Equal(t, []string{"clean"}, output.Nodes["generate"].Deps)
++	assert.Equal(t, []string{}, output.Nodes["clean"].Deps)
++	assert.Equal(t, "checksum", output.Nodes["default"].Method)
++	assert.Contains(t, output.Nodes["default"].Location.Taskfile, "Taskfile.yml")
++	assert.Equal(t, 4, output.Nodes["default"].Location.Line)
++	assert.Nil(t, output.Nodes["default"].UpToDate)
++
++	// Edges (from -> to) with type
++	edges := map[string]graphEdge{}
++	for _, e := range output.Edges {
++		edges[e.From+"->"+e.To+":"+e.Type] = e
++	}
++	assert.Contains(t, edges, "default->generate:dep")
++	assert.Contains(t, edges, "default->build:dep")
++	assert.Contains(t, edges, "generate->clean:dep")
++	assert.Contains(t, edges, "build->clean:dep")
++	assert.Contains(t, edges, "build->deploy:cmd")
++	assert.Equal(t, "staging", edges["build->deploy:cmd"].Vars["ENV"])
++
++	// Depth groups: level 0 = no deps
++	assert.Equal(t, [][]string{
++		{"clean", "deploy"},
++		{"build", "generate"},
++		{"default"},
++	}, output.DepthGroups)
++
++	// Longest path from root to leaf
++	assert.Equal(t, []string{"default", "build", "clean"}, output.LongestPath)
++}
++
++func TestGraphJSONStatus(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph", []*task.Call{{Task: "default"}})
++	require.NoError(t, err)
++
++	var output graphOutput
++	require.NoError(t, json.Unmarshal([]byte(out), &output))
++
++	// Up-to-date status is included by default
++	assert.NotNil(t, output.Nodes["default"].UpToDate)
++	assert.NotNil(t, output.Nodes["clean"].UpToDate)
++}
++
++func TestGraphDOT(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph", []*task.Call{{Task: "default"}},
++		task.WithGraphNoStatus(true),
++		task.WithGraphFormat("dot"),
++	)
++	require.NoError(t, err)
++
++	assert.True(t, strings.HasPrefix(out, "digraph tasks {\n"))
++	assert.True(t, strings.HasSuffix(out, "}\n"))
++	assert.Contains(t, out, `"default" -> "build";`)
++	assert.Contains(t, out, `"default" -> "generate";`)
++	assert.Contains(t, out, `"build" -> "deploy";`)
++	assert.Contains(t, out, `"generate" -> "clean";`)
++	assert.NotContains(t, out, "style=dashed")
++}
++
++func TestGraphText(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph", []*task.Call{{Task: "default"}},
++		task.WithGraphNoStatus(true),
++		task.WithGraphFormat("text"),
++	)
++	require.NoError(t, err)
++
++	assert.Equal(t, "default\n  build\n    clean\n    deploy\n  generate\n    clean (repeated)\n", out)
++}
++
++func TestGraphReverse(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph", []*task.Call{{Task: "build"}},
++		task.WithGraphNoStatus(true),
++		task.WithGraphReverse(true),
++	)
++	require.NoError(t, err)
++
++	var output graphOutput
++	require.NoError(t, json.Unmarshal([]byte(out), &output))
++
++	// The reversed graph shows tasks that depend on build (transitively)
++	assert.Equal(t, []string{"build"}, output.Roots)
++	assert.Contains(t, output.Nodes, "build")
++	assert.Contains(t, output.Nodes, "default")
++	assert.NotContains(t, output.Nodes, "generate")
++	assert.NotContains(t, output.Nodes, "clean")
++	assert.NotContains(t, output.Nodes, "deploy")
++
++	// Edges point from the dependency to the dependent
++	edges := map[string]graphEdge{}
++	for _, e := range output.Edges {
++		edges[e.From+"->"+e.To+":"+e.Type] = e
++	}
++	assert.Contains(t, edges, "build->default:dep")
++	assert.NotContains(t, edges, "default->build:dep")
++
++	// Depth groups computed on the reversed graph
++	assert.Equal(t, [][]string{
++		{"default"},
++		{"build"},
++	}, output.DepthGroups)
++
++	// Longest path from root (build) to leaf
++	assert.Equal(t, []string{"build", "default"}, output.LongestPath)
++}
++
++func TestGraphDefault(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph", nil,
++		task.WithGraphNoStatus(true),
++	)
++	require.NoError(t, err)
++
++	var output graphOutput
++	require.NoError(t, json.Unmarshal([]byte(out), &output))
++	assert.Equal(t, []string{"default"}, output.Roots)
++}
++
++func TestGraphMissingTask(t *testing.T) {
++	t.Parallel()
++	_, err := runGraph(t, "testdata/graph", []*task.Call{{Task: "does-not-exist"}},
++		task.WithGraphNoStatus(true),
++	)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "does-not-exist")
++}
++
++func TestGraphCycle(t *testing.T) {
++	t.Parallel()
++	_, err := runGraph(t, "testdata/graph_cycle", []*task.Call{{Task: "a"}},
++		task.WithGraphNoStatus(true),
++	)
++	require.Error(t, err)
++	assert.Contains(t, strings.ToLower(err.Error()), "cycle")
++	assert.Contains(t, err.Error(), "a")
++	assert.Contains(t, err.Error(), "b")
++	assert.Contains(t, err.Error(), "c")
++}
++
++func TestGraphCycleReverse(t *testing.T) {
++	t.Parallel()
++	_, err := runGraph(t, "testdata/graph_cycle", []*task.Call{{Task: "a"}},
++		task.WithGraphNoStatus(true),
++		task.WithGraphReverse(true),
++	)
++	require.Error(t, err)
++	assert.Contains(t, strings.ToLower(err.Error()), "cycle")
++}
++
++func TestGraphWildcard(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph_wildcard", []*task.Call{{Task: "hello-foo"}},
++		task.WithGraphNoStatus(true),
++	)
++	require.NoError(t, err)
++
++	var output graphOutput
++	require.NoError(t, json.Unmarshal([]byte(out), &output))
++	assert.Equal(t, []string{"hello-foo"}, output.Roots)
++	assert.Contains(t, output.Nodes, "hello-foo")
++}
++
++func TestGraphAlias(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph_wildcard", []*task.Call{{Task: "alias2"}},
++		task.WithGraphNoStatus(true),
++	)
++	require.NoError(t, err)
++
++	var output graphOutput
++	require.NoError(t, json.Unmarshal([]byte(out), &output))
++	assert.Equal(t, []string{"alias-task"}, output.Roots)
++	assert.Contains(t, output.Nodes, "alias-task")
++	assert.Contains(t, output.Nodes, "hello-world")
++}
++
++func TestGraphNamespacedIncludes(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph_include", []*task.Call{{Task: "default"}},
++		task.WithGraphNoStatus(true),
++	)
++	require.NoError(t, err)
++
++	var output graphOutput
++	require.NoError(t, json.Unmarshal([]byte(out), &output))
++	assert.Contains(t, output.Nodes, "lib:build")
++	assert.Contains(t, output.Nodes, "lib:clean")
++	assert.Equal(t, []string{"lib:clean"}, output.Nodes["lib:build"].Deps)
++
++	edges := map[string]bool{}
++	for _, e := range output.Edges {
++		edges[e.From+"->"+e.To] = true
++	}
++	assert.Contains(t, edges, "default->lib:build")
++	assert.Contains(t, edges, "lib:build->lib:clean")
++}
++
++func TestGraphForLoopExpansion(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph_loop", []*task.Call{{Task: "default"}},
++		task.WithGraphNoStatus(true),
++	)
++	require.NoError(t, err)
++
++	var output graphOutput
++	require.NoError(t, json.Unmarshal([]byte(out), &output))
++
++	// One edge per iteration of the for-loop
++	buildEdges := 0
++	runEdges := 0
++	for _, e := range output.Edges {
++		if e.From == "default" && e.To == "build" && e.Type == "dep" {
++			buildEdges++
++		}
++		if e.From == "default" && (e.To == "run-one" || e.To == "run-two") && e.Type == "cmd" {
++			runEdges++
++		}
++	}
++	assert.Equal(t, 3, buildEdges)
++	assert.Equal(t, 2, runEdges)
++	assert.Equal(t, []string{"build", "run-one", "run-two"}, output.Nodes["default"].Deps)
++}
++
++func TestGraphWildcardReverse(t *testing.T) {
++	t.Parallel()
++	out, err := runGraph(t, "testdata/graph_wildcard", []*task.Call{{Task: "hello-foo"}},
++		task.WithGraphNoStatus(true),
++		task.WithGraphReverse(true),
++	)
++	require.NoError(t, err)
++
++	var output graphOutput
++	require.NoError(t, json.Unmarshal([]byte(out), &output))
++	assert.Equal(t, []string{"hello-foo"}, output.Roots)
++	assert.Contains(t, output.Nodes, "hello-foo")
++}
+diff --git a/internal/flags/flags.go b/internal/flags/flags.go
+index 51bec004..40bd8ddd 100644
+--- a/internal/flags/flags.go
++++ b/internal/flags/flags.go
+@@ -2,6 +2,7 @@ package flags
+ 
+ import (
+ 	"cmp"
++	"fmt"
+ 	"log"
+ 	"os"
+ 	"path/filepath"
+@@ -65,6 +66,9 @@ var (
+ 	AssumeYes           bool
+ 	Dry                 bool
+ 	Summary             bool
++	Graph               bool
++	GraphFormat         string
++	GraphReverse        bool
+ 	ExitCode            bool
+ 	Parallel            bool
+ 	Concurrency         int
+@@ -140,6 +144,9 @@ func init() {
+ 	pflag.BoolVarP(&Parallel, "parallel", "p", false, "Executes tasks provided on command line in parallel.")
+ 	pflag.BoolVarP(&Dry, "dry", "n", getConfig(config, "DRY", func() *bool { return nil }, false), "Compiles and prints tasks in the order that they would be run, without executing them.")
+ 	pflag.BoolVar(&Summary, "summary", false, "Show summary about a task.")
++	pflag.BoolVar(&Graph, "graph", false, "Outputs the dependency graph of the given tasks.")
++	pflag.StringVar(&GraphFormat, "graph-format", "json", "Format of the graph output. [json|dot|text]")
++	pflag.BoolVar(&GraphReverse, "graph-reverse", false, "Outputs the reversed dependency graph (showing every task that depends on the given tasks).")
+ 	pflag.BoolVarP(&ExitCode, "exit-code", "x", false, "Pass-through the exit code of the task command.")
+ 	pflag.StringVarP(&Dir, "dir", "d", "", "Sets the directory in which Task will execute and look for a Taskfile.")
+ 	pflag.StringVarP(&Entrypoint, "taskfile", "t", "", `Choose which Taskfile to run. Defaults to "Taskfile.yml".`)
+@@ -234,14 +241,22 @@ func Validate() error {
+ 		return errors.New("task: --json only applies to --list or --list-all")
+ 	}
+ 
+-	if NoStatus && !ListJson {
+-		return errors.New("task: --no-status only applies to --json with --list or --list-all")
++	if NoStatus && !Graph && (!ListJson || (!List && !ListAll)) {
++		return errors.New("task: --no-status only applies to --json with --list or --list-all, or --graph")
+ 	}
+ 
+ 	if Nested && !ListJson {
+ 		return errors.New("task: --nested only applies to --json with --list or --list-all")
+ 	}
+ 
++	if Graph {
++		switch GraphFormat {
++		case "json", "dot", "text":
++		default:
++			return errors.New(fmt.Sprintf(`task: invalid graph format "%s" (expected "json", "dot" or "text")`, GraphFormat))
++		}
++	}
++
+ 	// Validate certificate flags
+ 	if (Cert != "" && CertKey == "") || (Cert == "" && CertKey != "") {
+ 		return errors.New("task: --cert and --cert-key must be provided together")
+@@ -300,6 +315,9 @@ func (o *flagsOption) ApplyToExecutor(e *task.Executor) {
+ 		task.WithInteractive(Interactive),
+ 		task.WithDry(Dry || Status),
+ 		task.WithSummary(Summary),
++		task.WithGraphFormat(GraphFormat),
++		task.WithGraphReverse(GraphReverse),
++		task.WithGraphNoStatus(NoStatus),
+ 		task.WithParallel(Parallel),
+ 		task.WithColor(Color),
+ 		task.WithConcurrency(Concurrency),
+diff --git a/testdata/graph/Taskfile.yml b/testdata/graph/Taskfile.yml
+new file mode 100644
+index 00000000..c4b919ec
+--- /dev/null
++++ b/testdata/graph/Taskfile.yml
+@@ -0,0 +1,37 @@
++version: '3'
++
++tasks:
++  default:
++    desc: Build everything
++    deps:
++      - generate
++      - build
++    cmds:
++      - echo done
++
++  generate:
++    desc: Generate code
++    deps:
++      - clean
++    cmds:
++      - echo generating
++
++  build:
++    desc: Build the project
++    deps:
++      - clean
++    cmds:
++      - echo building
++      - task: deploy
++        vars:
++          ENV: staging
++
++  clean:
++    desc: Clean artifacts
++    cmds:
++      - echo cleaning
++
++  deploy:
++    desc: Deploy
++    cmds:
++      - echo deploying
+diff --git a/testdata/graph_cycle/Taskfile.yml b/testdata/graph_cycle/Taskfile.yml
+new file mode 100644
+index 00000000..60590dcd
+--- /dev/null
++++ b/testdata/graph_cycle/Taskfile.yml
+@@ -0,0 +1,12 @@
++version: '3'
++
++tasks:
++  a:
++    deps: [b]
++    cmds: [echo a]
++  b:
++    deps: [c]
++    cmds: [echo b]
++  c:
++    deps: [a]
++    cmds: [echo c]
+diff --git a/testdata/graph_include/Taskfile.yml b/testdata/graph_include/Taskfile.yml
+new file mode 100644
+index 00000000..19f681b9
+--- /dev/null
++++ b/testdata/graph_include/Taskfile.yml
+@@ -0,0 +1,19 @@
++version: '3'
++
++includes:
++  lib:
++    taskfile: ./lib/Taskfile.yml
++    namespace: lib
++
++tasks:
++  default:
++    deps:
++      - lib:build
++    cmds:
++      - echo done
++
++  build:
++    deps:
++      - lib:clean
++    cmds:
++      - echo build
+diff --git a/testdata/graph_include/lib/Taskfile.yml b/testdata/graph_include/lib/Taskfile.yml
+new file mode 100644
+index 00000000..ac229b95
+--- /dev/null
++++ b/testdata/graph_include/lib/Taskfile.yml
+@@ -0,0 +1,14 @@
++version: '3'
++
++tasks:
++  build:
++    desc: Build in lib
++    deps:
++      - clean
++    cmds:
++      - echo lib build
++
++  clean:
++    desc: Clean in lib
++    cmds:
++      - echo lib clean
+diff --git a/testdata/graph_loop/Taskfile.yml b/testdata/graph_loop/Taskfile.yml
+new file mode 100644
+index 00000000..4fd309cf
+--- /dev/null
++++ b/testdata/graph_loop/Taskfile.yml
+@@ -0,0 +1,22 @@
++version: '3'
++
++tasks:
++  default:
++    deps:
++      - for: [one, two, three]
++        task: build
++    cmds:
++      - task: run-{{.ITEM}}
++        for: [one, two]
++
++  build:
++    cmds: [echo build]
++
++  run-one:
++    cmds: [echo run one]
++
++  run-two:
++    cmds: [echo run two]
++
++  run-three:
++    cmds: [echo run three]
+diff --git a/testdata/graph_wildcard/Taskfile.yml b/testdata/graph_wildcard/Taskfile.yml
+new file mode 100644
+index 00000000..9c07d2cb
+--- /dev/null
++++ b/testdata/graph_wildcard/Taskfile.yml
+@@ -0,0 +1,22 @@
++version: '3'
++
++tasks:
++  hello-*:
++    desc: Hello world
++    cmds:
++      - echo hello
++
++  alias-task:
++    aliases: [alias1, alias2]
++    deps:
++      - hello-world
++    cmds:
++      - echo alias
++
++  hello-world:
++    cmds:
++      - echo hi
++
++  hello-other:
++    cmds:
++      - echo other
+diff --git a/website/src/docs/reference/cli.md b/website/src/docs/reference/cli.md
+index aeb417f1..04eb56d9 100644
+--- a/website/src/docs/reference/cli.md
++++ b/website/src/docs/reference/cli.md
+@@ -285,6 +285,19 @@ Show detailed information about a task.
+ task build --summary
+ ```
+ 
++#### `--graph`
++
++Output the dependency graph of the given task(s). Use `--graph-format` to
++select the output format (`json`, `dot` or `text`; default: `json`) and
++`--graph-reverse` to show every task that depends on the given task(s)
++instead. Use `--no-status` to omit up-to-date status from the output.
++
++```bash
++task build --graph
++task build --graph --graph-format dot
++task build --graph --graph-reverse --graph-format text
++```
++
+ #### `--json`
+ 
+ Output task information in JSON format (use with `--list` or `--list-all`).

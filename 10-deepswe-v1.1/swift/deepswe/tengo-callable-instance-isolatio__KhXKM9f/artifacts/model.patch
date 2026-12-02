@@ -1,0 +1,561 @@
+diff --git a/errors.go b/errors.go
+index 8ef610a..830fe45 100644
+--- a/errors.go
++++ b/errors.go
+@@ -52,6 +52,10 @@ var (
+ 
+ 	// ErrInvalidRangeStep is an error where the step parameter is less than or equal to 0 when using builtin range function.
+ 	ErrInvalidRangeStep = errors.New("range step must be greater than 0")
++
++	// ErrUnboundCompiledFunction is an error returned when calling a compiled
++	// function that is not bound to a compiled instance.
++	ErrUnboundCompiledFunction = errors.New("compiled function is not bound to an instance")
+ )
+ 
+ // ErrInvalidArgumentType represents an invalid argument value type error.
+diff --git a/go_side_calls_test.go b/go_side_calls_test.go
+new file mode 100644
+index 0000000..5bd2f58
+--- /dev/null
++++ b/go_side_calls_test.go
+@@ -0,0 +1,99 @@
++package tengo_test
++
++import (
++	"testing"
++
++	"github.com/d5/tengo/v2"
++	"github.com/d5/tengo/v2/require"
++)
++
++func TestGoSideCall(t *testing.T) {
++	script := tengo.NewScript([]byte(`
++        count := 0
++        fn := func(x) { count += x; return count }
++    `))
++	compiled, err := script.Run()
++	require.NoError(t, err)
++
++	fn := compiled.Get("fn").Object()
++	require.True(t, fn.CanCall())
++
++	arg, err := tengo.FromInterface(1)
++	require.NoError(t, err)
++	ret, err := fn.Call(arg)
++	require.NoError(t, err)
++	require.Equal(t, int64(1), ret.(*tengo.Int).Value)
++
++	ret, err = fn.Call(arg)
++	require.NoError(t, err)
++	require.Equal(t, int64(2), ret.(*tengo.Int).Value)
++}
++
++func TestGoSideCallCaptures(t *testing.T) {
++	script := tengo.NewScript([]byte(`
++        make := func(x) {
++            n := x
++            return func(y) { n += y; return n }
++        }
++        fn := make(10)
++    `))
++	compiled, err := script.Run()
++	require.NoError(t, err)
++
++	fn := compiled.Get("fn").Object()
++	arg, err := tengo.FromInterface(5)
++	require.NoError(t, err)
++	ret, err := fn.Call(arg)
++	require.NoError(t, err)
++	require.Equal(t, int64(15), ret.(*tengo.Int).Value)
++}
++
++func TestGoSideCallCloneIsolation(t *testing.T) {
++	script := tengo.NewScript([]byte(`
++        count := 0
++        fn := func(x) { count += x; return count }
++    `))
++	compiled, err := script.Run()
++	require.NoError(t, err)
++
++	fn := compiled.Get("fn").Object()
++	arg, err := tengo.FromInterface(5)
++	require.NoError(t, err)
++	_, err = fn.Call(arg)
++	require.NoError(t, err)
++
++	clone := compiled.Clone()
++	cloneFn := clone.Get("fn").Object()
++	ret, err := cloneFn.Call(arg)
++	require.NoError(t, err)
++	require.Equal(t, int64(10), ret.(*tengo.Int).Value)
++	// source unaffected
++	require.Equal(t, 5, compiled.Get("count").Int())
++	require.Equal(t, 10, clone.Get("count").Int())
++}
++
++func TestGoSideCallSetIsolation(t *testing.T) {
++	src := tengo.NewScript([]byte(`
++        count := 0
++        fn := func(x) { count += x; return count }
++    `))
++	compiled, err := src.Run()
++	require.NoError(t, err)
++	fn := compiled.Get("fn").Object()
++
++	dst := tengo.NewScript([]byte(`
++        count := 0
++        fn := undefined
++    `))
++	cloned, err := dst.Run()
++	require.NoError(t, err)
++
++	require.NoError(t, cloned.Set("fn", fn))
++	arg, err := tengo.FromInterface(3)
++	require.NoError(t, err)
++	ret, err := cloned.Get("fn").Object().Call(arg)
++	require.NoError(t, err)
++	require.Equal(t, int64(3), ret.(*tengo.Int).Value)
++	// source unaffected
++	require.Equal(t, 0, compiled.Get("count").Int())
++}
+diff --git a/objects.go b/objects.go
+index ef9185f..da3d660 100644
+--- a/objects.go
++++ b/objects.go
+@@ -576,6 +576,7 @@ type CompiledFunction struct {
+ 	VarArgs       bool
+ 	SourceMap     map[int]parser.Pos
+ 	Free          []*ObjectPtr
++	runtime       *runtime
+ }
+ 
+ // TypeName returns the name of the type.
+@@ -626,6 +627,20 @@ func (o *CompiledFunction) CanCall() bool {
+ 	return true
+ }
+ 
++// Call invokes the compiled function with the given arguments. It runs the
++// function with the same globals, imports, closure captures, variadic
++// behavior, recursion, return values, and runtime error formatting as an
++// in-script call.
++func (o *CompiledFunction) Call(args ...Object) (ret Object, err error) {
++	rt := o.runtime
++	if rt == nil {
++		return nil, ErrUnboundCompiledFunction
++	}
++	v := NewVM(rt.bytecode, rt.globals, rt.maxAllocs)
++	v.runtime = rt
++	return v.runMain(o, args...)
++}
++
+ // Error represents an error value.
+ type Error struct {
+ 	ObjectImpl
+diff --git a/script.go b/script.go
+index d2023c4..a24b760 100644
+--- a/script.go
++++ b/script.go
+@@ -133,12 +133,25 @@ func (s *Script) Compile() (*Compiled, error) {
+ 			return nil, fmt.Errorf("exceeding constant objects limit: %d", cnt)
+ 		}
+ 	}
+-	return &Compiled{
++	compiled := &Compiled{
+ 		globalIndexes: globalIndexes,
+ 		bytecode:      bytecode,
+ 		globals:       globals,
+ 		maxAllocs:     s.maxAllocs,
+-	}, nil
++	}
++	compiled.runtime = &runtime{
++		bytecode:      bytecode,
++		globals:       globals,
++		maxAllocs:     s.maxAllocs,
++		globalIndexes: globalIndexes,
++	}
++	// rebind globals so that reachable closures are bound to this instance
++	for idx, g := range compiled.globals {
++		if g != nil {
++			compiled.globals[idx] = rebindValue(g, compiled)
++		}
++	}
++	return compiled, nil
+ }
+ 
+ // Run compiles and runs the scripts. Use returned compiled object to access
+@@ -200,6 +213,7 @@ type Compiled struct {
+ 	globals       []Object
+ 	maxAllocs     int64
+ 	lock          sync.RWMutex
++	runtime       *runtime
+ }
+ 
+ // Run executes the compiled script in the virtual machine.
+@@ -208,6 +222,7 @@ func (c *Compiled) Run() error {
+ 	defer c.lock.Unlock()
+ 
+ 	v := NewVM(c.bytecode, c.globals, c.maxAllocs)
++	v.runtime = c.runtime
+ 	return v.Run()
+ }
+ 
+@@ -217,6 +232,7 @@ func (c *Compiled) RunContext(ctx context.Context) (err error) {
+ 	defer c.lock.Unlock()
+ 
+ 	v := NewVM(c.bytecode, c.globals, c.maxAllocs)
++	v.runtime = c.runtime
+ 	ch := make(chan error, 1)
+ 	go func() {
+ 		defer func() {
+@@ -265,10 +281,16 @@ func (c *Compiled) Clone() *Compiled {
+ 		globals:       make([]Object, len(c.globals)),
+ 		maxAllocs:     c.maxAllocs,
+ 	}
++	clone.runtime = &runtime{
++		bytecode:      c.bytecode,
++		globals:       clone.globals,
++		maxAllocs:     clone.maxAllocs,
++		globalIndexes: clone.globalIndexes,
++	}
+ 	// copy global objects
+ 	for idx, g := range c.globals {
+ 		if g != nil {
+-			clone.globals[idx] = g.Copy()
++			clone.globals[idx] = rebindValue(g, clone)
+ 		}
+ 	}
+ 	return clone
+@@ -342,6 +364,132 @@ func (c *Compiled) Set(name string, value interface{}) error {
+ 	if !ok {
+ 		return fmt.Errorf("'%s' is not defined", name)
+ 	}
+-	c.globals[idx] = obj
++	c.globals[idx] = rebindValue(obj, c)
+ 	return nil
+ }
++
++// runtime carries the execution context for a compiled instance.
++type runtime struct {
++	bytecode      *Bytecode
++	globals       []Object
++	maxAllocs     int64
++	globalIndexes map[string]int // global symbol name to index
++}
++
++// rebindValue creates a copy of o in which every reachable CompiledFunction is
++// rebound to the given instance. Closure captures are copied as they exist at
++// the time of the transfer, and globals resolve against the instance.
++func rebindValue(o Object, rt *Compiled) Object {
++	switch o := o.(type) {
++	case *CompiledFunction:
++		return rebindFunction(o, rt)
++	case *Array:
++		c := &Array{Value: make([]Object, len(o.Value))}
++		for i, v := range o.Value {
++			c.Value[i] = rebindValue(v, rt)
++		}
++		return c
++	case *ImmutableArray:
++		c := &ImmutableArray{Value: make([]Object, len(o.Value))}
++		for i, v := range o.Value {
++			c.Value[i] = rebindValue(v, rt)
++		}
++		return c
++	case *Map:
++		c := &Map{Value: make(map[string]Object, len(o.Value))}
++		for k, v := range o.Value {
++			c.Value[k] = rebindValue(v, rt)
++		}
++		return c
++	case *ImmutableMap:
++		c := &ImmutableMap{Value: make(map[string]Object, len(o.Value))}
++		for k, v := range o.Value {
++			c.Value[k] = rebindValue(v, rt)
++		}
++		return c
++	case *Error:
++		return &Error{Value: rebindValue(o.Value, rt)}
++	case *ObjectPtr:
++		v := rebindValue(*o.Value, rt)
++		return &ObjectPtr{Value: &v}
++	default:
++		// scalar/user types are immutable; share them
++		return o
++	}
++}
++
++// rebindFunction creates a copy of o with closure captures snapshotted as they
++// exist at the time of the transfer, and rebound to rt.
++func rebindFunction(o *CompiledFunction, rt *Compiled) *CompiledFunction {
++	free := make([]*ObjectPtr, len(o.Free))
++	for i, ptr := range o.Free {
++		v := rebindValue(*ptr.Value, rt)
++		free[i] = &ObjectPtr{Value: &v}
++	}
++	srcRuntime := o.runtime
++	if srcRuntime == nil {
++		srcRuntime = rt.runtime
++	}
++	return &CompiledFunction{
++		Instructions:  remapGlobalIndexes(o.Instructions, remapGlobalIndexesMap(srcRuntime.globalIndexes, rt.globalIndexes)),
++		NumLocals:     o.NumLocals,
++		NumParameters: o.NumParameters,
++		VarArgs:       o.VarArgs,
++		SourceMap:     o.SourceMap,
++		Free:          free,
++		runtime: &runtime{
++			bytecode:      srcRuntime.bytecode,
++			globals:       rt.globals,
++			maxAllocs:     rt.maxAllocs,
++			globalIndexes: rt.globalIndexes,
++		},
++	}
++}
++
++// remapGlobalIndexesMap builds a mapping from source global indexes to
++// destination global indexes by global name. Globals missing from the
++// destination map to an undefined slot.
++func remapGlobalIndexesMap(
++	src map[string]int,
++	dest map[string]int,
++) map[int]int {
++	reverse := make(map[int]string, len(src))
++	for name, idx := range src {
++		reverse[idx] = name
++	}
++	remap := make(map[int]int, len(reverse))
++	for srcIdx, name := range reverse {
++		if destIdx, ok := dest[name]; ok {
++			remap[srcIdx] = destIdx
++		} else {
++			remap[srcIdx] = len(dest)
++		}
++	}
++	return remap
++}
++
++// remapGlobalIndexes rewrites global indexes in the instruction stream.
++func remapGlobalIndexes(insts []byte, remap map[int]int) []byte {
++	out := make([]byte, len(insts))
++	copy(out, insts)
++	i := 0
++	for i < len(insts) {
++		op := insts[i]
++		numOperands := parser.OpcodeOperands[op]
++		read := 0
++		for _, w := range numOperands {
++			read += w
++		}
++		switch op {
++		case parser.OpGetGlobal, parser.OpSetGlobal, parser.OpSetSelGlobal:
++			idx := int(insts[i+1])<<8 | int(insts[i+2])
++			if newIdx, ok := remap[idx]; ok {
++				out[i+1] = byte(newIdx >> 8)
++				out[i+2] = byte(newIdx)
++			}
++		}
++		i += 1 + read
++	}
++	return out
++}
++
+diff --git a/vm.go b/vm.go
+index 74b7742..9875b3e 100644
+--- a/vm.go
++++ b/vm.go
+@@ -32,6 +32,9 @@ type VM struct {
+ 	maxAllocs   int64
+ 	allocs      int64
+ 	err         error
++	runtime     *runtime
++	mainReturn  Object
++	memo        map[*CompiledFunction]*CompiledFunction
+ }
+ 
+ // NewVM creates a VM.
+@@ -59,6 +62,31 @@ func NewVM(
+ 	return v
+ }
+ 
++// constant returns the constant object, binding compiled functions to this
++// VM's runtime (memoized per VM so that identity is preserved).
++func (v *VM) constant(c Object) Object {
++	fn, ok := c.(*CompiledFunction)
++	if !ok {
++		return c
++	}
++	if v.memo == nil {
++		v.memo = make(map[*CompiledFunction]*CompiledFunction)
++	}
++	if memoized, ok := v.memo[fn]; ok {
++		return memoized
++	}
++	memoized := &CompiledFunction{
++		Instructions:  fn.Instructions,
++		NumLocals:     fn.NumLocals,
++		NumParameters: fn.NumParameters,
++		VarArgs:       fn.VarArgs,
++		SourceMap:     fn.SourceMap,
++		runtime:       v.runtime,
++	}
++	v.memo[fn] = memoized
++	return memoized
++}
++
+ // Abort aborts the execution.
+ func (v *VM) Abort() {
+ 	atomic.StoreInt64(&v.aborting, 1)
+@@ -66,32 +94,82 @@ func (v *VM) Abort() {
+ 
+ // Run starts the execution.
+ func (v *VM) Run() (err error) {
++	_, err = v.runMain(v.frames[0].fn)
++	return err
++}
++
++// runMain executes fn as the main function with the given arguments, and
++// returns the return value of the call.
++func (v *VM) runMain(fn *CompiledFunction, args ...Object) (Object, error) {
+ 	// reset VM states
+ 	v.sp = 0
+-	v.curFrame = &(v.frames[0])
+-	v.curInsts = v.curFrame.fn.Instructions
+ 	v.framesIndex = 1
++	v.curFrame = &(v.frames[0])
++	v.curFrame.fn = fn
++	v.curFrame.freeVars = fn.Free
++	v.curFrame.basePointer = 0
++	v.curFrame.ip = -1
++	v.curInsts = fn.Instructions
+ 	v.ip = -1
+ 	v.allocs = v.maxAllocs + 1
++	v.mainReturn = nil
++
++	// roll up variadic arguments into an array
++	numArgs := len(args)
++	if fn.VarArgs {
++		realArgs := fn.NumParameters - 1
++		n := numArgs - realArgs
++		if n >= 0 {
++			newArgs := make([]Object, realArgs+1)
++			copy(newArgs, args[:realArgs])
++			vals := make([]Object, n)
++			copy(vals, args[realArgs:])
++			newArgs[realArgs] = &Array{Value: vals}
++			args = newArgs
++			numArgs = realArgs + 1
++		}
++	}
++	if numArgs != fn.NumParameters {
++		if fn.VarArgs {
++			return nil, fmt.Errorf(
++				"wrong number of arguments: want>=%d, got=%d",
++				fn.NumParameters-1, numArgs)
++		}
++		return nil, fmt.Errorf(
++			"wrong number of arguments: want=%d, got=%d",
++			fn.NumParameters, numArgs)
++	}
++
++	// push arguments and reserve stack slots for local variables
++	for _, arg := range args {
++		v.stack[v.sp] = arg
++		v.sp++
++	}
++	v.sp = fn.NumLocals
+ 
+ 	v.run()
+ 	atomic.StoreInt64(&v.aborting, 0)
+-	err = v.err
+-	if err != nil {
+-		filePos := v.fileSet.Position(
+-			v.curFrame.fn.SourcePos(v.ip - 1))
+-		err = fmt.Errorf("Runtime Error: %w\n\tat %s",
+-			err, filePos)
+-		for v.framesIndex > 1 {
+-			v.framesIndex--
+-			v.curFrame = &v.frames[v.framesIndex-1]
+-			filePos = v.fileSet.Position(
+-				v.curFrame.fn.SourcePos(v.curFrame.ip - 1))
+-			err = fmt.Errorf("%w\n\tat %s", err, filePos)
+-		}
+-		return err
++	if v.err != nil {
++		return nil, v.formatError()
+ 	}
+-	return nil
++	return v.mainReturn, nil
++}
++
++// formatError formats the current runtime error with the call stack.
++func (v *VM) formatError() error {
++	err := v.err
++	filePos := v.fileSet.Position(
++		v.curFrame.fn.SourcePos(v.ip - 1))
++	err = fmt.Errorf("Runtime Error: %w\n\tat %s",
++		err, filePos)
++	for v.framesIndex > 1 {
++		v.framesIndex--
++		v.curFrame = &v.frames[v.framesIndex-1]
++		filePos = v.fileSet.Position(
++			v.curFrame.fn.SourcePos(v.curFrame.ip - 1))
++		err = fmt.Errorf("%w\n\tat %s", err, filePos)
++	}
++	return err
+ }
+ 
+ func (v *VM) run() {
+@@ -103,7 +181,7 @@ func (v *VM) run() {
+ 			v.ip += 2
+ 			cidx := int(v.curInsts[v.ip]) | int(v.curInsts[v.ip-1])<<8
+ 
+-			v.stack[v.sp] = v.constants[cidx]
++			v.stack[v.sp] = v.constant(v.constants[cidx])
+ 			v.sp++
+ 		case parser.OpNull:
+ 			v.stack[v.sp] = UndefinedValue
+@@ -260,7 +338,12 @@ func (v *VM) run() {
+ 			}
+ 			val := v.stack[v.sp-numSelectors-1]
+ 			v.sp -= numSelectors + 1
+-			e := indexAssign(v.globals[globalIndex], val, selectors)
++			dst := v.globals[globalIndex]
++			if dst == nil {
++				v.err = fmt.Errorf("not indexable: undefined")
++				return
++			}
++			e := indexAssign(dst, val, selectors)
+ 			if e != nil {
+ 				v.err = e
+ 				return
+@@ -269,6 +352,9 @@ func (v *VM) run() {
+ 			v.ip += 2
+ 			globalIndex := int(v.curInsts[v.ip]) | int(v.curInsts[v.ip-1])<<8
+ 			val := v.globals[globalIndex]
++			if val == nil {
++				val = UndefinedValue
++			}
+ 			v.stack[v.sp] = val
+ 			v.sp++
+ 		case parser.OpArray:
+@@ -675,6 +761,12 @@ func (v *VM) run() {
+ 			} else {
+ 				retVal = UndefinedValue
+ 			}
++			if v.framesIndex == 1 {
++				// single-frame execution (Go-side call): capture the return
++				// value and stop the VM.
++				v.mainReturn = retVal
++				return
++			}
+ 			//v.sp--
+ 			v.framesIndex--
+ 			v.curFrame = &v.frames[v.framesIndex-1]
+@@ -772,6 +864,7 @@ func (v *VM) run() {
+ 				VarArgs:       fn.VarArgs,
+ 				SourceMap:     fn.SourceMap,
+ 				Free:          free,
++				runtime:       v.runtime,
+ 			}
+ 			v.allocs--
+ 			if v.allocs == 0 {

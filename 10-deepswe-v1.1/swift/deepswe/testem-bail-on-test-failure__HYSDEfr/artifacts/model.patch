@@ -1,0 +1,1074 @@
+diff --git a/docs/config_file.md b/docs/config_file.md
+index 5afd652..55214de 100644
+--- a/docs/config_file.md
++++ b/docs/config_file.md
+@@ -66,6 +66,7 @@ Chrome, Chrome Canary, Chromium, Firefox, IE, Opera, PhantomJS, Safari, Safari T
+     test_page:               [String]  string (or array of string) paths to the pages to use to run tests
+     growl:                   [Boolean] enables growl / native notifications (false)
+     bail_on_uncaught_error:  [Boolean] whether process should exit with error status when there are top level uncaught errors (via `window.onerror`) (true)
++    bail_on_test_failure:  [Boolean|Number]  bail on the Nth non-skipped non-todo failure (true means 1, positive integer means threshold N, false/invalid means disabled) (false)
+ 
+ ### Config-level options:
+ 
+diff --git a/lib/app.js b/lib/app.js
+index f6af276..3f01e75 100644
+--- a/lib/app.js
++++ b/lib/app.js
+@@ -35,6 +35,8 @@ module.exports = class App extends EventEmitter {
+     this.timeoutID = undefined;
+     this.testSuiteTimedOut = null;
+     this.testSuiteTimedOut = false;
++    this.aborted = false;
++    this.abortPromise = null;
+ 
+     this.reportFileName = this.config.get('report_file');
+ 
+@@ -70,6 +72,8 @@ module.exports = class App extends EventEmitter {
+       return Bluebird.using(Reporter.with(this, this.stdoutStream, this.reportFileName), reporter => {
+         this.reporter = reporter;
+ 
++        this.reporter.on('test-failure', () => this.abortRunners());
++
+         return Bluebird.using(this.fileWatch(), () => {
+           return Bluebird.using(this.getServer(), () => {
+             return Bluebird.using(this.getRunners(), () => {
+@@ -153,6 +157,8 @@ module.exports = class App extends EventEmitter {
+       return Bluebird.resolve();
+     }
+ 
++    this.resetBailState();
++
+     log.info('Running tests...');
+ 
+     this.reporter.onStart('testem', { launcherId: 0 });
+@@ -336,6 +342,42 @@ module.exports = class App extends EventEmitter {
+     return Bluebird.resolve().asCallback(cb);
+   }
+ 
++  resetBailState() {
++    if (this.reporter) {
++      this.reporter.resetBailState();
++    }
++
++    this.aborted = false;
++    this.abortPromise = null;
++
++    if (this.server) {
++      this.server.resetAbort();
++    }
++  }
++
++  abortRunners() {
++    if (this.abortPromise) {
++      return this.abortPromise;
++    }
++
++    this.aborted = true;
++
++    this.abortPromise = Bluebird.resolve().then(() => {
++      if (this.server) {
++        this.server.broadcastAbort();
++      }
++
++      return Bluebird.all(this.runners.map(runner => {
++        if (runner && typeof runner.abort === 'function') {
++          return runner.abort();
++        }
++        return null;
++      }));
++    });
++
++    return this.abortPromise;
++  }
++
+   getRunners() {
+     return Bluebird.fromCallback(callback => {
+       this.createRunners(callback);
+@@ -430,6 +472,12 @@ module.exports = class App extends EventEmitter {
+     if (!this.reporter) {
+       return new Error('Failed to initialize.');
+     }
++    if (this.reporter.hasBailed && this.reporter.hasBailed()) {
++      let bailReport = this.reporter.getBailReport();
++      let bailError = new Error(`Bail out! ${this.reporter.bailReason} (tests ran before bail: ${bailReport.testsRanBeforeBail})`);
++      bailError.hideFromReporter = true;
++      return bailError;
++    }
+     if (!this.reporter.hasPassed()) {
+       let e = new Error('Not all tests passed.');
+       e.hideFromReporter = true;
+diff --git a/lib/config.js b/lib/config.js
+index a5513b7..21fb0e8 100644
+--- a/lib/config.js
++++ b/lib/config.js
+@@ -521,6 +521,7 @@ Config.prototype.defaults = {
+   parallel: 1,
+   reporter: 'tap',
+   bail_on_uncaught_error: true,
++  bail_on_test_failure: false,
+   browser_start_timeout: 30,
+   browser_disconnect_timeout: 10,
+   browser_reconnect_limit: 3,
+diff --git a/lib/reporters/dot_reporter.js b/lib/reporters/dot_reporter.js
+index fb89bbb..273b5f2 100644
+--- a/lib/reporters/dot_reporter.js
++++ b/lib/reporters/dot_reporter.js
+@@ -59,13 +59,16 @@ module.exports = class DotReporter {
+     this.currentLineChars += 1;
+   }
+ 
+-  finish() {
++  finish(bailInfo) {
+     if (this.silent) {
+       return;
+     }
+     this.endTime = new Date();
++    if (bailInfo && bailInfo.bailed) {
++      this.out.write(`\nBail out! ${bailInfo.bailReason} (${bailInfo.failedTests.length})\n`);
++    }
+     this.out.write('\n\n');
+-    this.out.write(this.summaryDisplay());
++    this.out.write(this.summaryDisplay(bailInfo));
+     this.out.write('\n\n');
+     this.displayErrors();
+   }
+@@ -98,14 +101,26 @@ module.exports = class DotReporter {
+     }, this);
+   }
+ 
+-  summaryDisplay() {
++  summaryDisplay(bailInfo) {
+     let lines = [
+       `[duration - ${this.duration()} ms]`,
+-      displayutils.summaryDisplay.call(this),
++      displayutils.summaryDisplay.call(this, bailInfo),
+     ];
+     return lines.join('\n');
+   }
+ 
++  resetState() {
++    this.id = 1;
++    this.total = 0;
++    this.pass = 0;
++    this.skipped = 0;
++    this.todo = 0;
++    this.results = [];
++    this.startTime = new Date();
++    this.endTime = null;
++    this.currentLineChars = 0;
++  }
++
+   duration() {
+     return Math.round((this.endTime - this.startTime));
+   }
+diff --git a/lib/reporters/tap_reporter.js b/lib/reporters/tap_reporter.js
+index 9d4fac7..a07d5cd 100644
+--- a/lib/reporters/tap_reporter.js
++++ b/lib/reporters/tap_reporter.js
+@@ -38,8 +38,19 @@ module.exports = class TapReporter {
+     }
+   }
+ 
+-  summaryDisplay() {
+-    return displayutils.summaryDisplay.call(this);
++  summaryDisplay(bailInfo) {
++    return displayutils.summaryDisplay.call(this, bailInfo);
++  }
++
++  resetState() {
++    this.id = 1;
++    this.total = 0;
++    this.pass = 0;
++    this.skipped = 0;
++    this.todo = 0;
++    this.results = [];
++    this.errors = [];
++    this.logs = [];
+   }
+ 
+   /*
+@@ -61,10 +72,13 @@ module.exports = class TapReporter {
+     }
+   }
+ 
+-  finish() {
++  finish(bailInfo) {
+     if (this.silent) {
+       return;
+     }
+-    this.out.write('\n' + this.summaryDisplay() + '\n');
++    if (bailInfo && bailInfo.bailed) {
++      this.out.write(`Bail out! ${bailInfo.bailReason} (${bailInfo.failedTests.length})\n`);
++    }
++    this.out.write('\n' + this.summaryDisplay(bailInfo) + '\n');
+   }
+ };
+diff --git a/lib/reporters/teamcity_reporter.js b/lib/reporters/teamcity_reporter.js
+index 7d24cae..e4db903 100644
+--- a/lib/reporters/teamcity_reporter.js
++++ b/lib/reporters/teamcity_reporter.js
+@@ -70,11 +70,34 @@ module.exports = class TeamcityReporter {
+     }
+   }
+ 
+-  finish() {
++  finish(bailInfo) {
+     if (this.silent) {
+       return;
+     }
+     this.endTime = new Date();
++    if (bailInfo && bailInfo.bailed) {
++      const reason = bailInfo.bailReason || '';
++      this.out.write(teamcityLine('message', {
++        text: `Bail out! ${reason}`,
++        status: 'ERROR',
++      }));
++      this.out.write(teamcityLine('buildStatisticValue', {
++        key: 'bailedTests',
++        value: bailInfo.failedTests.length,
++      }));
++      this.out.write(teamcityLine('buildStatisticValue', {
++        key: 'testsBeforeBail',
++        value: bailInfo.testsRanBeforeBail,
++      }));
++      this.out.write(teamcityLine('buildStatisticValue', {
++        key: 'suppressedAfterBail',
++        value: bailInfo.suppressedCount,
++      }));
++      this.out.write(teamcityLine('buildProblem', {
++        status: 'ERROR',
++        text: `Bail out! ${reason}`,
++      }));
++    }
+     this.out.write('\n\n');
+     this.out.write(teamcityLine('testSuiteFinished', {
+       name: 'testem.suite',
+@@ -83,6 +106,15 @@ module.exports = class TeamcityReporter {
+     this.out.write('\n\n');
+   }
+ 
++  resetState() {
++    this.id = 1;
++    this.total = 0;
++    this.pass = 0;
++    this.skipped = 0;
++    this.startTime = new Date();
++    this.endTime = null;
++  }
++
+   _display(prefix, result) {
+     if (this.silent) {
+       return;
+diff --git a/lib/reporters/xunit_reporter.js b/lib/reporters/xunit_reporter.js
+index b64d037..5821860 100644
+--- a/lib/reporters/xunit_reporter.js
++++ b/lib/reporters/xunit_reporter.js
+@@ -36,16 +36,27 @@ module.exports = class XUnitReporter {
+     }
+   }
+ 
+-  finish() {
++  finish(bailInfo) {
+     if (this.silent) {
+       return;
+     }
+     this.endTime = new Date();
+-    this.out.write(this.summaryDisplay());
++    this.out.write(this.summaryDisplay(bailInfo));
+     this.out.write('\n');
+   }
+ 
+-  summaryDisplay() {
++  resetState() {
++    this.id = 1;
++    this.total = 0;
++    this.pass = 0;
++    this.skipped = 0;
++    this.todo = 0;
++    this.results = [];
++    this.startTime = new Date();
++    this.endTime = null;
++  }
++
++  summaryDisplay(bailInfo) {
+     var doc = new XmlDom.DOMImplementation().createDocument('', 'testsuite');
+ 
+     var rootNode = doc.documentElement;
+@@ -61,6 +72,36 @@ module.exports = class XUnitReporter {
+       var testcaseNode = this.getTestResultNode(doc, this.results[i]);
+       rootNode.appendChild(testcaseNode);
+     }
++
++    if (bailInfo && bailInfo.bailed) {
++      var reason = bailInfo.bailReason || '';
++
++      rootNode.setAttribute('errors', `${bailInfo.failedTests.length}`);
++
++      var errorNode = doc.createElement('error');
++      errorNode.setAttribute('message', `Bail out! ${reason}`);
++      var errorText = doc.createCDATASection(`Bail out! ${reason}\n# ran before bail ${bailInfo.testsRanBeforeBail}\n# suppressed ${bailInfo.suppressedCount}`);
++      errorNode.appendChild(errorText);
++      rootNode.appendChild(errorNode);
++
++      var properties = doc.createElement('properties');
++      [
++        ['bailReason', reason],
++        ['testsBeforeBail', `${bailInfo.testsRanBeforeBail}`],
++        ['suppressedAfterBail', `${bailInfo.suppressedCount}`]
++      ].forEach(function(property) {
++        var propertyNode = doc.createElement('property');
++        propertyNode.setAttribute('name', property[0]);
++        propertyNode.setAttribute('value', property[1]);
++        properties.appendChild(propertyNode);
++      });
++      rootNode.appendChild(properties);
++
++      var systemOut = doc.createElement('system-out');
++      systemOut.appendChild(doc.createCDATASection(`Bail out! ${reason}\n# ran before bail ${bailInfo.testsRanBeforeBail}\n# suppressed ${bailInfo.suppressedCount}`));
++      rootNode.appendChild(systemOut);
++    }
++
+     return doc.documentElement.toString();
+   }
+ 
+diff --git a/lib/runners/browser_test_runner.js b/lib/runners/browser_test_runner.js
+index d940b32..fb6a031 100644
+--- a/lib/runners/browser_test_runner.js
++++ b/lib/runners/browser_test_runner.js
+@@ -23,6 +23,40 @@ module.exports = class BrowserTestRunner {
+     this.pendingTimer = undefined;
+     this.onProcessExitTimer = undefined;
+     this.exitRequested = false;
++    this.aborted = false;
++    this.abortPromise = null;
++  }
++
++  abort() {
++    if (this.abortPromise) {
++      return this.abortPromise;
++    }
++
++    this.aborted = true;
++    this.abortPromise = Bluebird.resolve().then(() => {
++      if (this.socket) {
++        try {
++          this.socket.emit('abort-tests');
++        } catch (e) {}
++      }
++      this.finishAbort();
++    });
++    return this.abortPromise;
++  }
++
++  finishAbort() {
++    if (this.finished) {
++      return;
++    }
++
++    clearTimeout(this.pendingTimer);
++    clearTimeout(this.onProcessExitTimer);
++
++    this.finished = true;
++
++    if (this.onFinish) {
++      this.onFinish();
++    }
+   }
+ 
+   start(onFinish) {
+@@ -157,6 +191,9 @@ module.exports = class BrowserTestRunner {
+   }
+ 
+   reportResults(err, code, browserProcess) {
++    if (this.aborted) {
++      return;
++    }
+     browserProcess = browserProcess || this.process;
+ 
+     let result = toResult(this.launcherId, err, code, browserProcess, this.config, this.currentTestContext);
+@@ -179,6 +216,9 @@ module.exports = class BrowserTestRunner {
+   }
+ 
+   onTestResult(result) {
++    if (this.aborted) {
++      return;
++    }
+     let errItems = (result.items || [])
+       .filter(item => !item.passed);
+ 
+@@ -232,6 +272,9 @@ module.exports = class BrowserTestRunner {
+   }
+ 
+   onGlobalError(msg, url, line) {
++    if (this.aborted) {
++      return;
++    }
+     let message = `${msg} at ${url}, line ${line}\n`;
+     this.logs.push(
+       new LogEntry('error', message, this.currentTestContext)
+diff --git a/lib/runners/process_test_runner.js b/lib/runners/process_test_runner.js
+index 3fea836..766ce82 100644
+--- a/lib/runners/process_test_runner.js
++++ b/lib/runners/process_test_runner.js
+@@ -9,6 +9,30 @@ class ProcessTestRunner {
+     this.reporter = reporter;
+     this.launcherId = this.launcher.id;
+     this.finished = false;
++    this.aborted = false;
++    this.abortPromise = null;
++  }
++
++  abort() {
++    if (this.abortPromise) {
++      return this.abortPromise;
++    }
++
++    this.aborted = true;
++    this.abortPromise = Bluebird.resolve().then(() => this.finishAbort());
++    return this.abortPromise;
++  }
++
++  finishAbort() {
++    if (this.finished) {
++      return;
++    }
++
++    this.finished = true;
++
++    if (this.onFinish) {
++      this.onFinish();
++    }
+   }
+ 
+   start(onFinish) {
+@@ -34,6 +58,9 @@ class ProcessTestRunner {
+   }
+ 
+   onProcessExit(code, stdout, stderr) {
++    if (this.aborted) {
++      return;
++    }
+     this.finish(null, code, stdout, stderr);
+   }
+ 
+@@ -42,6 +69,9 @@ class ProcessTestRunner {
+   }
+ 
+   onProcessError(err, stdout, stderr) {
++    if (this.aborted) {
++      return;
++    }
+     this.lastErr = err;
+     this.lastStderr = stderr;
+     this.finish(err, 0, stdout, stderr);
+diff --git a/lib/runners/tap_process_test_runner.js b/lib/runners/tap_process_test_runner.js
+index 9eb0318..2db2e0c 100644
+--- a/lib/runners/tap_process_test_runner.js
++++ b/lib/runners/tap_process_test_runner.js
+@@ -12,9 +12,33 @@ class TapProcessTestRunner {
+     this.reporter = reporter;
+     this.launcherId = this.launcher.id;
+     this.finished = false;
++    this.aborted = false;
++    this.abortPromise = null;
+     log.info(this.launcher.name);
+   }
+ 
++  abort() {
++    if (this.abortPromise) {
++      return this.abortPromise;
++    }
++
++    this.aborted = true;
++    this.abortPromise = Bluebird.resolve().then(() => this.finishAbort());
++    return this.abortPromise;
++  }
++
++  finishAbort() {
++    if (this.finished) {
++      return;
++    }
++
++    this.finished = true;
++
++    if (this.onFinish) {
++      this.onFinish();
++    }
++  }
++
+   start(onFinish) {
+     this.onStart();
+     this.finished = false;
+@@ -42,11 +66,17 @@ class TapProcessTestRunner {
+   }
+ 
+   onTestResult(test) {
++    if (this.aborted) {
++      return;
++    }
+     test.launcherId = this.launcherId;
+     this.reporter.report(this.launcher.name, test);
+   }
+ 
+   onAllTestResults() {
++    if (this.aborted) {
++      return;
++    }
+     setTimeout(() => { // Workaround Node 0.10 finishing stdout before receiving process error
+       this.wrapUp();
+     }, 100);
+@@ -67,6 +97,9 @@ class TapProcessTestRunner {
+   }
+ 
+   onProcessError(err) {
++    if (this.aborted) {
++      return;
++    }
+     var result = toResult(this.launcherId, err, 0, this.process);
+     this.reporter.report(this.launcher.name, result);
+     this.wrapUp();
+diff --git a/lib/server/index.js b/lib/server/index.js
+index fd914e4..17d90cf 100644
+--- a/lib/server/index.js
++++ b/lib/server/index.js
+@@ -35,6 +35,21 @@ class Server extends EventEmitter {
+     // Workaround https://github.com/joyent/node/issues/9066
+     this.sockets = {};
+     this.nextSocketId = 0;
++    this.abortBroadcast = false;
++  }
++
++  broadcastAbort() {
++    if (this.abortBroadcast) {
++      return;
++    }
++    this.abortBroadcast = true;
++    if (this.io) {
++      this.io.emit('abort-tests');
++    }
++  }
++
++  resetAbort() {
++    this.abortBroadcast = false;
+   }
+ 
+   start(callback) {
+diff --git a/lib/utils/displayutils.js b/lib/utils/displayutils.js
+index 6c4703f..859cdaa 100644
+--- a/lib/utils/displayutils.js
++++ b/lib/utils/displayutils.js
+@@ -98,7 +98,7 @@ function resultString(id, prefix, result, quietLogs, strictSpecCompliance, logPr
+ 
+ exports.resultString = resultString;
+ 
+-function summaryDisplay() {
++function summaryDisplay(bailInfo) {
+   let lines = [
+     '1..' + this.total,
+     '# tests ' + this.total,
+@@ -112,6 +112,13 @@ function summaryDisplay() {
+     lines.push('');
+     lines.push('# ok');
+   }
++
++  if (bailInfo && bailInfo.bailed) {
++    lines.push('# bailed');
++    lines.push('# ran before bail ' + bailInfo.testsRanBeforeBail);
++    lines.push('# suppressed ' + bailInfo.suppressedCount);
++  }
++
+   return lines.join('\n');
+ }
+ 
+diff --git a/lib/utils/reporter.js b/lib/utils/reporter.js
+index e46d948..7dcd95a 100644
+--- a/lib/utils/reporter.js
++++ b/lib/utils/reporter.js
+@@ -2,6 +2,7 @@
+ 
+ const Bluebird = require('bluebird');
+ const log = require('npmlog');
++const EventEmitter = require('events').EventEmitter;
+ 
+ const reporters = require('../reporters');
+ const isa = require('./isa');
+@@ -31,19 +32,32 @@ function setupReporter(name, out, config, app) {
+ }
+ 
+ 
+-class Reporter {
++class Reporter extends EventEmitter {
+   constructor(app, stdout, path) {
++    super();
++
+     this.total = 0;
+     this.passed = 0;
+     this.skipped = 0;
+     this.todo = 0;
+ 
++    this.bailed = false;
++    this.bailReason = null;
++    this.bailLauncher = null;
++    this.failureCount = 0;
++    this.testsRanBeforeBail = 0;
++    this.suppressedCount = 0;
++    this.failuresByLauncher = {};
++    this.failedTests = [];
++
+     if (path) {
+       this.reportFile = new ReportFile(path);
+     }
+ 
+     let config = app.config;
+ 
++    this.bailThreshold = this.validateBailThreshold(config.get('bail_on_test_failure'));
++
+     if (path && config.get('xunit_intermediate_output') && config.get('reporter') === 'xunit') {
+       this.reporters = [
+         setupReporter('tap', stdout, config, app),
+@@ -67,6 +81,77 @@ class Reporter {
+     }
+   }
+ 
++  validateBailThreshold(value) {
++    if (value === true) {
++      return 1;
++    }
++
++    if (typeof value === 'number' && Number.isInteger(value) && value > 0) {
++      return value;
++    }
++
++    if (value !== false && value !== undefined && value !== null) {
++      log.warn('bail_on_test_failure: invalid value ' + JSON.stringify(value) + '; expected true or a positive integer, using false');
++    }
++
++    return false;
++  }
++
++  hasBailed() {
++    return this.bailed;
++  }
++
++  getBailReport() {
++    return {
++      testsRanBeforeBail: this.testsRanBeforeBail,
++      bailLauncher: this.bailed ? this.bailLauncher : null,
++      failuresByLauncher: Object.assign({}, this.failuresByLauncher),
++      failedTests: this.failedTests.slice()
++    };
++  }
++
++  getBailInfo() {
++    return {
++      bailed: this.bailed,
++      bailReason: this.bailReason,
++      bailLauncher: this.bailed ? this.bailLauncher : null,
++      testsRanBeforeBail: this.testsRanBeforeBail,
++      suppressedCount: this.suppressedCount,
++      failuresByLauncher: Object.assign({}, this.failuresByLauncher),
++      failedTests: this.failedTests.slice()
++    };
++  }
++
++  resetBailState() {
++    this.bailed = false;
++    this.bailReason = null;
++    this.bailLauncher = null;
++    this.failureCount = 0;
++    this.testsRanBeforeBail = 0;
++    this.suppressedCount = 0;
++    this.failuresByLauncher = {};
++    this.failedTests = [];
++
++    this.reporters.forEach(reporter => {
++      if (reporter && typeof reporter.resetState === 'function') {
++        reporter.resetState();
++      }
++    });
++  }
++
++  bail(launcherName, result) {
++    if (this.bailed) {
++      return;
++    }
++
++    this.bailed = true;
++    this.bailReason = result.name;
++    this.bailLauncher = launcherName;
++    this.testsRanBeforeBail = this.total;
++
++    this.emit('test-failure', launcherName, result);
++  }
++
+   testStarted(name, data) {
+     this.reporters.forEach(reporter => {
+       if (reporter.testStarted) {
+@@ -92,6 +177,11 @@ class Reporter {
+   }
+ 
+   report(name, result) {
++    if (this.bailed) {
++      this.suppressedCount++;
++      return;
++    }
++
+     this.total++;
+     if (result.skipped) {
+       this.skipped++;
+@@ -101,9 +191,31 @@ class Reporter {
+       this.todo++;
+     }
+ 
++    let isFailure = !result.skipped && !result.todo && !result.passed;
++    if (isFailure) {
++      this.failureCount++;
++      this.failuresByLauncher[name] = (this.failuresByLauncher[name] || 0) + 1;
++      this.failedTests.push(result.name);
++    }
++
+     this.reporters.forEach(reporter => {
+       reporter.report(name, result);
+     });
++
++    if (isFailure && this.bailThreshold && this.failureCount >= this.bailThreshold) {
++      this.bail(name, result);
++    }
++
++    this.testsRanBeforeBail = this.total;
++  }
++
++  finish() {
++    let bailInfo = this.getBailInfo();
++    this.reporters.forEach(reporter => {
++      if (reporter.finish) {
++        reporter.finish(bailInfo);
++      }
++    });
+   }
+ }
+ 
+@@ -140,7 +252,7 @@ function forwardToReporters(fn) {
+   };
+ }
+ 
+-['finish', 'onStart', 'onEnd', 'reportMetadata'].forEach(fn => {
++['onStart', 'onEnd', 'reportMetadata'].forEach(fn => {
+   Reporter.prototype[fn] = forwardToReporters(fn);
+ });
+ 
+diff --git a/public/testem/jasmine2_adapter.js b/public/testem/jasmine2_adapter.js
+index 59f45f7..eddf0dc 100644
+--- a/public/testem/jasmine2_adapter.js
++++ b/public/testem/jasmine2_adapter.js
+@@ -1,13 +1,13 @@
+ /*
+ 
+- jasmine2_adapter.js
+- ==================
++jasmine2_adapter.js
++  =================
+ 
+- Testem's adapter for Jasmine. It works by adding a custom reporter.
++  Testem's adapter for Jasmine. It works by adding a custom reporter.
+ 
+  */
+ 
+-/* globals emit, jasmine */
++/* globals emit, jasmine, Testem */
+ /* exported jasmine2Adapter */
+ 'use strict';
+ 
+@@ -20,14 +20,35 @@ function jasmine2Adapter() {
+     pending: 0,
+     tests: []
+   };
++  var allTestResultsSignaled = false;
++
++  function aborted() {
++    return typeof Testem !== 'undefined' && Testem.aborted;
++  }
++
++  function emitAllTestResults() {
++    if (allTestResultsSignaled) {
++      return;
++    }
++    if (aborted()) {
++      return;
++    }
++    allTestResultsSignaled = true;
++    emit('all-test-results');
++  }
+ 
+   function Jasmine2AdapterReporter() {
+ 
+     this.jasmineStarted = function() {
+-      emit('tests-start');
++      if (!aborted()) {
++        emit('tests-start');
++      }
+     };
+ 
+     this.specStarted = function(spec) {
++      if (aborted()) {
++        return;
++      }
+       var currentTest = {
+         name: spec.fullName
+       };
+@@ -73,11 +94,13 @@ function jasmine2Adapter() {
+ 
+       results.total++;
+ 
+-      emit('test-result', test);
++      if (!aborted()) {
++        emit('test-result', test);
++      }
+     };
+ 
+     this.jasmineDone = function() {
+-      emit('all-test-results');
++      emitAllTestResults();
+     };
+ 
+   }
+diff --git a/public/testem/mocha_adapter.js b/public/testem/mocha_adapter.js
+index c816fd5..d1bb717 100644
+--- a/public/testem/mocha_adapter.js
++++ b/public/testem/mocha_adapter.js
+@@ -7,9 +7,10 @@ Testem`s adapter for Mocha. It works by monkey-patching `Runner.prototype.emit`.
+ 
+ */
+ 
+-/* globals mocha, emit, Mocha */
++/* globals mocha, emit, Mocha, Testem */
+ /* globals module */
+ /* exported mochaAdapter */
++
+ 'use strict';
+ 
+ function mochaAdapter() {
+@@ -25,6 +26,22 @@ function mochaAdapter() {
+   var Runner;
+   var ended = false;
+   var waiting = 0;
++  var allTestResultsSignaled = false;
++
++  function aborted() {
++    return typeof Testem !== 'undefined' && Testem.aborted;
++  }
++
++  function emitAllTestResults() {
++    if (allTestResultsSignaled) {
++      return;
++    }
++    if (aborted()) {
++      return;
++    }
++    allTestResultsSignaled = true;
++    emit('all-test-results');
++  }
+ 
+   try {
+     Runner = mocha.Runner || Mocha.Runner;
+@@ -42,39 +59,49 @@ function mochaAdapter() {
+   }
+ 
+   /* Store a reference to the global setTimeout function, in case it's
+-  	 * manipulated by test helpers */
++   * manipulated by test helpers */
+   var _setTimeout = setTimeout;
+ 
+   var oEmit = Runner.prototype.emit;
+   Runner.prototype.emit = function(evt, test, err) {
+     var name = getFullName(test);
+     if (evt === 'start') {
+-      emit('tests-start', { name: name });
++      if (!aborted()) {
++        emit('tests-start', { name: name });
++      }
+     } else if (evt === 'end') {
+       if (waiting === 0) {
+-        emit('all-test-results');
++        emitAllTestResults();
+       }
+       ended = true;
+     } else if (evt === 'test end') {
+       waiting++;
+       _setTimeout(function() {
+         waiting--;
++        if (aborted()) {
++          return;
++        }
+         if (test.state === 'passed') {
+           testPass(test);
+         } else if (test.pending) {
+           testPending(test);
+         }
+         if (ended && waiting === 0) {
+-          emit('all-test-results');
++          emitAllTestResults();
+         }
+       }, 0);
+     } else if (evt === 'fail') {
+-      testFail(test, err);
++      if (!aborted()) {
++        testFail(test, err);
++      }
+     }
+ 
+     oEmit.apply(this, arguments);
+ 
+     function testPass(test) {
++      if (aborted()) {
++        return;
++      }
+       var tst = {
+         passed: 1,
+         failed: 0,
+@@ -112,6 +139,9 @@ function mochaAdapter() {
+     }
+ 
+     function testFail(test, err) {
++      if (aborted()) {
++        return;
++      }
+       var tst = makeFailingTest(test, err);
+       results.failed++;
+       results.total++;
+@@ -121,6 +151,9 @@ function mochaAdapter() {
+     }
+ 
+     function testPending() {
++      if (aborted()) {
++        return;
++      }
+       var tst = {
+         passed: 0,
+         failed: 0,
+diff --git a/public/testem/qunit_adapter.js b/public/testem/qunit_adapter.js
+index bb4ab9b..fc0d2e5 100644
+--- a/public/testem/qunit_adapter.js
++++ b/public/testem/qunit_adapter.js
+@@ -14,7 +14,7 @@ Testem's QUnit adapter. Works by using QUnit's hooks:
+ 
+ */
+ 
+-/* globals QUnit, emit */
++/* globals QUnit, emit, Testem */
+ /* exported qunitAdapter */
+ 'use strict';
+ 
+@@ -30,6 +30,28 @@ function qunitAdapter() {
+   };
+   var currentTest;
+   var id = 1;
++  var allTestResultsSignaled = false;
++
++  function aborted() {
++    if (typeof Testem !== 'undefined' && Testem.aborted) {
++      if (typeof QUnit !== 'undefined' && QUnit.config) {
++        QUnit.config.queue = [];
++      }
++      return true;
++    }
++    return false;
++  }
++
++  function emitAllTestResults() {
++    if (allTestResultsSignaled) {
++      return;
++    }
++    if (aborted()) {
++      return;
++    }
++    allTestResultsSignaled = true;
++    emit('all-test-results');
++  }
+ 
+   function lineNumber(e) {
+     return e.line || e.lineNumber;
+@@ -81,6 +103,9 @@ function qunitAdapter() {
+ 
+   });
+   QUnit.testStart(function(params) {
++    if (aborted()) {
++      return;
++    }
+     currentTest = {
+       id: id++,
+       name: (params.module ? params.module + ': ' : '') + params.name,
+@@ -89,6 +114,9 @@ function qunitAdapter() {
+     emit('tests-start', currentTest);
+   });
+   QUnit.testDone(function(params) {
++    if (aborted()) {
++      return;
++    }
+     currentTest.failed = params.failed;
+     currentTest.passed = params.passed;
+     currentTest.skipped = params.skipped;
+@@ -112,8 +140,11 @@ function qunitAdapter() {
+     emit('test-result', currentTest);
+   });
+   QUnit.done(function(params) {
++    if (aborted()) {
++      return;
++    }
+     results.runDuration = params.runtime;
+-    emit('all-test-results');
++    emitAllTestResults();
+   });
+ 
+ }
+diff --git a/public/testem/testem_client.js b/public/testem/testem_client.js
+index 84d34a1..74f542b 100644
+--- a/public/testem/testem_client.js
++++ b/public/testem/testem_client.js
+@@ -124,6 +124,13 @@ var Testem = {
+   emitMessageQueue: [],
+   afterTestsQueue: [],
+   console: {},
++  aborted: false,
++
++  handleAbortTests: function() {
++    this.aborted = true;
++    this.emit('abort-tests');
++    this.emit('after-tests-complete');
++  },
+ 
+   // The maximum depth beyond which decycle will truncate an emitted event
+   // object. When undefined, decycle uses its default.
+@@ -142,7 +149,7 @@ var Testem = {
+     return match ? match[1] : null;
+   },
+   emitMessage: function() {
+-    if (this._noConnectionRequired) {
++    if (this.aborted || this._noConnectionRequired) {
+       return;
+     }
+     var args = new Array(arguments.length);
+@@ -264,6 +271,9 @@ var Testem = {
+         case 'stop-run':
+           self.emit('after-tests-complete');
+           break;
++        case 'abort-tests':
++          self.handleAbortTests();
++          break;
+         default:
+           if (type && type.indexOf('testem:') === 0) {
+             self.emit(type, message.data);
+diff --git a/public/testem/testem_connection.js b/public/testem/testem_connection.js
+index 5bee5de..59bec92 100644
+--- a/public/testem/testem_connection.js
++++ b/public/testem/testem_connection.js
+@@ -197,6 +197,9 @@ function initSocket(id) {
+   socket.on('stop-run', function() {
+     sendMessageToParent('stop-run');
+   });
++  socket.on('abort-tests', function() {
++    sendMessageToParent('abort-tests');
++  });
+   socket.on('*', function(event) {
+     if (event.data && event.data[0].indexOf('testem:') === 0) {
+       var eventName = event.data[0];

@@ -1,0 +1,1400 @@
+diff --git a/diff.go b/diff.go
+new file mode 100644
+index 0000000..ef5ce25
+--- /dev/null
++++ b/diff.go
+@@ -0,0 +1,1363 @@
++// Copyright 2024 Brett Vickers.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package etree
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"regexp"
++	"strconv"
++	"strings"
++)
++
++// errNilDocument is returned by Diff, ApplyPatch, and Merge3Way when a
++// document is nil.
++var errNilDocument = errors.New("etree: document is nil")
++
++// ---------------------------------------------------------------------------
++// Deep equality
++// ---------------------------------------------------------------------------
++
++// DeepEqual reports whether the receiver element is structurally equal to
++// the provided element. It is nil-receiver safe: two nil elements are equal;
++// a nil element is not equal to a non-nil element.
++func (e *Element) DeepEqual(other *Element) bool {
++	return ElementsDeepEqual(e, other)
++}
++
++// ElementsDeepEqual reports whether elements a and b are structurally equal.
++// It is nil-safe: two nil elements are equal; nil vs non-nil are not.
++func ElementsDeepEqual(a, b *Element) bool {
++	if a == nil || b == nil {
++		return a == b
++	}
++	if a.Tag != b.Tag || a.Space != b.Space {
++		return false
++	}
++	if a.NamespaceURI() != b.NamespaceURI() {
++		return false
++	}
++	if len(a.Attr) != len(b.Attr) {
++		return false
++	}
++	for i := range a.Attr {
++		if a.Attr[i].Space != b.Attr[i].Space ||
++			a.Attr[i].Key != b.Attr[i].Key ||
++			a.Attr[i].Value != b.Attr[i].Value {
++			return false
++		}
++	}
++	if a.Text() != b.Text() {
++		return false
++	}
++	if len(a.Child) != len(b.Child) {
++		return false
++	}
++	for i := range a.Child {
++		if !tokenDeepEqual(a.Child[i], b.Child[i]) {
++			return false
++		}
++	}
++	return true
++}
++
++func tokenDeepEqual(t, u Token) bool {
++	if t == nil || u == nil {
++		return t == u
++	}
++	switch tv := t.(type) {
++	case *Element:
++		uv, ok := u.(*Element)
++		return ok && ElementsDeepEqual(tv, uv)
++	case *CharData:
++		uv, ok := u.(*CharData)
++		return ok && tv.Data == uv.Data
++	case *Comment:
++		uv, ok := u.(*Comment)
++		return ok && tv.Data == uv.Data
++	case *Directive:
++		uv, ok := u.(*Directive)
++		return ok && tv.Data == uv.Data
++	case *ProcInst:
++		uv, ok := u.(*ProcInst)
++		return ok && tv.Target == uv.Target && tv.Inst == uv.Inst
++	}
++	return false
++}
++
++// ---------------------------------------------------------------------------
++// DiffOperation
++// ---------------------------------------------------------------------------
++
++// OpType is the kind of structural change produced by a Diff operation.
++type OpType int
++
++const (
++	OpAdd OpType = iota
++	OpRemove
++	OpReplace
++	OpMove
++	OpUpdateAttr
++	OpUpdateText
++)
++
++// String returns the lowercase name of the operation type.
++func (o OpType) String() string {
++	switch o {
++	case OpAdd:
++		return "add"
++	case OpRemove:
++		return "remove"
++	case OpReplace:
++		return "replace"
++	case OpMove:
++		return "move"
++	case OpUpdateAttr:
++		return "update-attr"
++	case OpUpdateText:
++		return "update-text"
++	}
++	return "unknown"
++}
++
++// DiffOperation describes a single structural change between two documents.
++//
++// OpAdd: Path is the parent element path; NewValue holds the *Element to
++// append. OpRemove: Path is the removed element's path. OpReplace: Path is
++// the replaced element's path; OldValue and NewValue hold the old and new
++// *Element. OpMove: OldPath and NewPath are the old and new element paths;
++// NewValue holds the moved *Element. OpUpdateAttr: Path is the element path,
++// AttrName the attribute name, and OldValue/NewValue attribute value strings
++// (NewValue is nil when the attribute is removed; OldValue is nil when the
++// attribute is new). OpUpdateText: Path is the element path and OldValue /
++// NewValue are text strings.
++type DiffOperation struct {
++	Type     OpType
++	Path     string
++	OldPath  string
++	NewPath  string
++	AttrName string
++	OldValue interface{}
++	NewValue interface{}
++}
++
++// String returns a short one-line description of the operation.
++func (d DiffOperation) String() string {
++	up := strings.ToUpper(d.Type.String())
++	switch d.Type {
++	case OpMove:
++		return fmt.Sprintf("%s %s -> %s", up, d.OldPath, d.NewPath)
++	case OpUpdateAttr:
++		return fmt.Sprintf("%s %s attr=%s", up, d.Path, d.AttrName)
++	default:
++		return fmt.Sprintf("%s %s", up, d.Path)
++	}
++}
++
++// ---------------------------------------------------------------------------
++// DiffOptions
++// ---------------------------------------------------------------------------
++
++// IdentityMode selects how elements are matched between base and target.
++type IdentityMode int
++
++const (
++	IdentityPosition IdentityMode = iota
++	IdentityKeyAttribute
++	IdentityContentHash
++)
++
++// DiffOptions controls the behavior of Diff.
++type DiffOptions struct {
++	IdentityMode     IdentityMode
++	KeyAttributes    map[string]string // element tag -> key attribute name
++	IgnoreAttrs      []string          // attribute keys to ignore
++	IgnoreWhitespace bool              // ignore whitespace-only text differences
++	IgnoreOrder      bool              // ignore element ordering
++}
++
++// DefaultDiffOptions returns the default diff options.
++func DefaultDiffOptions() DiffOptions {
++	return DiffOptions{
++		IdentityMode:     IdentityPosition,
++		KeyAttributes:    nil,
++		IgnoreAttrs:      nil,
++		IgnoreWhitespace: true,
++		IgnoreOrder:      false,
++	}
++}
++
++// ---------------------------------------------------------------------------
++// Paths
++// ---------------------------------------------------------------------------
++
++// elementPath returns the absolute path of an element, e.g.
++// "/root[1]/child[2]/grandchild[1]". Index predicates are 1-based positions
++// among the parent's element children.
++func elementPath(e *Element) string {
++	if e == nil {
++		return ""
++	}
++	var segs []string
++	for seg := e; seg != nil && seg.Tag != ""; seg = seg.Parent() {
++		parent := seg.Parent()
++		if parent == nil {
++			segs = append([]string{fmt.Sprintf("%s[1]", seg.FullTag())}, segs...)
++			break
++		}
++		idx := 0
++		for _, c := range parent.Child {
++			if ce, ok := c.(*Element); ok {
++				idx++
++				if ce == seg {
++					break
++				}
++			}
++		}
++		segs = append([]string{fmt.Sprintf("%s[%d]", seg.FullTag(), idx)}, segs...)
++	}
++	if len(segs) == 0 {
++		return ""
++	}
++	return "/" + strings.Join(segs, "/")
++}
++
++// parentPath returns the path of the element's parent ("" if none).
++func parentPath(e *Element) string {
++	if e == nil || e.Parent() == nil {
++		return ""
++	}
++	return elementPath(e.Parent())
++}
++
++func parentOfPath(path string) string {
++	idx := strings.LastIndex(path, "/")
++	if idx <= 0 {
++		return ""
++	}
++	return path[:idx]
++}
++
++// ---------------------------------------------------------------------------
++// Diff
++// ---------------------------------------------------------------------------
++
++// Diff compares two documents structurally and returns the list of
++// operations that would transform base into target. It returns an error if
++// either document is nil.
++func Diff(base, target *Document, opts DiffOptions) ([]DiffOperation, error) {
++	if base == nil || target == nil {
++		return nil, errNilDocument
++	}
++	var ops []DiffOperation
++	diffElement(base.Root(), target.Root(), "", opts, &ops)
++	return ops, nil
++}
++
++func diffElement(base, target *Element, path string, opts DiffOptions, ops *[]DiffOperation) {
++	if base == nil && target == nil {
++		return
++	}
++	if base == nil {
++		*ops = append(*ops, DiffOperation{
++			Type:     OpAdd,
++			Path:     parentPath(target),
++			NewValue: target,
++		})
++		return
++	}
++	if target == nil {
++		*ops = append(*ops, DiffOperation{
++			Type:     OpRemove,
++			Path:     path,
++			OldValue: base,
++		})
++		return
++	}
++	if path == "" {
++		path = elementPath(target)
++	}
++	if base.FullTag() != target.FullTag() || base.NamespaceURI() != target.NamespaceURI() {
++		*ops = append(*ops, DiffOperation{
++			Type:     OpReplace,
++			Path:     path,
++			OldValue: base,
++			NewValue: target,
++		})
++		return
++	}
++
++	// Attributes
++	ignored := make(map[string]bool, len(opts.IgnoreAttrs))
++	for _, a := range opts.IgnoreAttrs {
++		ignored[a] = true
++	}
++	baseAttrs := attrMap(base, ignored)
++	targetAttrs := attrMap(target, ignored)
++	for _, a := range target.Attr {
++		if ignored[a.Key] {
++			continue
++		}
++		oldVal, ok := baseAttrs[a.Key]
++		if !ok {
++			*ops = append(*ops, DiffOperation{
++				Type:     OpUpdateAttr,
++				Path:     path,
++				AttrName: a.Key,
++				NewValue: a.Value,
++			})
++		} else if oldVal != a.Value {
++			*ops = append(*ops, DiffOperation{
++				Type:     OpUpdateAttr,
++				Path:     path,
++				AttrName: a.Key,
++				OldValue: oldVal,
++				NewValue: a.Value,
++			})
++		}
++	}
++	for _, a := range base.Attr {
++		if ignored[a.Key] {
++			continue
++		}
++		if _, ok := targetAttrs[a.Key]; !ok {
++			*ops = append(*ops, DiffOperation{
++				Type:     OpUpdateAttr,
++				Path:     path,
++				AttrName: a.Key,
++				OldValue: a.Value,
++			})
++		}
++	}
++
++	// Text
++	bText := textOf(base, opts.IgnoreWhitespace)
++	tText := textOf(target, opts.IgnoreWhitespace)
++	if bText != tText {
++		*ops = append(*ops, DiffOperation{
++			Type:     OpUpdateText,
++			Path:     path,
++			OldValue: bText,
++			NewValue: tText,
++		})
++	}
++
++	// Children
++	pairs, removed, added := matchChildren(base, target, opts)
++	for _, p := range pairs {
++		if opts.IdentityMode == IdentityKeyAttribute && !opts.IgnoreOrder && p.b.Index() != p.t.Index() {
++			*ops = append(*ops, DiffOperation{
++				Type:     OpMove,
++				OldPath:  elementPath(p.b),
++				NewPath:  elementPath(p.t),
++				NewValue: p.t,
++			})
++		}
++		diffElement(p.b, p.t, elementPath(p.t), opts, ops)
++	}
++	for _, b := range removed {
++		*ops = append(*ops, DiffOperation{
++			Type:     OpRemove,
++			Path:     elementPath(b),
++			OldValue: b,
++		})
++	}
++	for _, t := range added {
++		*ops = append(*ops, DiffOperation{
++			Type:     OpAdd,
++			Path:     parentPath(t),
++			NewValue: t,
++		})
++	}
++}
++
++func attrMap(e *Element, ignored map[string]bool) map[string]string {
++	m := make(map[string]string)
++	for _, a := range e.Attr {
++		if ignored[a.Key] {
++			continue
++		}
++		m[a.Key] = a.Value
++	}
++	return m
++}
++
++func textOf(e *Element, ignoreWhitespace bool) string {
++	t := e.Text()
++	if ignoreWhitespace {
++		t = strings.TrimSpace(t)
++	}
++	return t
++}
++
++func keyOf(e *Element, keyAttrs map[string]string) (string, bool) {
++	if keyAttrs == nil {
++		return "", false
++	}
++	attrName, ok := keyAttrs[e.Tag]
++	if !ok {
++		return "", false
++	}
++	for _, a := range e.Attr {
++		if a.Key == attrName && a.Space == "" {
++			return a.Value, true
++		}
++	}
++	return "", false
++}
++
++type childPair struct{ b, t *Element }
++
++func elementChildren(e *Element) []*Element {
++	if e == nil {
++		return nil
++	}
++	var out []*Element
++	for _, ch := range e.Child {
++		if ce, ok := ch.(*Element); ok {
++			out = append(out, ce)
++		}
++	}
++	return out
++}
++
++func structuralString(e *Element) string {
++	var b strings.Builder
++	b.WriteString(e.FullTag())
++	b.WriteString("|")
++	b.WriteString(e.NamespaceURI())
++	for _, a := range e.Attr {
++		b.WriteString("|")
++		b.WriteString(a.Space)
++		b.WriteString(":")
++		b.WriteString(a.Key)
++		b.WriteString("=")
++		b.WriteString(a.Value)
++	}
++	b.WriteString("|")
++	b.WriteString(e.Text())
++	for _, ch := range e.Child {
++		switch t := ch.(type) {
++		case *Element:
++			b.WriteString("<")
++			b.WriteString(structuralString(t))
++			b.WriteString(">")
++		case *CharData:
++			b.WriteString("#")
++			b.WriteString(t.Data)
++		case *Comment:
++			b.WriteString("@")
++			b.WriteString(t.Data)
++		case *Directive:
++			b.WriteString("!")
++			b.WriteString(t.Data)
++		case *ProcInst:
++			b.WriteString("?")
++			b.WriteString(t.Target)
++			b.WriteString("=")
++			b.WriteString(t.Inst)
++		}
++	}
++	return b.String()
++}
++
++func hashElement(e *Element) string {
++	h := sha256.Sum256([]byte(structuralString(e)))
++	return hex.EncodeToString(h[:])
++}
++
++func matchChildren(base, target *Element, opts DiffOptions) ([]childPair, []*Element, []*Element) {
++	bKids := elementChildren(base)
++	tKids := elementChildren(target)
++	n, m := len(bKids), len(tKids)
++	matchedB := make([]bool, n)
++	matchedT := make([]bool, m)
++	var pairs []childPair
++
++	if opts.IdentityMode == IdentityKeyAttribute && !opts.IgnoreOrder {
++		baseByKey := map[string][]int{}
++		for i, b := range bKids {
++			if k, ok := keyOf(b, opts.KeyAttributes); ok {
++				baseByKey[k] = append(baseByKey[k], i)
++			}
++		}
++		for j, t := range tKids {
++			k, ok := keyOf(t, opts.KeyAttributes)
++			if !ok {
++				continue
++			}
++			list := baseByKey[k]
++			if len(list) == 0 {
++				continue
++			}
++			bi := list[0]
++			baseByKey[k] = list[1:]
++			if matchedB[bi] {
++				continue
++			}
++			matchedB[bi] = true
++			matchedT[j] = true
++			pairs = append(pairs, childPair{bKids[bi], t})
++		}
++	} else if opts.IdentityMode == IdentityContentHash || opts.IgnoreOrder {
++		baseByHash := map[string][]int{}
++		for i, b := range bKids {
++			h := hashElement(b)
++			baseByHash[h] = append(baseByHash[h], i)
++		}
++		for j, t := range tKids {
++			h := hashElement(t)
++			list := baseByHash[h]
++			if len(list) == 0 {
++				continue
++			}
++			bi := list[0]
++			baseByHash[h] = list[1:]
++			if matchedB[bi] {
++				continue
++			}
++			matchedB[bi] = true
++			matchedT[j] = true
++			pairs = append(pairs, childPair{bKids[bi], t})
++		}
++	} else {
++		for i := 0; i < n && i < m; i++ {
++			matchedB[i] = true
++			matchedT[i] = true
++			pairs = append(pairs, childPair{bKids[i], tKids[i]})
++		}
++	}
++
++	// Positional fallback for unmatched elements.
++	remB := []int{}
++	for i := range bKids {
++		if !matchedB[i] {
++			remB = append(remB, i)
++		}
++	}
++	remT := []int{}
++	for j := range tKids {
++		if !matchedT[j] {
++			remT = append(remT, j)
++		}
++	}
++	k := 0
++	for ; k < len(remB) && k < len(remT); k++ {
++		matchedB[remB[k]] = true
++		matchedT[remT[k]] = true
++		pairs = append(pairs, childPair{bKids[remB[k]], tKids[remT[k]]})
++	}
++	var removed, added []*Element
++	for _, i := range remB[k:] {
++		removed = append(removed, bKids[i])
++	}
++	for _, j := range remT[k:] {
++		added = append(added, tKids[j])
++	}
++	return pairs, removed, added
++}
++
++// ---------------------------------------------------------------------------
++// GeneratePatch
++// ---------------------------------------------------------------------------
++
++const patchOpsNamespace = "urn:ietf:params:xml:ns:patch-ops"
++
++func valueString(v interface{}) string {
++	if v == nil {
++		return ""
++	}
++	switch s := v.(type) {
++	case string:
++		return s
++	}
++	return fmt.Sprintf("%v", v)
++}
++
++// GeneratePatch converts a list of diff operations into an XML patch
++// document.
++func GeneratePatch(ops []DiffOperation) *Document {
++	doc := NewDocument()
++	diff := doc.Element.CreateElement("diff")
++	diff.CreateAttr("xmlns", patchOpsNamespace)
++	for _, op := range ops {
++		switch op.Type {
++		case OpAdd:
++			add := diff.CreateElement("add")
++			add.CreateAttr("sel", op.Path)
++			if elem, ok := op.NewValue.(*Element); ok && elem != nil {
++				add.AddChild(elem.Copy())
++			}
++		case OpRemove:
++			rem := diff.CreateElement("remove")
++			rem.CreateAttr("sel", op.Path)
++		case OpReplace:
++			rep := diff.CreateElement("replace")
++			rep.CreateAttr("sel", op.Path)
++			if elem, ok := op.NewValue.(*Element); ok && elem != nil {
++				rep.AddChild(elem.Copy())
++			}
++		case OpMove:
++			rem := diff.CreateElement("remove")
++			rem.CreateAttr("sel", op.OldPath)
++			add := diff.CreateElement("add")
++			add.CreateAttr("sel", parentOfPath(op.NewPath))
++			if elem, ok := op.NewValue.(*Element); ok && elem != nil {
++				add.AddChild(elem.Copy())
++			}
++		case OpUpdateAttr:
++			if op.OldValue == nil {
++				add := diff.CreateElement("add")
++				add.CreateAttr("sel", op.Path)
++				add.CreateAttr("type", "attribute")
++				add.CreateAttr("name", op.AttrName)
++				add.CreateText(valueString(op.NewValue))
++			} else {
++				rep := diff.CreateElement("replace")
++				rep.CreateAttr("sel", op.Path+"/@"+op.AttrName)
++				rep.CreateText(valueString(op.NewValue))
++			}
++		case OpUpdateText:
++			rep := diff.CreateElement("replace")
++			rep.CreateAttr("sel", op.Path+"/text()")
++			rep.CreateText(valueString(op.NewValue))
++		}
++	}
++	return doc
++}
++
++// ---------------------------------------------------------------------------
++// Path resolution
++// ---------------------------------------------------------------------------
++
++type pathSegment struct {
++	tag   string
++	index int
++}
++
++var pathSegmentRe = regexp.MustCompile(`^([^\[]+)(?:\[(\d+)\])?$`)
++
++func parsePathSegment(s string) pathSegment {
++	m := pathSegmentRe.FindStringSubmatch(s)
++	if m == nil {
++		return pathSegment{tag: s}
++	}
++	seg := pathSegment{tag: m[1]}
++	if m[2] != "" {
++		seg.index, _ = strconv.Atoi(m[2])
++	}
++	return seg
++}
++
++func parseSel(sel string) []pathSegment {
++	parts := strings.Split(sel, "/")
++	if len(parts) > 0 && parts[0] == "" {
++		parts = parts[1:]
++	}
++	segs := make([]pathSegment, 0, len(parts))
++	for _, p := range parts {
++		if p == "" {
++			continue
++		}
++		segs = append(segs, parsePathSegment(p))
++	}
++	return segs
++}
++
++func findElementByPath(doc *Document, sel string) *Element {
++	if doc == nil || sel == "" {
++		return nil
++	}
++	root := doc.Root()
++	if root == nil {
++		return nil
++	}
++	segments := parseSel(sel)
++	if len(segments) == 0 {
++		return root
++	}
++	cur := root
++	seg := segments[0]
++	if seg.tag != "" && seg.tag != cur.FullTag() && seg.tag != cur.Tag {
++		return nil
++	}
++	for i := 1; i < len(segments); i++ {
++		seg := segments[i]
++		found := false
++		idx := 0
++		for _, c := range cur.Child {
++			ce, ok := c.(*Element)
++			if !ok {
++				continue
++			}
++			idx++
++			if seg.index > 0 {
++				if idx != seg.index {
++					continue
++				}
++				if seg.tag != "" && seg.tag != ce.FullTag() && seg.tag != ce.Tag {
++					continue
++				}
++				cur = ce
++				found = true
++				break
++			}
++			if seg.tag != "" && seg.tag != ce.FullTag() && seg.tag != ce.Tag {
++				continue
++			}
++			cur = ce
++			found = true
++			break
++		}
++		if !found {
++			return nil
++		}
++	}
++	return cur
++}
++
++// ---------------------------------------------------------------------------
++// ApplyPatch
++// ---------------------------------------------------------------------------
++
++// ApplyPatch applies an XML patch document to the given document. It returns
++// an error if either document is nil.
++func ApplyPatch(doc, patch *Document) error {
++	if doc == nil || patch == nil {
++		return errNilDocument
++	}
++	root := patch.Root()
++	if root == nil {
++		return nil
++	}
++	for _, child := range root.Child {
++		el, ok := child.(*Element)
++		if !ok {
++			continue
++		}
++		sel := el.SelectAttrValue("sel", "")
++		switch el.Tag {
++		case "add":
++			if el.SelectAttrValue("type", "") == "attribute" {
++				name := el.SelectAttrValue("name", "")
++				target := findElementByPath(doc, sel)
++				if target == nil {
++					return fmt.Errorf("etree: patch add attribute: element not found at %s", sel)
++				}
++				target.CreateAttr(name, el.Text())
++				continue
++			}
++			target := findElementByPath(doc, sel)
++			if target == nil {
++				return fmt.Errorf("etree: patch add: element not found at %s", sel)
++			}
++			for _, c := range el.Child {
++				if ce, ok := c.(*Element); ok {
++					target.AddChild(ce.Copy())
++				}
++			}
++		case "remove":
++			if strings.HasSuffix(sel, "/text()") {
++				path := strings.TrimSuffix(sel, "/text()")
++				target := findElementByPath(doc, path)
++				if target == nil {
++					return fmt.Errorf("etree: patch remove text: element not found at %s", path)
++				}
++				target.SetText("")
++				continue
++			}
++			if idx := strings.LastIndex(sel, "/@"); idx >= 0 {
++				path, attrName := sel[:idx], sel[idx+2:]
++				target := findElementByPath(doc, path)
++				if target == nil {
++					return fmt.Errorf("etree: patch remove attribute: element not found at %s", path)
++				}
++				target.RemoveAttr(attrName)
++				continue
++			}
++			target := findElementByPath(doc, sel)
++			if target == nil {
++				return fmt.Errorf("etree: patch remove: element not found at %s", sel)
++			}
++			if parent := target.Parent(); parent != nil {
++				parent.RemoveChild(target)
++			}
++		case "replace":
++			if strings.HasSuffix(sel, "/text()") {
++				path := strings.TrimSuffix(sel, "/text()")
++				target := findElementByPath(doc, path)
++				if target == nil {
++					return fmt.Errorf("etree: patch replace text: element not found at %s", path)
++				}
++				target.SetText(el.Text())
++				continue
++			}
++			if idx := strings.LastIndex(sel, "/@"); idx >= 0 {
++				path, attrName := sel[:idx], sel[idx+2:]
++				target := findElementByPath(doc, path)
++				if target == nil {
++					return fmt.Errorf("etree: patch replace attribute: element not found at %s", path)
++				}
++				target.CreateAttr(attrName, el.Text())
++				continue
++			}
++			target := findElementByPath(doc, sel)
++			if target == nil {
++				return fmt.Errorf("etree: patch replace: element not found at %s", sel)
++			}
++			var newElem *Element
++			for _, c := range el.Child {
++				if ce, ok := c.(*Element); ok {
++					newElem = ce
++					break
++				}
++			}
++			parent := target.Parent()
++			if parent == nil {
++				return fmt.Errorf("etree: patch replace: no parent for element at %s", sel)
++			}
++			idx := target.Index()
++			parent.RemoveChild(target)
++			if newElem != nil {
++				parent.InsertChildAt(idx, newElem.Copy())
++			}
++		}
++	}
++	return nil
++}
++
++// ---------------------------------------------------------------------------
++// ReversePatch
++// ---------------------------------------------------------------------------
++
++// ReversePatch returns a patch document that inverts the given patch.
++func ReversePatch(patch *Document) (*Document, error) {
++	if patch == nil {
++		return nil, errNilDocument
++	}
++	root := patch.Root()
++	if root == nil {
++		out := NewDocument()
++		diff := out.Element.CreateElement("diff")
++		diff.CreateAttr("xmlns", patchOpsNamespace)
++		return out, nil
++	}
++	var ops []*Element
++	for _, c := range root.Child {
++		if el, ok := c.(*Element); ok {
++			ops = append(ops, el)
++		}
++	}
++	out := NewDocument()
++	diff := out.Element.CreateElement("diff")
++	diff.CreateAttr("xmlns", patchOpsNamespace)
++	for i := len(ops) - 1; i >= 0; i-- {
++		el := ops[i]
++		sel := el.SelectAttrValue("sel", "")
++		switch el.Tag {
++		case "add":
++			if el.SelectAttrValue("type", "") == "attribute" {
++				name := el.SelectAttrValue("name", "")
++				rem := diff.CreateElement("remove")
++				rem.CreateAttr("sel", sel+"/@"+name)
++				continue
++			}
++			rem := diff.CreateElement("remove")
++			rem.CreateAttr("sel", sel)
++		case "remove":
++			if strings.HasSuffix(sel, "/text()") {
++				rep := diff.CreateElement("replace")
++				rep.CreateAttr("sel", sel)
++				continue
++			}
++			add := diff.CreateElement("add")
++			add.CreateAttr("sel", sel)
++		case "replace":
++			rep := diff.CreateElement("replace")
++			rep.CreateAttr("sel", sel)
++			if t := el.Text(); t != "" {
++				rep.CreateText(t)
++			}
++			for _, c := range el.Child {
++				if ce, ok := c.(*Element); ok {
++					rep.AddChild(ce.Copy())
++				}
++			}
++		}
++	}
++	return out, nil
++}
++
++// ---------------------------------------------------------------------------
++// DiffSummary
++// ---------------------------------------------------------------------------
++
++// DiffSummary summarizes the operations of a diff.
++type DiffSummary struct {
++	additions     int
++	removals      int
++	modifications int
++	moves         int
++}
++
++// NewDiffSummary creates a summary from the given diff operations.
++func NewDiffSummary(ops []DiffOperation) *DiffSummary {
++	s := &DiffSummary{}
++	for _, op := range ops {
++		switch op.Type {
++		case OpAdd:
++			s.additions++
++		case OpRemove:
++			s.removals++
++		case OpUpdateText, OpUpdateAttr, OpReplace:
++			s.modifications++
++		case OpMove:
++			s.moves++
++		}
++	}
++	return s
++}
++
++// Additions returns the number of added elements.
++func (s *DiffSummary) Additions() int { return s.additions }
++
++// Removals returns the number of removed elements.
++func (s *DiffSummary) Removals() int { return s.removals }
++
++// Modifications returns the number of modified elements (text, attributes,
++// replacements).
++func (s *DiffSummary) Modifications() int { return s.modifications }
++
++// Moves returns the number of moved elements.
++func (s *DiffSummary) Moves() int { return s.moves }
++
++// Total returns the total number of operations.
++func (s *DiffSummary) Total() int {
++	return s.additions + s.removals + s.modifications + s.moves
++}
++
++// HasChanges reports whether the summary has any changes.
++func (s *DiffSummary) HasChanges() bool { return s.Total() > 0 }
++
++// String returns a one-line summary of the changes.
++func (s *DiffSummary) String() string {
++	return fmt.Sprintf("%d additions, %d removals, %d modifications, %d moves",
++		s.additions, s.removals, s.modifications, s.moves)
++}
++
++// ---------------------------------------------------------------------------
++// Merge3Way
++// ---------------------------------------------------------------------------
++
++// Resolution identifies which side of a conflict to apply when resolving.
++type Resolution int
++
++const (
++	ResolutionOurs Resolution = iota
++	ResolutionTheirs
++	ResolutionCustom
++)
++
++// String returns the lowercase name of the resolution.
++func (r Resolution) String() string {
++	switch r {
++	case ResolutionOurs:
++		return "ours"
++	case ResolutionTheirs:
++		return "theirs"
++	case ResolutionCustom:
++		return "custom"
++	}
++	return "unknown"
++}
++
++// ConflictType classifies a merge conflict.
++type ConflictType int
++
++const (
++	ConflictBothModified ConflictType = iota
++	ConflictModifyDelete
++	ConflictStructural
++)
++
++// String returns the lowercase name of the conflict type.
++func (c ConflictType) String() string {
++	switch c {
++	case ConflictBothModified:
++		return "both-modified"
++	case ConflictModifyDelete:
++		return "modify-delete"
++	case ConflictStructural:
++		return "structural"
++	}
++	return "unknown"
++}
++
++// MergeConflict describes a change applied by both sides that cannot be
++// merged automatically.
++type MergeConflict struct {
++	Path        string
++	BaseValue   interface{}
++	OursValue   interface{}
++	TheirsValue interface{}
++	Resolution  interface{}
++	Type        ConflictType
++	Resolved    bool
++}
++
++// Resolve marks the conflict as resolved, setting Resolution to the winning
++// side's value (or customValue for ResolutionCustom).
++func (c *MergeConflict) Resolve(resolution Resolution, customValue interface{}) {
++	c.Resolved = true
++	switch resolution {
++	case ResolutionOurs:
++		c.Resolution = c.OursValue
++	case ResolutionTheirs:
++		c.Resolution = c.TheirsValue
++	case ResolutionCustom:
++		c.Resolution = customValue
++	}
++}
++
++// MergeOptions controls the behavior of Merge3Way.
++type MergeOptions struct {
++	DefaultResolution Resolution
++	AutoResolve       bool
++}
++
++// DefaultMergeOptions returns the default merge options.
++func DefaultMergeOptions() MergeOptions {
++	return MergeOptions{DefaultResolution: ResolutionOurs, AutoResolve: false}
++}
++
++func elementAt(doc *Document, path string) *Element {
++	if doc == nil {
++		return nil
++	}
++	return findElementByPath(doc, path)
++}
++
++func textAt(doc *Document, path string) interface{} {
++	el := elementAt(doc, path)
++	if el == nil {
++		return nil
++	}
++	return el.Text()
++}
++
++func attrAt(doc *Document, path, attr string) interface{} {
++	el := elementAt(doc, path)
++	if el == nil {
++		return nil
++	}
++	if a := el.SelectAttr(attr); a != nil {
++		return a.Value
++	}
++	return nil
++}
++
++func elementTag(doc *Document) string {
++	if doc == nil {
++		return ""
++	}
++	if root := doc.Root(); root != nil {
++		return root.Tag
++	}
++	return ""
++}
++
++func isUnderOrSame(path, parent string) bool {
++	return path == parent || strings.HasPrefix(path, parent+"/")
++}
++
++func valuesEqual(a, b interface{}) bool {
++	if a == nil && b == nil {
++		return true
++	}
++	if a == nil || b == nil {
++		return false
++	}
++	switch av := a.(type) {
++	case *Element:
++		bv, ok := b.(*Element)
++		return ok && ElementsDeepEqual(av, bv)
++	case string:
++		bv, ok := b.(string)
++		return ok && av == bv
++	}
++	return fmt.Sprintf("%v", a) == fmt.Sprintf("%v", b)
++}
++
++func sameChange(o, t DiffOperation) bool {
++	if o.Type != t.Type || o.Path != t.Path || o.AttrName != t.AttrName {
++		return false
++	}
++	return valuesEqual(o.NewValue, t.NewValue) && valuesEqual(o.OldValue, t.OldValue)
++}
++
++func isModifyDelete(o, t DiffOperation) bool {
++	for _, pair := range []struct{ m, r DiffOperation }{{o, t}, {t, o}} {
++		if pair.r.Type != OpRemove {
++			continue
++		}
++		if pair.m.Type != OpUpdateText && pair.m.Type != OpUpdateAttr {
++			continue
++		}
++		if pair.m.Path == pair.r.Path {
++			return true
++		}
++	}
++	return false
++}
++
++func isStructural(o, t DiffOperation) bool {
++	for _, pair := range []struct{ rem, other DiffOperation }{{o, t}, {t, o}} {
++		if pair.rem.Type != OpRemove {
++			continue
++		}
++		if pair.other.Type != OpAdd && pair.other.Type != OpRemove {
++			continue
++		}
++		if isUnderOrSame(pair.other.Path, pair.rem.Path) {
++			return true
++		}
++	}
++	return false
++}
++
++const conflictNone ConflictType = -1
++
++func conflictKind(o, t DiffOperation) ConflictType {
++	if o.Path == "" || t.Path == "" {
++		return conflictNone
++	}
++	if o.Path == t.Path && o.Type == t.Type &&
++		o.Type != OpRemove && o.Type != OpAdd {
++		if o.Type == OpUpdateAttr && o.AttrName != t.AttrName {
++			return conflictNone
++		}
++		if !sameChange(o, t) {
++			return ConflictBothModified
++		}
++		return conflictNone
++	}
++	if isModifyDelete(o, t) {
++		return ConflictModifyDelete
++	}
++	if isStructural(o, t) {
++		return ConflictStructural
++	}
++	return conflictNone
++}
++
++func makeConflict(o, t DiffOperation, base, ours, theirs *Document) MergeConflict {
++	c := MergeConflict{}
++	path := o.Path
++	if t.Type == OpRemove {
++		path = t.Path
++	}
++	if o.Type == OpRemove {
++		path = o.Path
++	}
++	c.Path = path
++	if o.Type == OpUpdateText || t.Type == OpUpdateText {
++		c.BaseValue = textAt(base, path)
++		c.OursValue = textAt(ours, path)
++		c.TheirsValue = textAt(theirs, path)
++	} else if o.Type == OpUpdateAttr || t.Type == OpUpdateAttr {
++		attr := o.AttrName
++		if attr == "" {
++			attr = t.AttrName
++		}
++		c.BaseValue = attrAt(base, path, attr)
++		c.OursValue = attrAt(ours, path, attr)
++		c.TheirsValue = attrAt(theirs, path, attr)
++	} else {
++		c.BaseValue = elementAt(base, path)
++		c.OursValue = elementAt(ours, path)
++		c.TheirsValue = elementAt(theirs, path)
++	}
++	return c
++}
++
++// applyOp applies a single diff operation to a document in place.
++func applyOp(doc *Document, op DiffOperation) {
++	switch op.Type {
++	case OpAdd:
++		target := findElementByPath(doc, op.Path)
++		if target == nil {
++			return
++		}
++		if elem, ok := op.NewValue.(*Element); ok && elem != nil {
++			target.AddChild(elem.Copy())
++		}
++	case OpRemove:
++		target := findElementByPath(doc, op.Path)
++		if target == nil {
++			return
++		}
++		if parent := target.Parent(); parent != nil {
++			parent.RemoveChild(target)
++		}
++	case OpReplace:
++		target := findElementByPath(doc, op.Path)
++		if target == nil {
++			return
++		}
++		parent := target.Parent()
++		if parent == nil {
++			return
++		}
++		idx := target.Index()
++		parent.RemoveChild(target)
++		if elem, ok := op.NewValue.(*Element); ok && elem != nil {
++			parent.InsertChildAt(idx, elem.Copy())
++		}
++	case OpMove:
++		target := findElementByPath(doc, op.OldPath)
++		if target == nil {
++			return
++		}
++		parent := target.Parent()
++		if parent == nil {
++			return
++		}
++		idx := target.Index()
++		parent.RemoveChild(target)
++		dest := findElementByPath(doc, parentOfPath(op.NewPath))
++		if dest != nil {
++			dest.InsertChildAt(idx, target)
++		}
++	case OpUpdateAttr:
++		target := findElementByPath(doc, op.Path)
++		if target == nil {
++			return
++		}
++		if op.NewValue == nil {
++			target.RemoveAttr(op.AttrName)
++		} else {
++			target.CreateAttr(op.AttrName, valueString(op.NewValue))
++		}
++	case OpUpdateText:
++		target := findElementByPath(doc, op.Path)
++		if target == nil {
++			return
++		}
++		target.SetText(valueString(op.NewValue))
++	}
++}
++
++// Merge3Way merges the changes made by ours and theirs (relative to base)
++// into a single document. It returns the merged document and any conflicts
++// detected. It returns an error if any document is nil.
++func Merge3Way(base, ours, theirs *Document, opts MergeOptions) (*Document, []MergeConflict, error) {
++	if base == nil || ours == nil || theirs == nil {
++		return nil, nil, errNilDocument
++	}
++	oursOps, err := Diff(base, ours, DefaultDiffOptions())
++	if err != nil {
++		return nil, nil, err
++	}
++	theirsOps, err := Diff(base, theirs, DefaultDiffOptions())
++	if err != nil {
++		return nil, nil, err
++	}
++
++	type pendingConflict struct {
++		oursOp   DiffOperation
++		theirsOp DiffOperation
++		c        MergeConflict
++	}
++	var pending []pendingConflict
++	conflictedOurs := make(map[int]bool)
++	conflictedTheirs := make(map[int]bool)
++
++	for i, o := range oursOps {
++		for j, t := range theirsOps {
++			k := conflictKind(o, t)
++			if k == conflictNone {
++				continue
++			}
++			c := makeConflict(o, t, base, ours, theirs)
++			c.Type = k
++			pending = append(pending, pendingConflict{o, t, c})
++			conflictedOurs[i] = true
++			conflictedTheirs[j] = true
++		}
++	}
++
++	merged := base.Copy()
++	// Apply ours ops (unconflicted ones).
++	for i, op := range oursOps {
++		if conflictedOurs[i] {
++			continue
++		}
++		applyOp(merged, op)
++	}
++	// Apply theirs ops (unconflicted and not common changes).
++	for j, op := range theirsOps {
++		if conflictedTheirs[j] {
++			continue
++		}
++		if isCommonChange(op, oursOps) {
++			continue
++		}
++		applyOp(merged, op)
++	}
++
++	conflicts := make([]MergeConflict, 0, len(pending))
++	for _, pc := range pending {
++		c := pc.c
++		if opts.AutoResolve {
++			c.Resolve(opts.DefaultResolution, nil)
++			// Apply the winning side's change to the merged document.
++			if opts.DefaultResolution == ResolutionOurs {
++				applyOp(merged, pc.oursOp)
++			} else if opts.DefaultResolution == ResolutionTheirs {
++				applyOp(merged, pc.theirsOp)
++			}
++		}
++		conflicts = append(conflicts, c)
++	}
++
++	merged.Metadata = map[string]string{
++		"merge.base":   elementTag(base),
++		"merge.ours":   elementTag(ours),
++		"merge.theirs": elementTag(theirs),
++	}
++	return merged, conflicts, nil
++}
++
++func isCommonChange(theirsOp DiffOperation, oursOps []DiffOperation) bool {
++	for _, o := range oursOps {
++		if sameChange(o, theirsOp) {
++			return true
++		}
++	}
++	return false
++}
++
++// ---------------------------------------------------------------------------
++// Document convenience methods
++// ---------------------------------------------------------------------------
++
++// Diff returns the list of operations transforming the receiver document into
++// the provided document.
++func (d *Document) Diff(other *Document, opts DiffOptions) ([]DiffOperation, error) {
++	return Diff(d, other, opts)
++}
++
++// Patch applies the given patch document to the receiver document.
++func (d *Document) Patch(patch *Document) error {
++	return ApplyPatch(d, patch)
++}
++
++// Merge3Way merges the changes made by ours and theirs relative to the
++// receiver document.
++func (d *Document) Merge3Way(ours, theirs *Document, opts MergeOptions) (*Document, []MergeConflict, error) {
++	return Merge3Way(d, ours, theirs, opts)
++}
+diff --git a/etree.go b/etree.go
+index bfe1f06..68721e3 100644
+--- a/etree.go
++++ b/etree.go
+@@ -228,6 +228,7 @@ type Document struct {
+ 	Element
+ 	ReadSettings  ReadSettings
+ 	WriteSettings WriteSettings
++	Metadata      map[string]string
+ }
+ 
+ // An Element represents an XML element, its attributes, and its child tokens.
+@@ -307,10 +308,18 @@ func NewDocumentWithRoot(e *Element) *Document {
+ 
+ // Copy returns a recursive, deep copy of the document.
+ func (d *Document) Copy() *Document {
++	var meta map[string]string
++	if d.Metadata != nil {
++		meta = make(map[string]string, len(d.Metadata))
++		for k, v := range d.Metadata {
++			meta[k] = v
++		}
++	}
+ 	return &Document{
+ 		Element:       *(d.Element.dup(nil).(*Element)),
+ 		ReadSettings:  d.ReadSettings.dup(),
+ 		WriteSettings: d.WriteSettings.dup(),
++		Metadata:      meta,
+ 	}
+ }
+ 

@@ -1,0 +1,1796 @@
+diff --git a/README.md b/README.md
+index 1a610ef..4970490 100644
+--- a/README.md
++++ b/README.md
+@@ -292,6 +292,7 @@ headers = ["Authorization: Bearer token"]
+ - `webhook_url`, `webhook_headers`: Default webhook settings
+ - `only`, `skip`: Target filtering arrays
+ - `regions`: AWS regions for remote executors
++- `alert_policy`: Policy-based alerting defaults (see below)
+ 
+ **Target settings** (can override global):
+ 
+@@ -301,6 +302,37 @@ headers = ["Authorization: Bearer token"]
+ - `skip_ssl`, `follow_redirects`, `accept_redirects`: Connection options
+ - `webhook_url`, `webhook_headers`: Per-target notifications
+ - `regions`: Target-specific AWS regions
++- `alert_policy`: Per-target alerting policy overrides
++
++### Policy-Based Alerting
++
++Each target supports an `alert_policy` section. `global.alert_policy` is inherited
++by targets unless overridden (field-by-field). Events emitted by the policy
++tracker:
++
++- `target_down`: emitted after `consecutive_failures` consecutive failed checks (default 1)
++- `target_recovered`: emitted after `consecutive_recoveries` consecutive successful checks (default 1)
++- `target_degraded`: emitted when an up target exceeds `latency_threshold_ms` for `latency_breach_count` consecutive checks
++- `target_healthy`: emitted when a degraded target returns below the latency threshold
++- `ssl_expiring`: emitted once when an HTTPS certificate lifetime is `<= ssl_expiry_threshold_days`
++
++State values serialize as `healthy`, `degraded`, `down`.
++
++Policies:
++
++| Field | Default | Notes |
++|-------|---------|-------|
++| `consecutive_failures` | `1` | consecutive failed checks before `target_down` |
++| `consecutive_recoveries` | `1` | consecutive successful checks before `target_recovered` |
++| `cooldown_seconds` | `0` | suppresses non-recovery notifications for the target during the window |
++| `latency_threshold_ms` | `0` | latency alerting disabled unless `> 0` |
++| `latency_breach_count` | `1` (when latency alerting enabled) | consecutive breaches before `target_degraded` |
++| `ssl_expiry_threshold_days` | `0` | SSL expiry alerting disabled unless `> 0` |
++
++`cooldown_seconds` suppresses non-recovery notifications (`target_down`,
++`target_degraded`, `ssl_expiring`) for the same target during the window, even if
++the event type differs. Recovery and healthy events are never suppressed.
++Suppression affects delivery, not evaluation.
+ 
+ ## Multi-Region Monitoring
+ 
+diff --git a/alerts/alerts.go b/alerts/alerts.go
+new file mode 100644
+index 0000000..cf45ca5
+--- /dev/null
++++ b/alerts/alerts.go
+@@ -0,0 +1,200 @@
++package alerts
++
++import (
++	"fmt"
++	"time"
++)
++
++// Event constants serialized on decisions and webhook payloads.
++const (
++	EventNone            = ""
++	EventTargetDown      = "target_down"
++	EventTargetRecovered = "target_recovered"
++	EventTargetDegraded  = "target_degraded"
++	EventTargetHealthy   = "target_healthy"
++	EventSSLExpiring     = "ssl_expiring"
++)
++
++// State constants serialized on decisions and webhook payloads.
++const (
++	StateHealthy  = "healthy"
++	StateDegraded = "degraded"
++	StateDown     = "down"
++)
++
++// Policy defines the alerting behavior for a single target.
++//
++// Zero-valued fields are normalized by NewTracker:
++//   - ConsecutiveFailures defaults to 1
++//   - ConsecutiveRecoveries defaults to 1
++//   - Latency alerting is disabled unless LatencyThreshold > 0
++//   - if latency alerting is enabled and LatencyBreachCount <= 0, it is treated as 1
++//   - SSL expiry alerting is disabled unless SSLExpiryThresholdDays > 0
++type Policy struct {
++	ConsecutiveFailures    int
++	ConsecutiveRecoveries  int
++	Cooldown               time.Duration
++	LatencyThreshold       time.Duration
++	LatencyBreachCount     int
++	SSLExpiryThresholdDays int
++}
++
++// Check is a single target check result consumed by the tracker.
++type Check struct {
++	IsUp             bool
++	ResponseTime     time.Duration
++	SSLDaysRemaining int
++}
++
++// Decision is the outcome of evaluating a single check.
++//
++// Event is empty when nothing happened (EventNone). State/PreviousState always
++// reflect tracker state, even when Event is EventNone or Suppressed is true.
++type Decision struct {
++	Event                 string
++	State                 string
++	PreviousState         string
++	Reason                string
++	ConsecutiveFailures   int
++	ConsecutiveRecoveries int
++	LatencyBreaches       int
++	SSLDaysRemaining      int
++	Suppressed            bool
++}
++
++// Tracker evaluates checks against a Policy and emits alert decisions.
++type Tracker struct {
++	policy                Policy
++	state                 string
++	consecutiveFailures   int
++	consecutiveRecoveries int
++	latencyBreaches       int
++	sslAlerted            bool
++	lastNonRecoveryEvent  time.Time
++}
++
++// NewTracker creates a Tracker for the given policy.
++func NewTracker(policy Policy) *Tracker {
++	if policy.ConsecutiveFailures < 1 {
++		policy.ConsecutiveFailures = 1
++	}
++	if policy.ConsecutiveRecoveries < 1 {
++		policy.ConsecutiveRecoveries = 1
++	}
++	if policy.LatencyThreshold > 0 && policy.LatencyBreachCount < 1 {
++		policy.LatencyBreachCount = 1
++	}
++
++	return &Tracker{
++		policy: policy,
++		state:  StateHealthy,
++	}
++}
++
++// Evaluate processes a single check and returns the resulting decision.
++func (t *Tracker) Evaluate(check Check, now time.Time) Decision {
++	previousState := t.state
++
++	var event string
++	var reason string
++
++	// Update counters.
++	if check.IsUp {
++		t.consecutiveFailures = 0
++		t.consecutiveRecoveries++
++	} else {
++		t.consecutiveFailures++
++		t.consecutiveRecoveries = 0
++		t.latencyBreaches = 0
++	}
++
++	// Latency breach counting (only while up and recovered). While the target
++	// is down, breaches stay reset; counting restarts once the target is up
++	// again (i.e. on the recovery check).
++	recoveredThisCheck := check.IsUp && previousState == StateDown && t.consecutiveRecoveries >= t.policy.ConsecutiveRecoveries
++	counting := check.IsUp && (previousState != StateDown || recoveredThisCheck)
++
++	breach := false
++	if counting && t.policy.LatencyThreshold > 0 && check.ResponseTime > t.policy.LatencyThreshold {
++		t.latencyBreaches++
++		breach = true
++	} else {
++		t.latencyBreaches = 0
++	}
++
++	// State machine.
++	if !check.IsUp {
++		if t.consecutiveFailures >= t.policy.ConsecutiveFailures {
++			if previousState != StateDown {
++				event = EventTargetDown
++				reason = fmt.Sprintf("target down: %d consecutive failed checks", t.consecutiveFailures)
++			}
++			t.state = StateDown
++		} else {
++			// Not yet at the configured threshold: stay healthy.
++			t.state = StateHealthy
++		}
++	} else if previousState == StateDown {
++		if t.consecutiveRecoveries >= t.policy.ConsecutiveRecoveries {
++			event = EventTargetRecovered
++			reason = fmt.Sprintf("target recovered: %d consecutive successful checks", t.consecutiveRecoveries)
++			t.state = StateHealthy
++		} else {
++			t.state = StateDown
++		}
++	} else if previousState == StateDegraded {
++		if breach {
++			event = EventTargetDegraded
++			reason = fmt.Sprintf("latency breach: %d consecutive checks over %dms threshold", t.latencyBreaches, t.policy.LatencyThreshold.Milliseconds())
++			t.state = StateDegraded
++		} else {
++			event = EventTargetHealthy
++			reason = fmt.Sprintf("latency back below %dms threshold", t.policy.LatencyThreshold.Milliseconds())
++			t.state = StateHealthy
++		}
++	} else { // healthy
++		if breach && t.latencyBreaches >= t.policy.LatencyBreachCount {
++			event = EventTargetDegraded
++			reason = fmt.Sprintf("latency breach: %d consecutive checks over %dms threshold", t.latencyBreaches, t.policy.LatencyThreshold.Milliseconds())
++			t.state = StateDegraded
++		} else {
++			t.state = StateHealthy
++		}
++	}
++
++	// SSL expiry (independent of state). Disabled unless the threshold is
++	// positive. Negative values mean "not applicable" and never trigger.
++	if t.policy.SSLExpiryThresholdDays > 0 && check.SSLDaysRemaining >= 0 {
++		if check.SSLDaysRemaining > t.policy.SSLExpiryThresholdDays {
++			// Above threshold: re-arm for the next episode.
++			t.sslAlerted = false
++		} else if !t.sslAlerted && event == EventNone {
++			event = EventSSLExpiring
++			reason = fmt.Sprintf("SSL certificate expires in %d days", check.SSLDaysRemaining)
++			t.sslAlerted = true
++		}
++	}
++
++	// Cooldown suppression (non-recovery events only). Recovery and healthy
++	// events are never suppressed and never set the cooldown reference time.
++	suppressed := false
++	if event != EventNone && event != EventTargetRecovered && event != EventTargetHealthy && t.policy.Cooldown > 0 {
++		if !t.lastNonRecoveryEvent.IsZero() && now.Sub(t.lastNonRecoveryEvent) < t.policy.Cooldown {
++			suppressed = true
++		} else {
++			t.lastNonRecoveryEvent = now
++		}
++	}
++
++	return Decision{
++		Event:                 event,
++		State:                 t.state,
++		PreviousState:         previousState,
++		Reason:                reason,
++		ConsecutiveFailures:   t.consecutiveFailures,
++		ConsecutiveRecoveries: t.consecutiveRecoveries,
++		LatencyBreaches:       t.latencyBreaches,
++		SSLDaysRemaining:      check.SSLDaysRemaining,
++		Suppressed:            suppressed,
++	}
++}
+diff --git a/alerts/alerts_test.go b/alerts/alerts_test.go
+new file mode 100644
+index 0000000..c08b90b
+--- /dev/null
++++ b/alerts/alerts_test.go
+@@ -0,0 +1,395 @@
++package alerts
++
++import (
++	"testing"
++	"time"
++)
++
++func testPolicy() Policy {
++	return Policy{
++		ConsecutiveFailures:    1,
++		ConsecutiveRecoveries:  1,
++		Cooldown:               0,
++		LatencyThreshold:       0,
++		LatencyBreachCount:     0,
++		SSLExpiryThresholdDays: 0,
++	}
++}
++
++func TestTrackerTargetDown(t *testing.T) {
++	tracker := NewTracker(testPolicy())
++	now := time.Now()
++
++	d := tracker.Evaluate(Check{IsUp: false}, now)
++	if d.Event != EventTargetDown {
++		t.Fatalf("expected target_down, got %s", d.Event)
++	}
++	if d.State != StateDown {
++		t.Errorf("expected state down, got %s", d.State)
++	}
++	if d.Reason == "" {
++		t.Error("expected reason to be populated")
++	}
++
++	// While down, no further target_down events
++	d = tracker.Evaluate(Check{IsUp: false}, now.Add(time.Second))
++	if d.Event != EventNone {
++		t.Errorf("expected no event while down, got %s", d.Event)
++	}
++	if d.State != StateDown {
++		t.Errorf("expected state down, got %s", d.State)
++	}
++	if d.ConsecutiveFailures != 2 {
++		t.Errorf("expected 2 consecutive failures, got %d", d.ConsecutiveFailures)
++	}
++}
++
++func TestTrackerConsecutiveFailuresThreshold(t *testing.T) {
++	policy := testPolicy()
++	policy.ConsecutiveFailures = 3
++	tracker := NewTracker(policy)
++	now := time.Now()
++
++	d := tracker.Evaluate(Check{IsUp: false}, now)
++	if d.Event != EventNone {
++		t.Fatalf("expected no event before threshold, got %s", d.Event)
++	}
++	if d.State != StateHealthy {
++		t.Errorf("expected healthy before threshold, got %s", d.State)
++	}
++
++	d = tracker.Evaluate(Check{IsUp: false}, now.Add(time.Second))
++	if d.Event != EventNone {
++		t.Fatalf("expected no event before threshold, got %s", d.Event)
++	}
++
++	d = tracker.Evaluate(Check{IsUp: false}, now.Add(2*time.Second))
++	if d.Event != EventTargetDown {
++		t.Fatalf("expected target_down at threshold, got %s", d.Event)
++	}
++	if d.State != StateDown {
++		t.Errorf("expected down, got %s", d.State)
++	}
++}
++
++func TestTrackerRecovered(t *testing.T) {
++	policy := testPolicy()
++	policy.ConsecutiveRecoveries = 2
++	tracker := NewTracker(policy)
++	now := time.Now()
++
++	tracker.Evaluate(Check{IsUp: false}, now)
++	// still down
++	d := tracker.Evaluate(Check{IsUp: true}, now.Add(time.Second))
++	if d.Event != EventNone {
++		t.Fatalf("expected no event before recoveries threshold, got %s", d.Event)
++	}
++	if d.State != StateDown {
++		t.Errorf("expected down, got %s", d.State)
++	}
++
++	d = tracker.Evaluate(Check{IsUp: true}, now.Add(2*time.Second))
++	if d.Event != EventTargetRecovered {
++		t.Fatalf("expected target_recovered, got %s", d.Event)
++	}
++	if d.State != StateHealthy {
++		t.Errorf("expected healthy, got %s", d.State)
++	}
++	if d.ConsecutiveRecoveries != 2 {
++		t.Errorf("expected 2 consecutive recoveries, got %d", d.ConsecutiveRecoveries)
++	}
++}
++
++func TestTrackerDegradedAndHealthy(t *testing.T) {
++	policy := testPolicy()
++	policy.LatencyThreshold = 100 * time.Millisecond
++	policy.LatencyBreachCount = 2
++	tracker := NewTracker(policy)
++	now := time.Now()
++
++	// healthy, slow but below count
++	d := tracker.Evaluate(Check{IsUp: true, ResponseTime: 200 * time.Millisecond}, now)
++	if d.Event != EventNone {
++		t.Fatalf("expected no event below breach count, got %s", d.Event)
++	}
++	if d.State != StateHealthy {
++		t.Errorf("expected healthy, got %s", d.State)
++	}
++	if d.LatencyBreaches != 1 {
++		t.Errorf("expected 1 latency breach, got %d", d.LatencyBreaches)
++	}
++
++	// breach count reached -> degraded
++	d = tracker.Evaluate(Check{IsUp: true, ResponseTime: 200 * time.Millisecond}, now.Add(time.Second))
++	if d.Event != EventTargetDegraded {
++		t.Fatalf("expected target_degraded, got %s", d.Event)
++	}
++	if d.State != StateDegraded {
++		t.Errorf("expected degraded, got %s", d.State)
++	}
++
++	// while degraded, every slow check emits target_degraded
++	d = tracker.Evaluate(Check{IsUp: true, ResponseTime: 200 * time.Millisecond}, now.Add(2*time.Second))
++	if d.Event != EventTargetDegraded {
++		t.Fatalf("expected target_degraded while degraded, got %s", d.Event)
++	}
++
++	// returns below threshold -> healthy
++	d = tracker.Evaluate(Check{IsUp: true, ResponseTime: 50 * time.Millisecond}, now.Add(3*time.Second))
++	if d.Event != EventTargetHealthy {
++		t.Fatalf("expected target_healthy, got %s", d.Event)
++	}
++	if d.State != StateHealthy {
++		t.Errorf("expected healthy, got %s", d.State)
++	}
++	if d.LatencyBreaches != 0 {
++		t.Errorf("expected 0 latency breaches, got %d", d.LatencyBreaches)
++	}
++}
++
++func TestTrackerSSLExpiring(t *testing.T) {
++	policy := testPolicy()
++	policy.SSLExpiryThresholdDays = 10
++	tracker := NewTracker(policy)
++	now := time.Now()
++
++	// not applicable (negative) -> no event
++	d := tracker.Evaluate(Check{IsUp: true, SSLDaysRemaining: -1}, now)
++	if d.Event != EventNone {
++		t.Fatalf("expected no event for negative SSL days, got %s", d.Event)
++	}
++
++	// above threshold -> no event
++	d = tracker.Evaluate(Check{IsUp: true, SSLDaysRemaining: 30}, now.Add(time.Second))
++	if d.Event != EventNone {
++		t.Fatalf("expected no event above threshold, got %s", d.Event)
++	}
++
++	// at threshold -> ssl_expiring
++	d = tracker.Evaluate(Check{IsUp: true, SSLDaysRemaining: 10}, now.Add(2*time.Second))
++	if d.Event != EventSSLExpiring {
++		t.Fatalf("expected ssl_expiring, got %s", d.Event)
++	}
++	if d.State != StateHealthy {
++		t.Errorf("ssl_expiring must not change state, got %s", d.State)
++	}
++	if d.SSLDaysRemaining != 10 {
++		t.Errorf("expected 10 days remaining, got %d", d.SSLDaysRemaining)
++	}
++
++	// still inside episode -> no event
++	d = tracker.Evaluate(Check{IsUp: true, SSLDaysRemaining: 5}, now.Add(3*time.Second))
++	if d.Event != EventNone {
++		t.Fatalf("expected no event while inside episode, got %s", d.Event)
++	}
++
++	// above threshold again -> re-arm
++	d = tracker.Evaluate(Check{IsUp: true, SSLDaysRemaining: 20}, now.Add(4*time.Second))
++	if d.Event != EventNone {
++		t.Fatalf("expected no event above threshold, got %s", d.Event)
++	}
++
++	// re-enters threshold -> ssl_expiring again
++	d = tracker.Evaluate(Check{IsUp: true, SSLDaysRemaining: 3}, now.Add(5*time.Second))
++	if d.Event != EventSSLExpiring {
++		t.Fatalf("expected ssl_expiring on re-entry, got %s", d.Event)
++	}
++}
++
++func TestTrackerCooldown(t *testing.T) {
++	policy := testPolicy()
++	policy.ConsecutiveFailures = 1
++	policy.Cooldown = 60 * time.Second
++	tracker := NewTracker(policy)
++	now := time.Now()
++
++	// first event is not suppressed
++	d := tracker.Evaluate(Check{IsUp: false}, now)
++	if d.Event != EventTargetDown {
++		t.Fatalf("expected target_down, got %s", d.Event)
++	}
++	if d.Suppressed {
++		t.Error("expected first event not suppressed")
++	}
++
++	// tracker is down; now trigger a latency breach after recovery... instead test cooldown via ssl
++	// recover first
++	d = tracker.Evaluate(Check{IsUp: true}, now.Add(time.Second))
++	if d.Event != EventTargetRecovered {
++		t.Fatalf("expected target_recovered, got %s", d.Event)
++	}
++	if d.Suppressed {
++		t.Error("recovered events are never suppressed")
++	}
++
++	// cooldown window: ssl_expiring within window -> suppressed
++	tracker2 := NewTracker(Policy{
++		ConsecutiveFailures:    1,
++		ConsecutiveRecoveries:  1,
++		Cooldown:               60 * time.Second,
++		SSLExpiryThresholdDays: 10,
++	})
++	d = tracker2.Evaluate(Check{IsUp: true, SSLDaysRemaining: 5}, now)
++	if d.Event != EventSSLExpiring {
++		t.Fatalf("expected ssl_expiring, got %s", d.Event)
++	}
++	if d.Suppressed {
++		t.Error("expected first ssl_expiring not suppressed")
++	}
++
++	// second non-recovery event within window -> suppressed (same type)
++	d = tracker2.Evaluate(Check{IsUp: true, SSLDaysRemaining: 4}, now.Add(time.Second))
++	// still in episode, no event expected
++	if d.Event != EventNone {
++		t.Fatalf("expected no event inside episode, got %s", d.Event)
++	}
++
++	// different event type within window -> suppressed
++	d = tracker2.Evaluate(Check{IsUp: false}, now.Add(2*time.Second))
++	if d.Event != EventTargetDown {
++		t.Fatalf("expected target_down, got %s", d.Event)
++	}
++	if !d.Suppressed {
++		t.Error("expected target_down to be suppressed within cooldown window")
++	}
++
++	// after cooldown window passes -> not suppressed
++	d = tracker2.Evaluate(Check{IsUp: false}, now.Add(120*time.Second))
++	if d.Event != EventNone {
++		t.Fatalf("expected no event while down, got %s", d.Event)
++	}
++}
++
++func TestTrackerLatencyBreachResetOnFailure(t *testing.T) {
++	policy := testPolicy()
++	policy.LatencyThreshold = 100 * time.Millisecond
++	policy.LatencyBreachCount = 2
++	tracker := NewTracker(policy)
++	now := time.Now()
++
++	// one breach
++	d := tracker.Evaluate(Check{IsUp: true, ResponseTime: 200 * time.Millisecond}, now)
++	if d.LatencyBreaches != 1 {
++		t.Fatalf("expected 1 breach, got %d", d.LatencyBreaches)
++	}
++
++	// failed check resets breaches
++	d = tracker.Evaluate(Check{IsUp: false}, now.Add(time.Second))
++	if d.LatencyBreaches != 0 {
++		t.Fatalf("expected 0 breaches after failed check, got %d", d.LatencyBreaches)
++	}
++	if d.State != StateDown {
++		t.Errorf("expected down, got %s", d.State)
++	}
++}
++
++func TestTrackerDefaults(t *testing.T) {
++	tracker := NewTracker(Policy{})
++	if tracker.policy.ConsecutiveFailures != 1 {
++		t.Errorf("expected consecutive failures default 1, got %d", tracker.policy.ConsecutiveFailures)
++	}
++	if tracker.policy.ConsecutiveRecoveries != 1 {
++		t.Errorf("expected consecutive recoveries default 1, got %d", tracker.policy.ConsecutiveRecoveries)
++	}
++
++	tracker = NewTracker(Policy{LatencyThreshold: 100 * time.Millisecond, LatencyBreachCount: 0})
++	if tracker.policy.LatencyBreachCount != 1 {
++		t.Errorf("expected breach count default 1, got %d", tracker.policy.LatencyBreachCount)
++	}
++
++	// latency disabled when threshold is 0
++	tracker = NewTracker(Policy{LatencyThreshold: 0, LatencyBreachCount: 1})
++	d := tracker.Evaluate(Check{IsUp: true, ResponseTime: 500 * time.Millisecond}, time.Now())
++	if d.Event != EventNone {
++		t.Errorf("expected no latency event when disabled, got %s", d.Event)
++	}
++	if d.LatencyBreaches != 0 {
++		t.Errorf("expected 0 breaches when latency disabled, got %d", d.LatencyBreaches)
++	}
++}
++
++func TestTrackerSnapshotFields(t *testing.T) {
++	policy := testPolicy()
++	tracker := NewTracker(policy)
++	now := time.Now()
++
++	d := tracker.Evaluate(Check{IsUp: true, SSLDaysRemaining: 42}, now)
++	if d.PreviousState != StateHealthy {
++		t.Errorf("expected previous state healthy, got %s", d.PreviousState)
++	}
++	if d.State != StateHealthy {
++		t.Errorf("expected state healthy, got %s", d.State)
++	}
++	if d.ConsecutiveFailures != 0 {
++		t.Errorf("expected 0 consecutive failures, got %d", d.ConsecutiveFailures)
++	}
++	if d.ConsecutiveRecoveries != 1 {
++		t.Errorf("expected 1 consecutive recoveries, got %d", d.ConsecutiveRecoveries)
++	}
++	if d.SSLDaysRemaining != 42 {
++		t.Errorf("expected 42 ssl days, got %d", d.SSLDaysRemaining)
++	}
++	if d.Event != EventNone {
++		t.Errorf("expected no event, got %s", d.Event)
++	}
++}
++
++func TestTrackerBreachesStayResetWhileDown(t *testing.T) {
++	policy := testPolicy()
++	policy.ConsecutiveRecoveries = 2
++	policy.LatencyThreshold = 100 * time.Millisecond
++	policy.LatencyBreachCount = 1
++	tracker := NewTracker(policy)
++	now := time.Now()
++
++	// go down
++	tracker.Evaluate(Check{IsUp: false}, now)
++	if tracker.state != StateDown {
++		t.Fatalf("expected down, got %s", tracker.state)
++	}
++
++	// recovering check (not yet recovered): breaches stay reset
++	d := tracker.Evaluate(Check{IsUp: true, ResponseTime: 200 * time.Millisecond}, now.Add(time.Second))
++	if d.State != StateDown {
++		t.Fatalf("expected down while recovering, got %s", d.State)
++	}
++	if d.LatencyBreaches != 0 {
++		t.Errorf("expected breaches reset while down, got %d", d.LatencyBreaches)
++	}
++
++	// recovery check: breaches restart (target is up again)
++	d = tracker.Evaluate(Check{IsUp: true, ResponseTime: 200 * time.Millisecond}, now.Add(2*time.Second))
++	if d.Event != EventTargetRecovered {
++		t.Fatalf("expected target_recovered, got %s", d.Event)
++	}
++	if d.LatencyBreaches != 1 {
++		t.Errorf("expected breaches restarted at 1, got %d", d.LatencyBreaches)
++	}
++}
++
++func TestTrackerBreachesRestartAfterRecovery(t *testing.T) {
++	policy := testPolicy()
++	policy.LatencyThreshold = 100 * time.Millisecond
++	policy.LatencyBreachCount = 2
++	tracker := NewTracker(policy)
++	now := time.Now()
++
++	// fail, then recover
++	tracker.Evaluate(Check{IsUp: false}, now)
++	tracker.Evaluate(Check{IsUp: true}, now.Add(time.Second))
++
++	// one slow check after recovery: breaches = 1
++	d := tracker.Evaluate(Check{IsUp: true, ResponseTime: 200 * time.Millisecond}, now.Add(2*time.Second))
++	if d.LatencyBreaches != 1 {
++		t.Fatalf("expected 1 breach after recovery, got %d", d.LatencyBreaches)
++	}
++	if d.Event != EventNone {
++		t.Fatalf("expected no event below breach count, got %s", d.Event)
++	}
++
++	// second slow check: degraded
++	d = tracker.Evaluate(Check{IsUp: true, ResponseTime: 200 * time.Millisecond}, now.Add(3*time.Second))
++	if d.Event != EventTargetDegraded {
++		t.Fatalf("expected target_degraded, got %s", d.Event)
++	}
++}
+diff --git a/config/config.go b/config/config.go
+index 9235ff8..867c26b 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -12,41 +12,52 @@ const (
+ 	_defaultMethod          = "GET"
+ )
+ 
++type AlertPolicy struct {
++	ConsecutiveFailures    int `mapstructure:"consecutive_failures"`
++	ConsecutiveRecoveries  int `mapstructure:"consecutive_recoveries"`
++	CooldownSeconds        int `mapstructure:"cooldown_seconds"`
++	LatencyThresholdMs     int `mapstructure:"latency_threshold_ms"`
++	LatencyBreachCount     int `mapstructure:"latency_breach_count"`
++	SSLExpiryThresholdDays int `mapstructure:"ssl_expiry_threshold_days"`
++}
++
+ type Target struct {
+-	URL             string   `mapstructure:"url"`
+-	Name            string   `mapstructure:"name"`
+-	RefreshInterval int      `mapstructure:"refresh_interval"`
+-	Timeout         int      `mapstructure:"timeout"`
+-	ShouldFail      bool     `mapstructure:"should_fail"`
+-	FollowRedirects bool     `mapstructure:"follow_redirects"`
+-	AcceptRedirects bool     `mapstructure:"accept_redirects"`
+-	SkipSSL         bool     `mapstructure:"skip_ssl"`
+-	AssertText      string   `mapstructure:"assert_text"`
+-	ReceiveAlert    bool     `mapstructure:"receive_alert"`
+-	Headers         []string `mapstructure:"headers"`
+-	Method          string   `mapstructure:"method"`
+-	Body            string   `mapstructure:"body"`
+-	WebhookURL      string   `mapstructure:"webhook_url"`
+-	WebhookHeaders  []string `mapstructure:"webhook_headers"`
+-	Regions         []string `mapstructure:"regions"`
++	URL             string      `mapstructure:"url"`
++	Name            string      `mapstructure:"name"`
++	RefreshInterval int         `mapstructure:"refresh_interval"`
++	Timeout         int         `mapstructure:"timeout"`
++	ShouldFail      bool        `mapstructure:"should_fail"`
++	FollowRedirects bool        `mapstructure:"follow_redirects"`
++	AcceptRedirects bool        `mapstructure:"accept_redirects"`
++	SkipSSL         bool        `mapstructure:"skip_ssl"`
++	AssertText      string      `mapstructure:"assert_text"`
++	ReceiveAlert    bool        `mapstructure:"receive_alert"`
++	Headers         []string    `mapstructure:"headers"`
++	Method          string      `mapstructure:"method"`
++	Body            string      `mapstructure:"body"`
++	WebhookURL      string      `mapstructure:"webhook_url"`
++	WebhookHeaders  []string    `mapstructure:"webhook_headers"`
++	Regions         []string    `mapstructure:"regions"`
++	AlertPolicy     AlertPolicy `mapstructure:"alert_policy"`
+ }
+ 
+ type Global struct {
+-	RefreshInterval int      `mapstructure:"refresh_interval"`
+-	Timeout         int      `mapstructure:"timeout"`
+-	ShouldFail      bool     `mapstructure:"should_fail"`
+-	FollowRedirects bool     `mapstructure:"follow_redirects"`
+-	AcceptRedirects bool     `mapstructure:"accept_redirects"`
+-	SkipSSL         bool     `mapstructure:"skip_ssl"`
+-	ReceiveAlert    bool     `mapstructure:"receive_alert"`
+-	Count           int      `mapstructure:"count"`
+-	Simple          bool     `mapstructure:"simple"`
+-	Log             bool     `mapstructure:"log"`
+-	Only            []string `mapstructure:"only"`
+-	Skip            []string `mapstructure:"skip"`
+-	WebhookURL      string   `mapstructure:"webhook_url"`
+-	WebhookHeaders  []string `mapstructure:"webhook_headers"`
+-	Regions         []string `mapstructure:"regions"`
++	RefreshInterval int         `mapstructure:"refresh_interval"`
++	Timeout         int         `mapstructure:"timeout"`
++	ShouldFail      bool        `mapstructure:"should_fail"`
++	FollowRedirects bool        `mapstructure:"follow_redirects"`
++	AcceptRedirects bool        `mapstructure:"accept_redirects"`
++	SkipSSL         bool        `mapstructure:"skip_ssl"`
++	ReceiveAlert    bool        `mapstructure:"receive_alert"`
++	Count           int         `mapstructure:"count"`
++	Simple          bool        `mapstructure:"simple"`
++	Log             bool        `mapstructure:"log"`
++	Only            []string    `mapstructure:"only"`
++	Skip            []string    `mapstructure:"skip"`
++	WebhookURL      string      `mapstructure:"webhook_url"`
++	WebhookHeaders  []string    `mapstructure:"webhook_headers"`
++	Regions         []string    `mapstructure:"regions"`
++	AlertPolicy     AlertPolicy `mapstructure:"alert_policy"`
+ }
+ 
+ type Config struct {
+@@ -103,11 +114,47 @@ func LoadConfig(configFile string) (*Config, error) {
+ 		if len(target.Regions) == 0 && len(config.Global.Regions) > 0 {
+ 			target.Regions = config.Global.Regions
+ 		}
++		config.inheritAlertPolicy(&target.AlertPolicy)
+ 	}
+ 
+ 	return &config, nil
+ }
+ 
++func (c *Config) inheritAlertPolicy(targetPolicy *AlertPolicy) {
++	globalPolicy := c.Global.AlertPolicy
++	if targetPolicy.ConsecutiveFailures == 0 {
++		targetPolicy.ConsecutiveFailures = globalPolicy.ConsecutiveFailures
++	}
++	if targetPolicy.ConsecutiveRecoveries == 0 {
++		targetPolicy.ConsecutiveRecoveries = globalPolicy.ConsecutiveRecoveries
++	}
++	if targetPolicy.CooldownSeconds == 0 {
++		targetPolicy.CooldownSeconds = globalPolicy.CooldownSeconds
++	}
++	if targetPolicy.LatencyThresholdMs == 0 {
++		targetPolicy.LatencyThresholdMs = globalPolicy.LatencyThresholdMs
++	}
++	if targetPolicy.LatencyBreachCount == 0 {
++		targetPolicy.LatencyBreachCount = globalPolicy.LatencyBreachCount
++	}
++	if targetPolicy.SSLExpiryThresholdDays == 0 {
++		targetPolicy.SSLExpiryThresholdDays = globalPolicy.SSLExpiryThresholdDays
++	}
++	normalizeAlertPolicy(targetPolicy)
++}
++
++func normalizeAlertPolicy(policy *AlertPolicy) {
++	if policy.ConsecutiveFailures < 1 {
++		policy.ConsecutiveFailures = 1
++	}
++	if policy.ConsecutiveRecoveries < 1 {
++		policy.ConsecutiveRecoveries = 1
++	}
++	if policy.LatencyThresholdMs > 0 && policy.LatencyBreachCount < 1 {
++		policy.LatencyBreachCount = 1
++	}
++}
++
+ func (t *Target) GetRefreshInterval() time.Duration {
+ 	return time.Duration(t.RefreshInterval) * time.Second
+ }
+diff --git a/config/config_test.go b/config/config_test.go
+index afe9a05..04a815b 100644
+--- a/config/config_test.go
++++ b/config/config_test.go
+@@ -277,3 +277,176 @@ func TestContainsTarget(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestLoadConfigAlertPolicyInheritance(t *testing.T) {
++	configContent := `
++[global]
++refresh_interval = 5
++
++[global.alert_policy]
++consecutive_failures = 3
++consecutive_recoveries = 2
++cooldown_seconds = 30
++latency_threshold_ms = 500
++latency_breach_count = 2
++ssl_expiry_threshold_days = 7
++
++[[targets]]
++url = "https://example.com"
++name = "NoPolicy"
++
++[[targets]]
++url = "https://example.org"
++name = "Override"
++
++[targets.alert_policy]
++consecutive_failures = 5
++`
++
++	tmpFile, err := os.CreateTemp("", "test-config-alert-policy-*.toml")
++	if err != nil {
++		t.Fatalf("Failed to create temp file: %v", err)
++	}
++	defer func() {
++		if err := os.Remove(tmpFile.Name()); err != nil {
++			t.Logf("Failed to remove temp file: %v", err)
++		}
++	}()
++
++	if _, err := tmpFile.WriteString(configContent); err != nil {
++		t.Fatalf("Failed to write config: %v", err)
++	}
++	if err := tmpFile.Close(); err != nil {
++		t.Fatalf("Failed to close temp file: %v", err)
++	}
++
++	config, err := LoadConfig(tmpFile.Name())
++	if err != nil {
++		t.Fatalf("LoadConfig failed: %v", err)
++	}
++
++	if len(config.Targets) != 2 {
++		t.Fatalf("Expected 2 targets, got %d", len(config.Targets))
++	}
++
++	// Target without its own alert_policy inherits the global one.
++	target := config.Targets[0]
++	if target.AlertPolicy.ConsecutiveFailures != 3 {
++		t.Errorf("Expected consecutive_failures=3, got %d", target.AlertPolicy.ConsecutiveFailures)
++	}
++	if target.AlertPolicy.ConsecutiveRecoveries != 2 {
++		t.Errorf("Expected consecutive_recoveries=2, got %d", target.AlertPolicy.ConsecutiveRecoveries)
++	}
++	if target.AlertPolicy.CooldownSeconds != 30 {
++		t.Errorf("Expected cooldown_seconds=30, got %d", target.AlertPolicy.CooldownSeconds)
++	}
++	if target.AlertPolicy.LatencyThresholdMs != 500 {
++		t.Errorf("Expected latency_threshold_ms=500, got %d", target.AlertPolicy.LatencyThresholdMs)
++	}
++	if target.AlertPolicy.LatencyBreachCount != 2 {
++		t.Errorf("Expected latency_breach_count=2, got %d", target.AlertPolicy.LatencyBreachCount)
++	}
++	if target.AlertPolicy.SSLExpiryThresholdDays != 7 {
++		t.Errorf("Expected ssl_expiry_threshold_days=7, got %d", target.AlertPolicy.SSLExpiryThresholdDays)
++	}
++
++	// Target with its own alert_policy overrides only the fields it sets.
++	target = config.Targets[1]
++	if target.AlertPolicy.ConsecutiveFailures != 5 {
++		t.Errorf("Expected consecutive_failures=5, got %d", target.AlertPolicy.ConsecutiveFailures)
++	}
++	if target.AlertPolicy.ConsecutiveRecoveries != 2 {
++		t.Errorf("Expected consecutive_recoveries=2, got %d", target.AlertPolicy.ConsecutiveRecoveries)
++	}
++	if target.AlertPolicy.CooldownSeconds != 30 {
++		t.Errorf("Expected cooldown_seconds=30, got %d", target.AlertPolicy.CooldownSeconds)
++	}
++	if target.AlertPolicy.LatencyThresholdMs != 500 {
++		t.Errorf("Expected latency_threshold_ms=500, got %d", target.AlertPolicy.LatencyThresholdMs)
++	}
++	if target.AlertPolicy.LatencyBreachCount != 2 {
++		t.Errorf("Expected latency_breach_count=2, got %d", target.AlertPolicy.LatencyBreachCount)
++	}
++	if target.AlertPolicy.SSLExpiryThresholdDays != 7 {
++		t.Errorf("Expected ssl_expiry_threshold_days=7, got %d", target.AlertPolicy.SSLExpiryThresholdDays)
++	}
++}
++
++func TestLoadConfigAlertPolicyDefaults(t *testing.T) {
++	configContent := `
++[[targets]]
++url = "https://example.com"
++name = "Example"
++`
++
++	tmpFile, err := os.CreateTemp("", "test-config-alert-defaults-*.toml")
++	if err != nil {
++		t.Fatalf("Failed to create temp file: %v", err)
++	}
++	defer func() {
++		if err := os.Remove(tmpFile.Name()); err != nil {
++			t.Logf("Failed to remove temp file: %v", err)
++		}
++	}()
++
++	if _, err := tmpFile.WriteString(configContent); err != nil {
++		t.Fatalf("Failed to write config: %v", err)
++	}
++	if err := tmpFile.Close(); err != nil {
++		t.Fatalf("Failed to close temp file: %v", err)
++	}
++
++	config, err := LoadConfig(tmpFile.Name())
++	if err != nil {
++		t.Fatalf("LoadConfig failed: %v", err)
++	}
++
++	target := config.Targets[0]
++	if target.AlertPolicy.ConsecutiveFailures != 1 {
++		t.Errorf("Expected consecutive_failures=1, got %d", target.AlertPolicy.ConsecutiveFailures)
++	}
++	if target.AlertPolicy.ConsecutiveRecoveries != 1 {
++		t.Errorf("Expected consecutive_recoveries=1, got %d", target.AlertPolicy.ConsecutiveRecoveries)
++	}
++	if target.AlertPolicy.LatencyBreachCount != 0 {
++		t.Errorf("Expected latency_breach_count=0 (latency disabled), got %d", target.AlertPolicy.LatencyBreachCount)
++	}
++}
++
++func TestLoadConfigLatencyBreachCountDefault(t *testing.T) {
++	configContent := `
++[[targets]]
++url = "https://example.com"
++name = "Example"
++
++[targets.alert_policy]
++latency_threshold_ms = 200
++`
++
++	tmpFile, err := os.CreateTemp("", "test-config-alert-breach-*.toml")
++	if err != nil {
++		t.Fatalf("Failed to create temp file: %v", err)
++	}
++	defer func() {
++		if err := os.Remove(tmpFile.Name()); err != nil {
++			t.Logf("Failed to remove temp file: %v", err)
++		}
++	}()
++
++	if _, err := tmpFile.WriteString(configContent); err != nil {
++		t.Fatalf("Failed to write config: %v", err)
++	}
++	if err := tmpFile.Close(); err != nil {
++		t.Fatalf("Failed to close temp file: %v", err)
++	}
++
++	config, err := LoadConfig(tmpFile.Name())
++	if err != nil {
++		t.Fatalf("LoadConfig failed: %v", err)
++	}
++
++	target := config.Targets[0]
++	if target.AlertPolicy.LatencyBreachCount != 1 {
++		t.Errorf("Expected latency_breach_count=1 (treated as default), got %d", target.AlertPolicy.LatencyBreachCount)
++	}
++}
+diff --git a/example-config.toml b/example-config.toml
+index 75bdc90..d02851a 100644
+--- a/example-config.toml
++++ b/example-config.toml
+@@ -8,12 +8,27 @@ count = 0
+ skip = ["GitHub-API"]
+ # regions = ["us-east-1", "eu-central-1", "ap-southeast-1"]
+ 
++# Policy-based alerting. Inherited by targets unless overridden.
++[global.alert_policy]
++consecutive_failures = 2
++consecutive_recoveries = 1
++cooldown_seconds = 300
++latency_threshold_ms = 500
++latency_breach_count = 2
++ssl_expiry_threshold_days = 14
++
+ [[targets]]
+ url = "https://www.github.com"
+ name = "GitHub"
+ refresh_interval = 5
+ assert_text = "GitHub"
+ 
++# Per-target alert policy overrides the global one (field-by-field).
++[targets.alert_policy]
++latency_threshold_ms = 300
++latency_breach_count = 2
++ssl_expiry_threshold_days = 7
++
+ [[targets]]
+ url = "https://stackoverflow.com"
+ name = "StackOverflow"
+diff --git a/notifications/formatter_discord.go b/notifications/formatter_discord.go
+index a7ee4a8..e8d7fbd 100644
+--- a/notifications/formatter_discord.go
++++ b/notifications/formatter_discord.go
+@@ -35,7 +35,7 @@ type DiscordFormatter struct{}
+ func (f *DiscordFormatter) Format(payload WebhookPayload) ([]byte, error) {
+ 	symbol := _symbolDown
+ 	color := _discordColorRed
+-	if payload.Event == _eventTargetUp {
++	if payload.Event == _eventTargetUp || payload.Event == _eventTargetRecovered || payload.Event == _eventTargetHealthy {
+ 		symbol = _symbolUp
+ 		color = _discordColorGreen
+ 	}
+diff --git a/notifications/formatter_slack.go b/notifications/formatter_slack.go
+index 34716a6..1286a9d 100644
+--- a/notifications/formatter_slack.go
++++ b/notifications/formatter_slack.go
+@@ -6,12 +6,14 @@ import (
+ )
+ 
+ const (
+-	_eventTargetDown = "target_down"
+-	_eventTargetUp   = "target_up"
+-	_colorDanger     = "danger"
+-	_colorGood       = "good"
+-	_symbolDown      = "✘"
+-	_symbolUp        = "✔"
++	_eventTargetDown      = "target_down"
++	_eventTargetUp        = "target_up"
++	_eventTargetRecovered = "target_recovered"
++	_eventTargetHealthy   = "target_healthy"
++	_colorDanger          = "danger"
++	_colorGood            = "good"
++	_symbolDown           = "✘"
++	_symbolUp             = "✔"
+ )
+ 
+ type slackMessage struct {
+@@ -35,7 +37,7 @@ type SlackFormatter struct{}
+ func (f *SlackFormatter) Format(payload WebhookPayload) ([]byte, error) {
+ 	symbol := _symbolDown
+ 	color := _colorDanger
+-	if payload.Event == _eventTargetUp {
++	if payload.Event == _eventTargetUp || payload.Event == _eventTargetRecovered || payload.Event == _eventTargetHealthy {
+ 		symbol = _symbolUp
+ 		color = _colorGood
+ 	}
+diff --git a/notifications/webhook.go b/notifications/webhook.go
+index 1ffb75a..a4889f4 100644
+--- a/notifications/webhook.go
++++ b/notifications/webhook.go
+@@ -7,6 +7,8 @@ import (
+ 	"net/http"
+ 	"strings"
+ 	"time"
++
++	"github.com/Owloops/updo/alerts"
+ )
+ 
+ const (
+@@ -27,16 +29,28 @@ func parseHeaders(headers []string) map[string]string {
+ }
+ 
+ type WebhookPayload struct {
+-	Event          string    `json:"event"`
+-	Target         string    `json:"target"`
+-	URL            string    `json:"url"`
+-	Timestamp      time.Time `json:"timestamp"`
+-	ResponseTimeMs int64     `json:"response_time_ms"`
+-	Error          string    `json:"error,omitempty"`
+-	StatusCode     int       `json:"status_code,omitempty"`
++	Event                 string    `json:"event"`
++	State                 string    `json:"state"`
++	PreviousState         string    `json:"previous_state"`
++	Reason                string    `json:"reason"`
++	ConsecutiveFailures   int       `json:"consecutive_failures"`
++	ConsecutiveRecoveries int       `json:"consecutive_recoveries"`
++	LatencyBreaches       int       `json:"latency_breaches"`
++	SSLExpiryDays         int       `json:"ssl_expiry_days"`
++	Region                string    `json:"region"`
++	Target                string    `json:"target"`
++	URL                   string    `json:"url"`
++	Timestamp             time.Time `json:"timestamp"`
++	ResponseTimeMs        int64     `json:"response_time_ms"`
++	Error                 string    `json:"error,omitempty"`
++	StatusCode            int       `json:"status_code,omitempty"`
+ }
+ 
+ func SendWebhook(webhookURL string, headers map[string]string, payload WebhookPayload) error {
++	return sendWebhookWithClient(webhookURL, headers, payload, nil)
++}
++
++func sendWebhookWithClient(webhookURL string, headers map[string]string, payload WebhookPayload, client *http.Client) error {
+ 	formatter := SelectFormatter(webhookURL)
+ 	data, err := formatter.Format(payload)
+ 	if err != nil {
+@@ -53,8 +67,10 @@ func SendWebhook(webhookURL string, headers map[string]string, payload WebhookPa
+ 		req.Header.Set(key, value)
+ 	}
+ 
+-	client := &http.Client{
+-		Timeout: _webhookTimeout,
++	if client == nil {
++		client = &http.Client{
++			Timeout: _webhookTimeout,
++		}
+ 	}
+ 
+ 	resp, err := client.Do(req)
+@@ -114,3 +130,70 @@ func HandleWebhookAlert(webhookURL string, headers []string, isUp bool, alertSen
+ 	}
+ 	return nil
+ }
++
++func buildDecisionPayload(decision alerts.Decision, displayName string, urlStr string, respTime time.Duration, status int, errStr string, region string) WebhookPayload {
++	return WebhookPayload{
++		Event:                 decision.Event,
++		State:                 decision.State,
++		PreviousState:         decision.PreviousState,
++		Reason:                decision.Reason,
++		ConsecutiveFailures:   decision.ConsecutiveFailures,
++		ConsecutiveRecoveries: decision.ConsecutiveRecoveries,
++		LatencyBreaches:       decision.LatencyBreaches,
++		SSLExpiryDays:         decision.SSLDaysRemaining,
++		Region:                region,
++		Target:                displayName,
++		URL:                   urlStr,
++		Timestamp:             time.Now().UTC(),
++		ResponseTimeMs:        respTime.Milliseconds(),
++		StatusCode:            status,
++		Error:                 errStr,
++	}
++}
++
++// HandleWebhookDecision sends a webhook for a policy-based alert decision.
++// It does not send when the decision carries no event or is suppressed.
++func HandleWebhookDecision(url string, client *http.Client, decision alerts.Decision, name string, urlStr string, respTime time.Duration, status int, errStr string, region string) error {
++	if decision.Event == alerts.EventNone || decision.Suppressed {
++		return nil
++	}
++	if url == "" {
++		return nil
++	}
++
++	displayName := name
++	if displayName == "" {
++		displayName = urlStr
++	}
++
++	payload := buildDecisionPayload(decision, displayName, urlStr, respTime, status, errStr, region)
++
++	if err := sendWebhookWithClient(url, nil, payload, client); err != nil {
++		return fmt.Errorf("failed to send webhook for %s: %w", displayName, err)
++	}
++	return nil
++}
++
++// HandleWebhookDecisionWithHeaders sends a webhook for a policy-based alert
++// decision, preserving custom headers. It does not send when the decision
++// carries no event or is suppressed.
++func HandleWebhookDecisionWithHeaders(url string, headers []string, decision alerts.Decision, name string, urlStr string, respTime time.Duration, status int, errStr string, region string) error {
++	if decision.Event == alerts.EventNone || decision.Suppressed {
++		return nil
++	}
++	if url == "" {
++		return nil
++	}
++
++	displayName := name
++	if displayName == "" {
++		displayName = urlStr
++	}
++
++	payload := buildDecisionPayload(decision, displayName, urlStr, respTime, status, errStr, region)
++
++	if err := SendWebhook(url, parseHeaders(headers), payload); err != nil {
++		return fmt.Errorf("failed to send webhook for %s: %w", displayName, err)
++	}
++	return nil
++}
+diff --git a/notifications/webhook_decision_test.go b/notifications/webhook_decision_test.go
+new file mode 100644
+index 0000000..8354a9e
+--- /dev/null
++++ b/notifications/webhook_decision_test.go
+@@ -0,0 +1,226 @@
++package notifications
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/Owloops/updo/alerts"
++)
++
++func decisionPayloadForTest() alerts.Decision {
++	return alerts.Decision{
++		Event:                 alerts.EventTargetDown,
++		State:                 alerts.StateDown,
++		PreviousState:         alerts.StateHealthy,
++		Reason:                "target down: 1 consecutive failed checks",
++		ConsecutiveFailures:   1,
++		ConsecutiveRecoveries: 0,
++		LatencyBreaches:       0,
++		SSLDaysRemaining:      30,
++		Suppressed:            false,
++	}
++}
++
++func TestHandleWebhookDecision(t *testing.T) {
++	t.Run("does not send when event is none", func(t *testing.T) {
++		called := false
++		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			called = true
++			w.WriteHeader(http.StatusOK)
++		}))
++		defer server.Close()
++
++		decision := decisionPayloadForTest()
++		decision.Event = alerts.EventNone
++		decision.Reason = ""
++
++		err := HandleWebhookDecision(server.URL, server.Client(), decision, "Test", "https://example.com", 100*time.Millisecond, 200, "", "")
++		if err != nil {
++			t.Errorf("unexpected error: %v", err)
++		}
++		if called {
++			t.Error("webhook should not be called when event is none")
++		}
++	})
++
++	t.Run("does not send when suppressed", func(t *testing.T) {
++		called := false
++		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			called = true
++			w.WriteHeader(http.StatusOK)
++		}))
++		defer server.Close()
++
++		decision := decisionPayloadForTest()
++		decision.Suppressed = true
++
++		err := HandleWebhookDecision(server.URL, server.Client(), decision, "Test", "https://example.com", 100*time.Millisecond, 200, "", "")
++		if err != nil {
++			t.Errorf("unexpected error: %v", err)
++		}
++		if called {
++			t.Error("webhook should not be called when suppressed")
++		}
++	})
++
++	t.Run("sends with decision fields", func(t *testing.T) {
++		var received WebhookPayload
++		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
++				t.Errorf("failed to decode: %v", err)
++			}
++			w.WriteHeader(http.StatusOK)
++		}))
++		defer server.Close()
++
++		decision := decisionPayloadForTest()
++
++		err := HandleWebhookDecision(server.URL, server.Client(), decision, "Test", "https://example.com", 1500*time.Millisecond, 500, "boom", "us-east-1")
++		if err != nil {
++			t.Errorf("unexpected error: %v", err)
++		}
++
++		if received.Event != alerts.EventTargetDown {
++			t.Errorf("expected event target_down, got %s", received.Event)
++		}
++		if received.State != alerts.StateDown {
++			t.Errorf("expected state down, got %s", received.State)
++		}
++		if received.PreviousState != alerts.StateHealthy {
++			t.Errorf("expected previous state healthy, got %s", received.PreviousState)
++		}
++		if received.Reason == "" {
++			t.Error("expected reason to be populated")
++		}
++		if received.ConsecutiveFailures != 1 {
++			t.Errorf("expected 1 consecutive failures, got %d", received.ConsecutiveFailures)
++		}
++		if received.SSLExpiryDays != 30 {
++			t.Errorf("expected 30 ssl days, got %d", received.SSLExpiryDays)
++		}
++		if received.Region != "us-east-1" {
++			t.Errorf("expected region us-east-1, got %s", received.Region)
++		}
++		if received.Target != "Test" {
++			t.Errorf("expected target Test, got %s", received.Target)
++		}
++		if received.URL != "https://example.com" {
++			t.Errorf("expected url https://example.com, got %s", received.URL)
++		}
++		if received.ResponseTimeMs != 1500 {
++			t.Errorf("expected 1500ms, got %d", received.ResponseTimeMs)
++		}
++		if received.StatusCode != 500 {
++			t.Errorf("expected 500 status, got %d", received.StatusCode)
++		}
++		if received.Error != "boom" {
++			t.Errorf("expected error boom, got %s", received.Error)
++		}
++	})
++
++	t.Run("empty name uses url", func(t *testing.T) {
++		var received WebhookPayload
++		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			_ = json.NewDecoder(r.Body).Decode(&received)
++			w.WriteHeader(http.StatusOK)
++		}))
++		defer server.Close()
++
++		decision := decisionPayloadForTest()
++
++		err := HandleWebhookDecision(server.URL, server.Client(), decision, "", "https://example.com", 0, 200, "", "")
++		if err != nil {
++			t.Errorf("unexpected error: %v", err)
++		}
++		if received.Target != "https://example.com" {
++			t.Errorf("expected target to fall back to url, got %s", received.Target)
++		}
++	})
++
++	t.Run("empty url does not send", func(t *testing.T) {
++		called := false
++		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			called = true
++			w.WriteHeader(http.StatusOK)
++		}))
++		defer server.Close()
++
++		decision := decisionPayloadForTest()
++		err := HandleWebhookDecision("", server.Client(), decision, "Test", "https://example.com", 0, 200, "", "")
++		if err != nil {
++			t.Errorf("unexpected error: %v", err)
++		}
++		if called {
++			t.Error("webhook should not be called with empty url")
++		}
++	})
++}
++
++func TestHandleWebhookDecisionWithHeaders(t *testing.T) {
++	t.Run("preserves custom headers", func(t *testing.T) {
++		var receivedHeaders http.Header
++		var received WebhookPayload
++		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			receivedHeaders = r.Header
++			_ = json.NewDecoder(r.Body).Decode(&received)
++			w.WriteHeader(http.StatusOK)
++		}))
++		defer server.Close()
++
++		decision := decisionPayloadForTest()
++
++		err := HandleWebhookDecisionWithHeaders(
++			server.URL,
++			[]string{"X-Custom-Header: custom-value", "Authorization: Bearer token123"},
++			decision,
++			"Test",
++			"https://example.com",
++			100*time.Millisecond,
++			200,
++			"",
++			"",
++		)
++		if err != nil {
++			t.Errorf("unexpected error: %v", err)
++		}
++
++		if receivedHeaders.Get("X-Custom-Header") != "custom-value" {
++			t.Errorf("expected custom header, got %s", receivedHeaders.Get("X-Custom-Header"))
++		}
++		if receivedHeaders.Get("Authorization") != "Bearer token123" {
++			t.Errorf("expected authorization header, got %s", receivedHeaders.Get("Authorization"))
++		}
++		if received.Event != alerts.EventTargetDown {
++			t.Errorf("expected event target_down, got %s", received.Event)
++		}
++	})
++
++	t.Run("does not send when none or suppressed", func(t *testing.T) {
++		called := false
++		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			called = true
++			w.WriteHeader(http.StatusOK)
++		}))
++		defer server.Close()
++
++		decision := decisionPayloadForTest()
++		decision.Event = alerts.EventNone
++		decision.Suppressed = false
++		if err := HandleWebhookDecisionWithHeaders(server.URL, nil, decision, "Test", "https://example.com", 0, 200, "", ""); err != nil {
++			t.Errorf("unexpected error: %v", err)
++		}
++
++		decision = decisionPayloadForTest()
++		decision.Suppressed = true
++		if err := HandleWebhookDecisionWithHeaders(server.URL, nil, decision, "Test", "https://example.com", 0, 200, "", ""); err != nil {
++			t.Errorf("unexpected error: %v", err)
++		}
++
++		if called {
++			t.Error("webhook should not be called when none or suppressed")
++		}
++	})
++}
+diff --git a/simple/monitoring.go b/simple/monitoring.go
+index 6114707..bb2efaf 100644
+--- a/simple/monitoring.go
++++ b/simple/monitoring.go
+@@ -11,6 +11,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
++	"github.com/Owloops/updo/alerts"
+ 	"github.com/Owloops/updo/aws"
+ 	"github.com/Owloops/updo/config"
+ 	"github.com/Owloops/updo/metrics"
+@@ -30,6 +31,41 @@ const (
+ 	assertionFailedMsg = "Assertion failed"
+ )
+ 
++func evaluateAlertDecision(tracker *alerts.Tracker, result net.WebsiteCheckResult, sslDaysRemaining int) alerts.Decision {
++	if tracker == nil {
++		return alerts.Decision{
++			State:            alerts.StateHealthy,
++			SSLDaysRemaining: sslDaysRemaining,
++		}
++	}
++	return tracker.Evaluate(alerts.Check{
++		IsUp:             result.IsUp,
++		ResponseTime:     result.ResponseTime,
++		SSLDaysRemaining: sslDaysRemaining,
++	}, time.Now())
++}
++
++func alertPolicyFromConfig(policy config.AlertPolicy) alerts.Policy {
++	return alerts.Policy{
++		ConsecutiveFailures:    policy.ConsecutiveFailures,
++		ConsecutiveRecoveries:  policy.ConsecutiveRecoveries,
++		Cooldown:               time.Duration(policy.CooldownSeconds) * time.Second,
++		LatencyThreshold:       time.Duration(policy.LatencyThresholdMs) * time.Millisecond,
++		LatencyBreachCount:     policy.LatencyBreachCount,
++		SSLExpiryThresholdDays: policy.SSLExpiryThresholdDays,
++	}
++}
++
++func getSSLDaysRemaining(target config.Target) int {
++	if target.AlertPolicy.SSLExpiryThresholdDays <= 0 {
++		return -1
++	}
++	if !strings.HasPrefix(target.URL, "https://") {
++		return -1
++	}
++	return net.GetSSLCertExpiry(target.URL)
++}
++
+ func getErrorMessage(result net.WebsiteCheckResult) string {
+ 	if result.IsUp {
+ 		return ""
+@@ -45,11 +81,12 @@ func getErrorMessage(result net.WebsiteCheckResult) string {
+ }
+ 
+ type TargetResult struct {
+-	Target   config.Target
+-	Result   net.WebsiteCheckResult
+-	Stats    stats.Stats
+-	Sequence int
+-	Region   string
++	Target        config.Target
++	Result        net.WebsiteCheckResult
++	Stats         stats.Stats
++	Sequence      int
++	Region        string
++	AlertDecision alerts.Decision
+ }
+ 
+ type MonitoringOptions struct {
+@@ -71,7 +108,7 @@ func StartMultiTargetMonitoring(targets []config.Target, options MonitoringOptio
+ 	monitors := make(map[string]*stats.Monitor, len(allKeys))
+ 	sequences := make(map[string]*int, len(allKeys))
+ 	alertStates := make(map[string]*bool, len(allKeys))
+-	webhookAlertStates := make(map[string]*bool, len(allKeys))
++	alertTrackers := make(map[string]*alerts.Tracker, len(allKeys))
+ 
+ 	for _, key := range allKeys {
+ 		monitor, err := stats.NewMonitor()
+@@ -82,10 +119,12 @@ func StartMultiTargetMonitoring(targets []config.Target, options MonitoringOptio
+ 		monitors[keyStr] = monitor
+ 		var seq int
+ 		var alert bool
+-		var webhookAlert bool
+ 		sequences[keyStr] = &seq
+ 		alertStates[keyStr] = &alert
+-		webhookAlertStates[keyStr] = &webhookAlert
++
++		targetIndex := key.TargetIndex
++		target := targets[targetIndex]
++		alertTrackers[keyStr] = alerts.NewTracker(alertPolicyFromConfig(target.AlertPolicy))
+ 	}
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+@@ -141,7 +180,7 @@ func StartMultiTargetMonitoring(targets []config.Target, options MonitoringOptio
+ 		wg.Add(1)
+ 		go func(t config.Target, index int) {
+ 			defer wg.Done()
+-			monitorTargetSimple(ctx, t, index, monitors, sequences, alertStates, webhookAlertStates, resultsChan, options)
++			monitorTargetSimple(ctx, t, index, monitors, sequences, alertStates, alertTrackers, resultsChan, options)
+ 		}(target, i)
+ 	}
+ 
+@@ -196,7 +235,7 @@ func StartMultiTargetMonitoring(targets []config.Target, options MonitoringOptio
+ 	}
+ }
+ 
+-func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex int, monitors map[string]*stats.Monitor, sequences map[string]*int, alertStates map[string]*bool, webhookAlertStates map[string]*bool, resultsChan chan<- TargetResult, options MonitoringOptions) {
++func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex int, monitors map[string]*stats.Monitor, sequences map[string]*int, alertStates map[string]*bool, alertTrackers map[string]*alerts.Tracker, resultsChan chan<- TargetResult, options MonitoringOptions) {
+ 	ticker := time.NewTicker(target.GetRefreshInterval())
+ 	defer ticker.Stop()
+ 
+@@ -247,12 +286,12 @@ func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex
+ 						}
+ 					}
+ 
++					decision := evaluateAlertDecision(alertTrackers[keyStr], lambdaResult.Result, getSSLDaysRemaining(target))
++
+ 					if target.WebhookURL != "" {
+ 						errorMsg := getErrorMessage(lambdaResult.Result)
+-						if webhookAlertSent, exists := webhookAlertStates[keyStr]; exists {
+-							if err := notifications.HandleWebhookAlert(target.WebhookURL, target.WebhookHeaders, lambdaResult.Result.IsUp, webhookAlertSent, target.Name, lambdaResult.Result.URL, lambdaResult.Result.ResponseTime, lambdaResult.Result.StatusCode, errorMsg); err != nil {
+-								log.Printf("[ERROR] %v", err)
+-							}
++						if err := notifications.HandleWebhookDecisionWithHeaders(target.WebhookURL, target.WebhookHeaders, decision, target.Name, lambdaResult.Result.URL, lambdaResult.Result.ResponseTime, lambdaResult.Result.StatusCode, errorMsg, lambdaResult.Region); err != nil {
++							log.Printf("[ERROR] %v", err)
+ 						}
+ 					}
+ 
+@@ -262,11 +301,12 @@ func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex
+ 					}
+ 
+ 					resultsChan <- TargetResult{
+-						Target:   target,
+-						Result:   lambdaResult.Result,
+-						Stats:    monitor.GetStats(),
+-						Sequence: seq,
+-						Region:   lambdaResult.Region,
++						Target:        target,
++						Result:        lambdaResult.Result,
++						Stats:         monitor.GetStats(),
++						Sequence:      seq,
++						Region:        lambdaResult.Region,
++						AlertDecision: decision,
+ 					}
+ 				}
+ 			}
+@@ -290,12 +330,12 @@ func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex
+ 					}
+ 				}
+ 
++				decision := evaluateAlertDecision(alertTrackers[keyStr], result, getSSLDaysRemaining(target))
++
+ 				if target.WebhookURL != "" {
+ 					errorMsg := getErrorMessage(result)
+-					if webhookAlertSent, exists := webhookAlertStates[keyStr]; exists {
+-						if err := notifications.HandleWebhookAlert(target.WebhookURL, target.WebhookHeaders, result.IsUp, webhookAlertSent, target.Name, target.URL, result.ResponseTime, result.StatusCode, errorMsg); err != nil {
+-							log.Printf("[ERROR] %v", err)
+-						}
++					if err := notifications.HandleWebhookDecisionWithHeaders(target.WebhookURL, target.WebhookHeaders, decision, target.Name, target.URL, result.ResponseTime, result.StatusCode, errorMsg, ""); err != nil {
++						log.Printf("[ERROR] %v", err)
+ 					}
+ 				}
+ 
+@@ -305,11 +345,12 @@ func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex
+ 				}
+ 
+ 				resultsChan <- TargetResult{
+-					Target:   target,
+-					Result:   result,
+-					Stats:    monitor.GetStats(),
+-					Sequence: seq,
+-					Region:   "",
++					Target:        target,
++					Result:        result,
++					Stats:         monitor.GetStats(),
++					Sequence:      seq,
++					Region:        "",
++					AlertDecision: decision,
+ 				}
+ 			}
+ 		}
+diff --git a/simple/simple.go b/simple/simple.go
+index 6a01b0a..53d55ce 100644
+--- a/simple/simple.go
++++ b/simple/simple.go
+@@ -5,6 +5,7 @@ import (
+ 	"strings"
+ 	"sync"
+ 
++	"github.com/Owloops/updo/alerts"
+ 	"github.com/Owloops/updo/config"
+ 	"github.com/Owloops/updo/net"
+ 	"github.com/Owloops/updo/stats"
+@@ -74,6 +75,14 @@ func (m *OutputManager) PrintResult(result TargetResult) {
+ 		statusInfo += " (assertion failed)"
+ 	}
+ 
++	alertInfo := ""
++	if state := result.AlertDecision.State; state != "" {
++		alertInfo = fmt.Sprintf(" alert=%s", state)
++	}
++	if event := result.AlertDecision.Event; event != alerts.EventNone {
++		alertInfo += fmt.Sprintf(" event=%s", event)
++	}
++
+ 	ipInfo := ""
+ 	if result.Result.ResolvedIP != "" {
+ 		ipInfo = fmt.Sprintf(" from %s", result.Result.ResolvedIP)
+@@ -85,21 +94,23 @@ func (m *OutputManager) PrintResult(result TargetResult) {
+ 	}
+ 
+ 	if m.isSingle {
+-		fmt.Printf("Response%s%s: seq=%d time=%dms %s uptime=%.1f%%\n",
++		fmt.Printf("Response%s%s: seq=%d time=%dms %s%s uptime=%.1f%%\n",
+ 			ipInfo,
+ 			regionInfo,
+ 			result.Sequence,
+ 			result.Result.ResponseTime.Milliseconds(),
+ 			statusInfo,
++			alertInfo,
+ 			result.Stats.UptimePercent)
+ 	} else {
+-		fmt.Printf("%s response%s%s: seq=%d time=%dms %s uptime=%.1f%%\n",
++		fmt.Printf("%s response%s%s: seq=%d time=%dms %s%s uptime=%.1f%%\n",
+ 			result.Target.Name,
+ 			ipInfo,
+ 			regionInfo,
+ 			result.Sequence,
+ 			result.Result.ResponseTime.Milliseconds(),
+ 			statusInfo,
++			alertInfo,
+ 			result.Stats.UptimePercent)
+ 	}
+ }
+diff --git a/simple/simple_test.go b/simple/simple_test.go
+new file mode 100644
+index 0000000..8d3cc9f
+--- /dev/null
++++ b/simple/simple_test.go
+@@ -0,0 +1,135 @@
++package simple
++
++import (
++	"bytes"
++	"io"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Owloops/updo/alerts"
++	"github.com/Owloops/updo/config"
++	"github.com/Owloops/updo/net"
++	"github.com/Owloops/updo/stats"
++)
++
++func captureOutput(t *testing.T, fn func()) string {
++	t.Helper()
++	old := os.Stdout
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatalf("failed to create pipe: %v", err)
++	}
++	os.Stdout = w
++	defer func() { os.Stdout = old }()
++
++	fn()
++
++	if err := w.Close(); err != nil {
++		t.Fatalf("failed to close pipe: %v", err)
++	}
++	os.Stdout = old
++
++	var buf bytes.Buffer
++	if _, err := io.Copy(&buf, r); err != nil {
++		t.Fatalf("failed to read output: %v", err)
++	}
++	return buf.String()
++}
++
++func TestPrintResultIncludesAlertState(t *testing.T) {
++	target := config.Target{Name: "Test", URL: "https://example.com"}
++	manager := NewOutputManager([]config.Target{target})
++
++	result := TargetResult{
++		Target: target,
++		Result: net.WebsiteCheckResult{
++			URL:          "https://example.com",
++			IsUp:         true,
++			StatusCode:   200,
++			ResponseTime: 100 * time.Millisecond,
++		},
++		Sequence: 1,
++		Stats:    stats.Stats{UptimePercent: 100},
++		AlertDecision: alerts.Decision{
++			State: alerts.StateHealthy,
++		},
++	}
++
++	output := captureOutput(t, func() {
++		manager.PrintResult(result)
++	})
++
++	if !strings.Contains(output, "alert=healthy") {
++		t.Errorf("expected alert=healthy in output, got: %s", output)
++	}
++	if strings.Contains(output, "event=") {
++		t.Errorf("expected no event= in output when no event, got: %s", output)
++	}
++}
++
++func TestPrintResultIncludesEventWhenEmitted(t *testing.T) {
++	target := config.Target{Name: "Test", URL: "https://example.com"}
++	manager := NewOutputManager([]config.Target{target})
++
++	result := TargetResult{
++		Target: target,
++		Result: net.WebsiteCheckResult{
++			URL:          "https://example.com",
++			IsUp:         false,
++			StatusCode:   500,
++			ResponseTime: 100 * time.Millisecond,
++		},
++		Sequence: 1,
++		Stats:    stats.Stats{UptimePercent: 50},
++		AlertDecision: alerts.Decision{
++			Event: alerts.EventTargetDown,
++			State: alerts.StateDown,
++		},
++	}
++
++	output := captureOutput(t, func() {
++		manager.PrintResult(result)
++	})
++
++	if !strings.Contains(output, "alert=down") {
++		t.Errorf("expected alert=down in output, got: %s", output)
++	}
++	if !strings.Contains(output, "event=target_down") {
++		t.Errorf("expected event=target_down in output, got: %s", output)
++	}
++}
++
++func TestPrintResultIncludesEventWhenSuppressed(t *testing.T) {
++	target := config.Target{Name: "Test", URL: "https://example.com"}
++	manager := NewOutputManager([]config.Target{target})
++
++	result := TargetResult{
++		Target: target,
++		Result: net.WebsiteCheckResult{
++			URL:          "https://example.com",
++			IsUp:         true,
++			StatusCode:   200,
++			ResponseTime: 500 * time.Millisecond,
++		},
++		Sequence: 1,
++		Stats:    stats.Stats{UptimePercent: 90},
++		AlertDecision: alerts.Decision{
++			Event:      alerts.EventTargetDegraded,
++			State:      alerts.StateDegraded,
++			Suppressed: true,
++		},
++	}
++
++	output := captureOutput(t, func() {
++		manager.PrintResult(result)
++	})
++
++	if !strings.Contains(output, "alert=degraded") {
++		t.Errorf("expected alert=degraded in output, got: %s", output)
++	}
++	if !strings.Contains(output, "event=target_degraded") {
++		t.Errorf("expected event=target_degraded in output, got: %s", output)
++	}
++}

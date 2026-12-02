@@ -1,0 +1,714 @@
+diff --git a/mashumaro/core/meta/code/builder.py b/mashumaro/core/meta/code/builder.py
+index 1807dc3..89faa7a 100644
+--- a/mashumaro/core/meta/code/builder.py
++++ b/mashumaro/core/meta/code/builder.py
+@@ -38,6 +38,7 @@ from mashumaro.core.meta.helpers import (
+     get_literal_values,
+     get_name_error_name,
+     get_type_annotations,
++    get_type_origin,
+     hash_type_args,
+     is_annotated,
+     is_class_var,
+@@ -51,6 +52,7 @@ from mashumaro.core.meta.helpers import (
+     is_named_tuple,
+     is_optional,
+     is_type_var_any,
++    not_none_type_arg,
+     resolve_type_params,
+     substitute_type_params,
+     type_name,
+@@ -111,6 +113,24 @@ class InternalMethodName(str):
+         return self[len(self._PREFIX) : -len(self._SUFFIX)]
+ 
+ 
++class _FlattenInfo:
++    __slots__ = ("inner_type", "reverse", "nullable", "prefix", "rename")
++
++    def __init__(
++        self,
++        inner_type: typing.Type,
++        reverse: dict,
++        nullable: bool,
++        prefix: str,
++        rename: typing.Optional[dict],
++    ):
++        self.inner_type = inner_type
++        self.reverse = reverse
++        self.nullable = nullable
++        self.prefix = prefix
++        self.rename = rename
++
++
+ class CodeBuilder:
+     def __init__(
+         self,
+@@ -369,6 +389,13 @@ class CodeBuilder:
+             return
+         try:
+             field_types = self.get_field_types(include_extras=True)
++            flatten_infos = {}
++            for fname, ftype in field_types.items():
++                metadata = self.metadatas.get(fname, {})
++                if metadata.get("flatten"):
++                    flatten_infos[fname] = self._get_flatten_info(
++                        fname, ftype, metadata
++                    )
+         except UnresolvedTypeReferenceError:
+             if (
+                 not self.allow_postponed_evaluation
+@@ -421,6 +448,7 @@ class CodeBuilder:
+                         f"{type_name(self.cls)}] signature"
+                     )
+             filtered_fields = []
++            flatten_fields = []
+             pos_args = []
+             kw_args = []
+             missing_kw_only = False
+@@ -447,10 +475,17 @@ class CodeBuilder:
+                 metadata = self.metadatas.get(fname, {})
+                 alias = self.__get_field_alias(fname, ftype, metadata, config)
+ 
++                if metadata.get("flatten"):
++                    flatten_fields.append((fname, alias, ftype, metadata))
++                    continue
+                 filtered_fields.append((fname, alias, ftype))
+-            if filtered_fields:
++            if filtered_fields or flatten_fields:
+                 if config.forbid_extra_keys:
+                     allowed_keys = {f[1] or f[0] for f in filtered_fields}
++                    for fname, alias, ftype, metadata in flatten_fields:
++                        allowed_keys |= set(
++                            flatten_infos[fname].reverse
++                        )
+ 
+                     # If a discriminator with a field is set via config,
+                     # we should allow this field to be present in the input
+@@ -489,6 +524,15 @@ class CodeBuilder:
+                         if field_block.in_kwargs:
+                             add_kwargs = True
+                         field_blocks.append(field_block)
++                    for fname, alias, ftype, metadata in flatten_fields:
++                        field_blocks.append(
++                            self._build_flatten_block(
++                                fname,
++                                ftype,
++                                metadata,
++                                flatten_infos[fname],
++                            )
++                        )
+                     if add_kwargs:
+                         self.add_line("kwargs = {}")
+                     in_kwargs = False
+@@ -550,6 +594,7 @@ class CodeBuilder:
+ 
+     def add_unpack_method(self) -> None:
+         self.reset()
++        self._validate_flatten_fields()
+         method_name = self.get_unpack_method_name(
+             type_args=self.initial_type_args,
+             format_name=self.format_name,
+@@ -869,9 +914,19 @@ class CodeBuilder:
+             if self.get_config().sort_keys:
+                 fnames_and_types = sorted(fnames_and_types, key=lambda x: x[0])
+ 
++            flatten_fields = [
++                (fname, ftype, self.metadatas.get(fname, {}))
++                for fname, ftype in fnames_and_types
++                if self.metadatas.get(fname, {}).get("flatten")
++                and self.metadatas.get(fname, {}).get("serialize") != "omit"
++            ]
++            flatten_names = {f for f, _, _ in flatten_fields}
++
+             for fname, ftype in fnames_and_types:
+                 if self.metadatas.get(fname, {}).get("serialize") == "omit":
+                     continue
++                if fname in flatten_names:
++                    continue
+                 packer, alias, could_be_none = self._get_field_packer(
+                     fname, ftype, config, force_value
+                 )
+@@ -889,6 +944,7 @@ class CodeBuilder:
+                 or by_alias_feature
+                 and aliases
+                 or omit_default
++                or flatten_fields
+             ):
+                 kwargs = "kwargs"
+                 self.add_line("kwargs = {}")
+@@ -977,6 +1033,10 @@ class CodeBuilder:
+                     )
+                 kwargs = ", ".join(f"'{k}': {v}" for k, v in kwargs_parts)
+                 kwargs = f"{{{kwargs}}}"
++            for fname, ftype, metadata in flatten_fields:
++                self._add_flatten_pack_lines(
++                    fname, ftype, metadata, config, force_value
++                )
+             post_serialize = self.get_declared_hook(__POST_SERIALIZE__)
+             if self.encoder is not None:
+                 if self.encoder_kwargs:
+@@ -1106,6 +1166,7 @@ class CodeBuilder:
+ 
+     def add_pack_method(self) -> None:
+         self.reset()
++        self._validate_flatten_fields()
+         method_name = self.get_pack_method_name(
+             type_args=self.initial_type_args,
+             format_name=self.format_name,
+@@ -1150,6 +1211,257 @@ class CodeBuilder:
+         else:
+             self.add_line(f"cls.{cache_name}[dialect] = {method_name}")
+ 
++    def _get_flatten_info(
++        self,
++        fname: str,
++        ftype: typing.Type,
++        metadata: typing.Mapping[str, typing.Any],
++    ) -> _FlattenInfo:
++        params = self.get_field_resolved_type_params(fname)
++        real = self.get_real_type(fname, ftype)
++        if is_annotated(real):
++            real = get_type_origin(real)
++        nullable = False
++        while is_optional(real, params):
++            nullable = True
++            real = not_none_type_arg(get_args(real), params)
++            if is_annotated(real):
++                real = get_type_origin(real)
++        if not is_dataclass(real):
++            raise ValueError(
++                f"Field '{fname}' of type {type_name(real)} in "
++                f"{type_name(self.cls)} cannot be flattened: "
++                "expected a dataclass type"
++            )
++        prefix = metadata.get("flatten_prefix")
++        rename = metadata.get("flatten_rename")
++        if prefix is not None and rename is not None:
++            raise ValueError(
++                f"Field '{fname}' in {type_name(self.cls)}: "
++                "'flatten_prefix' and 'flatten_rename' are mutually exclusive"
++            )
++        if prefix is True:
++            prefix = f"{fname}_"
++        elif prefix is None:
++            prefix = ""
++        elif not isinstance(prefix, str):
++            raise ValueError(
++                f"Field '{fname}' in {type_name(self.cls)}: "
++                "'flatten_prefix' must be a string or True"
++            )
++        if rename is not None and not isinstance(rename, dict):
++            raise ValueError(
++                f"Field '{fname}' in {type_name(self.cls)}: "
++                "'flatten_rename' must be a dict"
++            )
++        try:
++            hints = typing_extensions.get_type_hints(
++                real, include_extras=True
++            )
++        except NameError as e:
++            raise UnresolvedTypeReferenceError(
++                real, get_name_error_name(e)
++            ) from None
++        fields = {}
++        for ancestor in reversed(real.__mro__):
++            if is_dataclass(ancestor):
++                for f in getattr(ancestor, _FIELDS).values():
++                    fields[f.name] = f
++        child_config = self.get_config(real)
++        child_builder = self.__class__(
++            real,
++            dialect=self.dialect,
++            default_dialect=self.default_dialect,
++        )
++        child_builder.reset()
++        child_keys = {}
++        allowed_rename_keys = set()
++        for cname, cfield in fields.items():
++            cf_ftype = hints.get(cname)
++            if cf_ftype is None:
++                continue
++            if is_class_var(cf_ftype) or is_init_var(cf_ftype):
++                continue
++            cf_metadata = cfield.metadata if cfield else {}
++            if cf_metadata.get("flatten"):
++                # flattened child field: expand its keys
++                child_info = child_builder._get_flatten_info(
++                    cname, cf_ftype, cf_metadata
++                )
++                possible = set(child_info.reverse)
++            else:
++                alias = self.__get_field_alias(
++                    cname, cf_ftype, cf_metadata, child_config
++                )
++                possible = {cname}
++                if alias:
++                    possible.add(alias)
++            child_keys[cname] = possible
++            allowed_rename_keys |= possible
++        if rename is not None:
++            for k, v in rename.items():
++                if not isinstance(k, str) or not isinstance(v, str):
++                    raise ValueError(
++                        f"Field '{fname}' in {type_name(self.cls)}: "
++                        "'flatten_rename' keys and values must be strings"
++                    )
++                if k not in allowed_rename_keys:
++                    raise ValueError(
++                        f"Field '{fname}' in {type_name(self.cls)}: "
++                        f"'flatten_rename' key '{k}' does not match any "
++                        f"field of {type_name(real)}"
++                    )
++            if len(set(rename.values())) != len(rename):
++                raise ValueError(
++                    f"Field '{fname}' in {type_name(self.cls)}: "
++                    "'flatten_rename' has duplicate values"
++                )
++        reverse = {}
++        for cname, possible in child_keys.items():
++            for kf in possible:
++                if rename is not None:
++                    final = rename.get(kf, kf)
++                else:
++                    final = prefix + kf
++                if final in reverse:
++                    raise ValueError(
++                        f"Field '{fname}' in {type_name(self.cls)}: "
++                        f"flattened key '{final}' collides with "
++                        f"another key of '{cname}'"
++                    )
++                reverse[final] = kf
++        return _FlattenInfo(real, reverse, nullable, prefix, rename)
++
++    def _validate_flatten_fields(self) -> None:
++        try:
++            field_types = self.get_field_types(include_extras=True)
++            flatten = {}
++            for fname, ftype in field_types.items():
++                metadata = self.metadatas.get(fname, {})
++                if metadata.get("flatten"):
++                    flatten[fname] = self._get_flatten_info(
++                        fname, ftype, metadata
++                    )
++                elif (
++                    metadata.get("flatten_prefix") is not None
++                    or metadata.get("flatten_rename") is not None
++                ):
++                    raise ValueError(
++                        f"Field '{fname}' in {type_name(self.cls)}: "
++                        "'flatten_prefix'/'flatten_rename' require flatten=True"
++                    )
++        except UnresolvedTypeReferenceError:
++            return
++        owner = {}
++        for fname, info in flatten.items():
++            for final in info.reverse:
++                if final in owner:
++                    raise ValueError(
++                        f"Field '{fname}' in {type_name(self.cls)}: "
++                        f"flattened key '{final}' collides with "
++                        f"flattened field '{owner[final]}'"
++                    )
++                owner[final] = fname
++        config = self.get_config()
++        for fname, ftype in field_types.items():
++            if fname in flatten:
++                continue
++            metadata = self.metadatas.get(fname, {})
++            alias = self.__get_field_alias(
++                fname, ftype, metadata, config
++            )
++            for key in {fname, alias} - {None}:
++                if key in owner:
++                    raise ValueError(
++                        f"Field '{fname}' in {type_name(self.cls)}: "
++                        f"key '{key}' collides with flattened field "
++                        f"'{owner[key]}'"
++                    )
++
++    def _get_flatten_packer(
++        self,
++        fname: str,
++        ftype: typing.Type,
++        metadata: typing.Mapping[str, typing.Any],
++        config: typing.Type[BaseConfig],
++        force_value: bool,
++    ) -> str:
++        packer, _, _ = self._get_field_packer(
++            fname, ftype, config, force_value
++        )
++        return packer
++
++    def _add_flatten_pack_lines(
++        self,
++        fname: str,
++        ftype: typing.Type,
++        metadata: typing.Mapping[str, typing.Any],
++        config: typing.Type[BaseConfig],
++        force_value: bool,
++    ) -> None:
++        info = self._get_flatten_info(fname, ftype, metadata)
++        rename = metadata.get("flatten_rename")
++        if rename is not None:
++            self.add_line(f"_ren_{fname} = {rename!r}")
++        else:
++            self.add_line(f"_pfx_{fname} = {info.prefix!r}")
++        packer = self._get_flatten_packer(
++            fname, ftype, metadata, config, force_value
++        )
++        if info.nullable or force_value:
++            self.add_line(f"value = self.{fname}")
++        if info.nullable:
++            with self.indent("if value is not None:"):
++                self.add_line(f"for k, v in {packer}.items():")
++                with self.indent():
++                    if rename is not None:
++                        self.add_line(
++                            f"kwargs[_ren_{fname}.get(k, k)] = v"
++                        )
++                    else:
++                        self.add_line(f"kwargs[_pfx_{fname} + k] = v")
++        else:
++            self.add_line(f"for k, v in {packer}.items():")
++            with self.indent():
++                if rename is not None:
++                    self.add_line(f"kwargs[_ren_{fname}.get(k, k)] = v")
++                else:
++                    self.add_line(f"kwargs[_pfx_{fname} + k] = v")
++
++    def _build_flatten_block(
++        self,
++        fname: str,
++        ftype: typing.Type,
++        metadata: typing.Mapping[str, typing.Any],
++        info: _FlattenInfo,
++    ) -> "FieldUnpackerCodeBlock":
++        lines = CodeLines()
++        lines.append(f"_rev_{fname} = {info.reverse!r}")
++        lines.append(
++            f"_child_{fname} = {{_rev_{fname}.get(k, k): d.get(k) "
++            f"for k in _rev_{fname} "
++            f"if d.get(k, MISSING) is not MISSING}}"
++        )
++        unpacker = UnpackerRegistry.get(
++            ValueSpec(
++                type=info.inner_type,
++                expression=f"_child_{fname}",
++                builder=self,
++                field_ctx=FieldContext(name=fname, metadata={}),
++                could_be_none=False,
++            )
++        )
++        if info.nullable:
++            lines.append(f"if not _child_{fname}:")
++            with lines.indent():
++                lines.append(f"__{fname} = None")
++            lines.append("else:")
++            with lines.indent():
++                lines.append(f"__{fname} = {unpacker}")
++        else:
++            lines.append(f"__{fname} = {unpacker}")
++        return FieldUnpackerCodeBlock(lines, fname, False)
++
+     def _get_field_packer(
+         self,
+         fname: str,
+@@ -1304,7 +1616,7 @@ class FieldUnpackerCodeBlockBuilder:
+         metadata: typing.Mapping,
+         *,
+         alias: typing.Optional[str] = None,
+-    ) -> FieldUnpackerCodeBlock:
++    ) -> "FieldUnpackerCodeBlock":
+         default = self.parent.get_field_default(fname)
+         has_default = default is not MISSING
+         field_type = self.parent.get_type_name_identifier(
+diff --git a/mashumaro/helper.py b/mashumaro/helper.py
+index 5c98597..32963c5 100644
+--- a/mashumaro/helper.py
++++ b/mashumaro/helper.py
+@@ -36,15 +36,29 @@ def field_options(
+     ] = None,
+     serialization_strategy: Optional[SerializationStrategy] = None,
+     alias: Optional[str] = None,
++    flatten: bool = False,
++    flatten_prefix: Optional[Union[str, bool]] = None,
++    flatten_rename: Optional[dict[str, str]] = None,
+     **kwargs: Any,
+ ) -> dict[str, Any]:
+-    return {
++    result = {
+         "serialize": serialize,
+         "deserialize": deserialize,
+         "serialization_strategy": serialization_strategy,
+         "alias": alias,
+-        **kwargs,
+     }
++    if flatten:
++        result["flatten"] = True
++        if flatten_prefix is not None:
++            result["flatten_prefix"] = flatten_prefix
++        if flatten_rename is not None:
++            result["flatten_rename"] = flatten_rename
++    elif flatten_prefix is not None:
++        result["flatten_prefix"] = flatten_prefix
++    elif flatten_rename is not None:
++        result["flatten_rename"] = flatten_rename
++    result.update(kwargs)
++    return result
+ 
+ 
+ class _PassThrough(SerializationStrategy):
+diff --git a/tests/test_flatten.py b/tests/test_flatten.py
+new file mode 100644
+index 0000000..07002fb
+--- /dev/null
++++ b/tests/test_flatten.py
+@@ -0,0 +1,248 @@
++from dataclasses import dataclass, field
++from typing import Optional
++
++import pytest
++from typing_extensions import Annotated
++
++from mashumaro import DataClassDictMixin, field_options
++from mashumaro.config import BaseConfig
++from mashumaro.exceptions import ExtraKeysError
++from mashumaro.types import Alias
++
++
++@dataclass
++class Child:
++    a: int
++    b: str
++
++
++@dataclass
++class FlattenParent(DataClassDictMixin):
++    x: int
++    child: Child = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_basic():
++    instance = FlattenParent(1, Child(2, "x"))
++    assert instance.to_dict() == {"x": 1, "a": 2, "b": "x"}
++    assert FlattenParent.from_dict({"x": 1, "a": 2, "b": "x"}) == instance
++
++
++def test_flatten_prefix_true():
++    @dataclass
++    class P(DataClassDictMixin):
++        x: int
++        child: Child = field(metadata=field_options(flatten=True, flatten_prefix=True))
++
++    instance = P(1, Child(2, "x"))
++    assert instance.to_dict() == {"x": 1, "child_a": 2, "child_b": "x"}
++    assert P.from_dict({"x": 1, "child_a": 2, "child_b": "x"}) == instance
++
++
++def test_flatten_prefix_string():
++    @dataclass
++    class P(DataClassDictMixin):
++        child: Child = field(metadata=field_options(flatten=True, flatten_prefix="c_"))
++
++    instance = P(Child(2, "x"))
++    assert instance.to_dict() == {"c_a": 2, "c_b": "x"}
++    assert P.from_dict({"c_a": 2, "c_b": "x"}) == instance
++
++
++def test_flatten_rename():
++    @dataclass
++    class P(DataClassDictMixin):
++        child: Child = field(
++            metadata=field_options(flatten=True, flatten_rename={"a": "foo", "b": "bar"})
++        )
++
++    instance = P(Child(2, "x"))
++    assert instance.to_dict() == {"foo": 2, "bar": "x"}
++    assert P.from_dict({"foo": 2, "bar": "x"}) == instance
++
++
++def test_flatten_optional_none():
++    @dataclass
++    class P(DataClassDictMixin):
++        x: int
++        child: Optional[Child] = field(metadata=field_options(flatten=True))
++
++    assert P(1, None).to_dict() == {"x": 1}
++    assert P.from_dict({"x": 1}) == P(1, None)
++    assert P(1, Child(2, "x")).to_dict() == {"x": 1, "a": 2, "b": "x"}
++    assert P.from_dict({"x": 1, "a": 2, "b": "x"}) == P(1, Child(2, "x"))
++
++
++def test_flatten_keeps_child_config():
++    @dataclass
++    class AliasedChild:
++        a: int = field(metadata=field_options(alias="aa"))
++        b: str
++
++        class Config(BaseConfig):
++            serialize_by_alias = True
++
++    @dataclass
++    class P(DataClassDictMixin):
++        child: AliasedChild = field(metadata=field_options(flatten=True))
++
++    instance = P(AliasedChild(1, "s"))
++    assert instance.to_dict() == {"aa": 1, "b": "s"}
++    assert P.from_dict({"aa": 1, "b": "s"}) == instance
++
++
++def test_flatten_nested_flatten():
++    @dataclass
++    class Inner:
++        i1: int
++        i2: str
++
++    @dataclass
++    class Nested(DataClassDictMixin):
++        a: int
++        inner: Inner = field(metadata=field_options(flatten=True, flatten_prefix="in_"))
++
++    @dataclass
++    class P(DataClassDictMixin):
++        x: int
++        child: Nested = field(metadata=field_options(flatten=True, flatten_prefix="c_"))
++
++    instance = P(1, Nested(2, Inner(3, "s")))
++    assert instance.to_dict() == {"x": 1, "c_a": 2, "c_in_i1": 3, "c_in_i2": "s"}
++    assert P.from_dict({"x": 1, "c_a": 2, "c_in_i1": 3, "c_in_i2": "s"}) == instance
++
++
++def test_flatten_forbid_extra_keys():
++    @dataclass
++    class P(DataClassDictMixin):
++        x: int
++        child: Child = field(metadata=field_options(flatten=True))
++
++        class Config(BaseConfig):
++            forbid_extra_keys = True
++
++    assert P.from_dict({"x": 1, "a": 2, "b": "x"}) == P(1, Child(2, "x"))
++    with pytest.raises(ExtraKeysError):
++        P.from_dict({"x": 1, "a": 2, "b": "x", "zzz": 0})
++
++
++def test_flatten_non_dataclass_raises():
++    with pytest.raises(ValueError, match="expected a dataclass"):
++        @dataclass
++        class P(DataClassDictMixin):
++            child: int = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_optional_non_dataclass_raises():
++    with pytest.raises(ValueError, match="expected a dataclass"):
++        @dataclass
++        class P(DataClassDictMixin):
++            child: Optional[int] = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_prefix_rename_mutually_exclusive():
++    with pytest.raises(ValueError, match="mutually exclusive"):
++        @dataclass
++        class P(DataClassDictMixin):
++            child: Child = field(
++                metadata=field_options(
++                    flatten=True, flatten_prefix="p_", flatten_rename={"a": "x"}
++                )
++            )
++
++
++def test_flatten_invalid_prefix_type():
++    with pytest.raises(ValueError, match="must be a string or True"):
++        @dataclass
++        class P(DataClassDictMixin):
++            child: Child = field(
++                metadata=field_options(flatten=True, flatten_prefix=42)
++            )
++
++
++def test_flatten_invalid_rename_key():
++    with pytest.raises(ValueError, match="does not match any field"):
++        @dataclass
++        class P(DataClassDictMixin):
++            child: Child = field(
++                metadata=field_options(flatten=True, flatten_rename={"nope": "x"})
++            )
++
++
++def test_flatten_duplicate_rename_values():
++    with pytest.raises(ValueError, match="duplicate values"):
++        @dataclass
++        class P(DataClassDictMixin):
++            child: Child = field(
++                metadata=field_options(
++                    flatten=True, flatten_rename={"a": "x", "b": "x"}
++                )
++            )
++
++
++def test_flatten_rename_collisions():
++    with pytest.raises(ValueError, match="collides"):
++        @dataclass
++        class P(DataClassDictMixin):
++            child: Child = field(
++                metadata=field_options(flatten=True, flatten_rename={"a": "b"})
++            )
++
++
++def test_flatten_collision_with_parent_field():
++    with pytest.raises(ValueError, match="collides"):
++        @dataclass
++        class P(DataClassDictMixin):
++            a: int
++            child: Child = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_collision_with_parent_alias():
++    with pytest.raises(ValueError, match="collides"):
++        @dataclass
++        class P(DataClassDictMixin):
++            a: int = field(metadata=field_options(alias="b"))
++            child: Child = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_collision_with_annotated_alias():
++    with pytest.raises(ValueError, match="collides"):
++        @dataclass
++        class P(DataClassDictMixin):
++            x: Annotated[int, Alias("b")]
++            child: Child = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_collision_with_config_alias():
++    with pytest.raises(ValueError, match="collides"):
++        @dataclass
++        class P(DataClassDictMixin):
++            x: int
++            child: Child = field(metadata=field_options(flatten=True))
++
++            class Config(BaseConfig):
++                aliases = {"x": "a"}
++
++
++def test_flatten_collision_between_flattened_fields():
++    with pytest.raises(ValueError, match="collides"):
++        @dataclass
++        class P(DataClassDictMixin):
++            c1: Child = field(metadata=field_options(flatten=True))
++            c2: Child = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_collision_between_flattened_fields_with_prefix():
++    @dataclass
++    class P(DataClassDictMixin):
++        c1: Child = field(metadata=field_options(flatten=True, flatten_prefix="p1_"))
++        c2: Child = field(metadata=field_options(flatten=True, flatten_prefix="p2_"))
++
++    instance = P(Child(1, "a"), Child(2, "b"))
++    assert instance.to_dict() == {
++        "p1_a": 1,
++        "p1_b": "a",
++        "p2_a": 2,
++        "p2_b": "b",
++    }
++    assert P.from_dict(instance.to_dict()) == instance

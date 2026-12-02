@@ -1,0 +1,1190 @@
+diff --git a/src/index.js b/src/index.js
+index d81bc5e8..075b35d0 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -116,6 +116,11 @@ export {
+   decodeIdMap,
+   diffDocsToDelta,
+   getPathTo,
++  MapConflictError,
++  registerMapWrite,
++  scanUpdateForMapConflicts,
++  buildConflict,
++  getMapParentId,
+   Attributions,
+   filterIdMap,
+   undoContentIds,
+diff --git a/src/internals.js b/src/internals.js
+index 207a74b7..79cbaf80 100644
+--- a/src/internals.js
++++ b/src/internals.js
+@@ -19,6 +19,7 @@ export * from './utils/IdMap.js'
+ export * from './utils/AttributionManager.js'
+ export * from './utils/delta-helpers.js'
+ export * from './utils/meta.js'
++export * from './utils/MapConflicts.js'
+ export * from './ytype.js'
+ export * from './structs/AbstractStruct.js'
+ export * from './structs/GC.js'
+diff --git a/src/utils/Doc.js b/src/utils/Doc.js
+index 4e8edf5e..343a98b7 100644
+--- a/src/utils/Doc.js
++++ b/src/utils/Doc.js
+@@ -31,6 +31,11 @@ export const generateNewClientId = random.uint32
+  * @property {boolean} [DocOpts.isSuggestionDoc] Set to true if this document merely suggests
+  * changes. If this flag is not set in a suggestion document, automatic formatting changes will be
+  * displayed as suggestions, which might not be intended.
++ * @property {'allow'|'collect'|'error'} [DocOpts.mapConflictPolicy='allow'] Policy for conflicting Y.Map-style key writes
++ * within the same transaction or merged update. `'allow'` applies updates normally (no conflict
++ * detection or blocking), `'collect'` records conflicts (accessible via `getMapConflicts()` and
++ * `getMapConflictSummary()`), and `'error'` throws `MapConflictError` and blocks conflicting
++ * updates before they partially apply.
+  */
+ 
+ /**
+@@ -57,8 +62,18 @@ export class Doc extends ObservableV2 {
+   /**
+    * @param {DocOpts} opts configuration
+    */
+-  constructor ({ guid = random.uuidv4(), collectionid = null, gc = true, gcFilter = () => true, meta = null, autoLoad = false, shouldLoad = true, isSuggestionDoc = false } = {}) {
++  constructor ({ guid = random.uuidv4(), collectionid = null, gc = true, gcFilter = () => true, meta = null, autoLoad = false, shouldLoad = true, isSuggestionDoc = false, mapConflictPolicy = 'allow' } = {}) {
+     super()
++    /**
++     * Policy for conflicting Y.Map-style key writes.
++     * @type {'allow'|'collect'|'error'}
++     */
++    this.mapConflictPolicy = ['allow', 'collect', 'error'].includes(mapConflictPolicy) ? mapConflictPolicy : 'allow'
++    /**
++     * Conflicts recorded for Y.Map-style key writes.
++     * @type {Array<any>}
++     */
++    this._mapConflicts = []
+     this.gc = gc
+     this.gcFilter = gcFilter
+     this.clientID = generateNewClientId()
+@@ -228,6 +243,65 @@ export class Doc extends ObservableV2 {
+     return doc
+   }
+ 
++  /**
++   * Returns the conflicts recorded for Y.Map-style key writes (set-set and
++   * delete-set on the same key) in this document.
++   *
++   * @return {Array<Object>}
++   */
++  getMapConflicts () {
++    return this._mapConflicts.map(c => ({
++      ...c,
++      writes: c.writes.map(/** @param {any} w */ w => ({ ...w, snapshot: { ...w.snapshot } })),
++      resolution: { ...c.resolution }
++    }))
++  }
++
++  /**
++   * Returns a summary of the recorded map conflicts.
++   *
++   * @return {{ byType: Object<string, number>, byKey: Object<string, number>, byParent: Object<string, number>, bySource: Object<string, number>, count: number, total: number }}
++   */
++  getMapConflictSummary () {
++    /**
++     * @type {Object<string, number>}
++     */
++    const byType = {}
++    /**
++     * @type {Object<string, number>}
++     */
++    const byKey = {}
++    /**
++     * @type {Object<string, number>}
++     */
++    const byParent = {}
++    /**
++     * @type {Object<string, number>}
++     */
++    const bySource = {}
++    for (const c of this._mapConflicts) {
++      byType[c.type] = (byType[c.type] || 0) + 1
++      byKey[c.key] = (byKey[c.key] || 0) + 1
++      byParent[c.parentId] = (byParent[c.parentId] || 0) + 1
++      bySource[c.source] = (bySource[c.source] || 0) + 1
++    }
++    return {
++      byType,
++      byKey,
++      byParent,
++      bySource,
++      count: this._mapConflicts.length,
++      total: this._mapConflicts.length
++    }
++  }
++
++  /**
++   * Clears the recorded map conflicts.
++   */
++  clearMapConflicts () {
++    this._mapConflicts = []
++  }
++
+   /**
+    * Emit `destroy` event and unregister all event handlers.
+    */
+diff --git a/src/utils/MapConflicts.js b/src/utils/MapConflicts.js
+new file mode 100644
+index 00000000..796c99b1
+--- /dev/null
++++ b/src/utils/MapConflicts.js
+@@ -0,0 +1,580 @@
++/**
++ * Strict, deterministic conflict detection for Y.Map-style key writes.
++ *
++ * Conflicts are detected for set-set and delete-set on the same key within
++ * the same transaction or within a merged update. When the doc is configured
++ * with `mapConflictPolicy: 'collect'`, conflicts are recorded and can be
++ * inspected via `doc.getMapConflicts()` / `doc.getMapConflictSummary()`.
++ * When configured with `mapConflictPolicy: 'error'`, conflicting writes throw
++ * a `MapConflictError` (and merged updates are rejected atomically). The
++ * default policy `'allow'` never detects or blocks conflicts.
++ *
++ * @module MapConflicts
++ */
++
++import {
++  readBlockSet,
++  readIdSet,
++  Item,
++  ID,
++  UpdateDecoderV2
++} from '../internals.js'
++
++import * as decoding from 'lib0/decoding'
++
++/**
++ * A single conflicting map write.
++ *
++ * @typedef {Object} MapWrite
++ * @property {'set'|'delete'} kind
++ * @property {string} key
++ * @property {string} parentId
++ * @property {number} clientId
++ * @property {number} clock
++ * @property {any} value
++ * @property {boolean} ambiguous
++ * @property {string} contentType
++ * @property {{ summary: string }} snapshot
++ * @property {import('../ytype.js').YType} [parent]
++ */
++
++/**
++ * A recorded map conflict.
++ *
++ * @typedef {Object} MapConflict
++ * @property {string} key
++ * @property {string} parentId
++ * @property {string} type
++ * @property {string} source
++ * @property {string} message
++ * @property {Array<MapWrite>} writes
++ * @property {{ winner: string, strategy: string, deterministic: boolean }} resolution
++ * @property {boolean} ambiguous
++ */
++
++/**
++ * Error thrown when conflicting map writes are detected in `error` mode.
++ * The thrown error exposes an `conflicts` array with one entry per conflict.
++ */
++export class MapConflictError extends Error {
++  /**
++   * @param {Array<MapConflict>} conflicts
++   */
++  constructor (conflicts) {
++    const messages = conflicts.map(/** @param {MapConflict} c */ c => c.message).join('; ')
++    super(messages)
++    this.name = 'MapConflictError'
++    /**
++     * @type {Array<Object>}
++     */
++    this.conflicts = conflicts
++  }
++}
++
++/**
++ * @param {any} value
++ * @return {string}
++ */
++export const serializeValue = (value) => {
++  if (value === null || value === undefined) {
++    return String(value)
++  }
++  if (value instanceof Uint8Array) {
++    return '<Uint8Array>'
++  }
++  if (typeof value === 'object') {
++    const constructorName = value.constructor?.name ?? 'object'
++    if (constructorName === 'YType') {
++      return '<YType>'
++    }
++    if (constructorName === 'Doc') {
++      return '<Doc>'
++    }
++    try {
++      return JSON.stringify(value)
++    } catch {
++      return String(value)
++    }
++  }
++  return String(value)
++}
++
++/**
++ * Compute a stable, path-like string identifier for the parent map of a write.
++ *
++ * @param {import('../ytype.js').YType} type
++ * @return {string}
++ */
++export const getMapParentId = (type) => {
++  /**
++   * @type {Array<string>}
++   */
++  const parts = []
++  /**
++   * @type {import('../ytype.js').YType}
++   */
++  let t = type
++  while (t._item !== null && t._item.parent !== null) {
++    const item = t._item
++    const parent = item.parent
++    if (parent && typeof parent === 'object' && parent.constructor.name === 'YType') {
++      const key = item.parentSub
++      parts.unshift(key !== null && key !== undefined ? String(key) : `item:${item.id.client}:${item.id.clock}`)
++      t = /** @type {import('../ytype.js').YType} */ (parent)
++    } else {
++      break
++    }
++  }
++  let rootKey = 'root'
++  if (t.doc) {
++    for (const [k, v] of t.doc.share) {
++      if (v === t) {
++        rootKey = k === '' ? 'root' : k
++        break
++      }
++    }
++  }
++  parts.unshift(rootKey)
++  return parts.join('/')
++}
++
++/**
++ * Build the human-readable summary for a single write.
++ *
++ * @param {MapWrite} write
++ * @return {string}
++ */
++export const buildWriteSummary = (write) => {
++  if (write.kind === 'delete') {
++    return `delete "${write.key}" by client ${write.clientId}`
++  }
++  if (write.contentType === 'ContentDeleted') {
++    return `set "${write.key}" = <deleted> by client ${write.clientId}`
++  }
++  return `set "${write.key}" = ${serializeValue(write.value)} by client ${write.clientId}`
++}
++
++/**
++ * Determine the winning write for a conflict. The winner is the write that
++ * represents the final state of the key: for the local case it is the last
++ * write in transaction order, for remote cases it is the write that
++ * integrates last (smallest client id, delete beats set on ties).
++ *
++ * @param {Array<MapWrite>} writes
++ * @return {number}
++ */
++export const computeWinnerIndex = (writes) => {
++  if (writes.length === 0) return 0
++  let bestIndex = 0
++  for (let i = 1; i < writes.length; i++) {
++    const w = writes[i]
++    const b = writes[bestIndex]
++    if (w.clientId < b.clientId) {
++      bestIndex = i
++      continue
++    }
++    if (w.clientId > b.clientId) {
++      continue
++    }
++    if (w.clock > b.clock) {
++      bestIndex = i
++    } else if (w.clock === b.clock && w.kind === 'delete' && b.kind === 'set') {
++      bestIndex = i
++    }
++  }
++  return bestIndex
++}
++
++/**
++ * Build a conflict object from a list of writes.
++ *
++ * @param {Object} options
++ * @param {Array<MapWrite>} options.writes
++ * @param {string} options.type
++ * @param {string} options.source
++ * @return {MapConflict}
++ */
++export const buildConflict = ({ writes, type, source }) => {
++  const first = writes[0]
++  const winnerIndex = computeWinnerIndex(writes)
++  const winner = writes[winnerIndex]
++  const ambiguous = writes.some(w => w.ambiguous === true)
++  const strategy = source === 'local' ? 'last-write-wins' : 'deterministic-integration-order'
++  const conflict = {
++    key: first.key,
++    parentId: first.parentId,
++    type,
++    source,
++    message: `${type} conflict on key "${first.key}" in parent "${first.parentId}" (${writes.length} writes)`,
++    writes: writes.map(w => {
++      const { parent, ...rest } = w
++      return { ...rest, snapshot: { ...w.snapshot } }
++    }),
++    resolution: {
++      winner: `write-${winnerIndex}`,
++      strategy,
++      deterministic: true
++    },
++    ambiguous
++  }
++  return conflict
++}
++
++/**
++ * Determine the conflict type for a list of writes. Returns null when the
++ * writes do not conflict.
++ *
++ * @param {Array<MapWrite>} writes
++ * @return {string|null}
++ */
++export const classifyWrites = (writes) => {
++  const sets = writes.filter(w => w.kind === 'set').length
++  const deletes = writes.filter(w => w.kind === 'delete').length
++  if (sets >= 2) {
++    return 'set-set'
++  }
++  if (sets >= 1 && deletes >= 1) {
++    return 'delete-set'
++  }
++  return null
++}
++
++/**
++ * Update the existing conflict object in place with the latest writes.
++ *
++ * @param {MapConflict} conflict
++ * @param {Array<MapWrite>} writes
++ * @param {string} type
++ * @param {string} source
++ */
++export const updateConflict = (conflict, writes, type, source) => {
++  const first = writes[0]
++  const winnerIndex = computeWinnerIndex(writes)
++  conflict.key = first.key
++  conflict.parentId = first.parentId
++  conflict.type = type
++  conflict.source = source
++  conflict.message = `${type} conflict on key "${first.key}" in parent "${first.parentId}" (${writes.length} writes)`
++  conflict.writes = writes.map(w => {
++    const { parent, ...rest } = w
++    return { ...rest, snapshot: { ...w.snapshot } }
++  })
++  conflict.resolution = {
++    winner: `write-${winnerIndex}`,
++    strategy: source === 'local' ? 'last-write-wins' : 'deterministic-integration-order',
++    deterministic: true
++  }
++  conflict.ambiguous = writes.some(w => w.ambiguous === true)
++  return conflict
++}
++
++/**
++ * Record a write for a transaction and return the conflict(s) if any.
++ *
++ * @param {import('../utils/Doc.js').Doc} doc
++ * @param {import('../utils/Transaction.js').Transaction} transaction
++ * @param {MapWrite} write
++ * @return {Array<MapConflict>|null}
++ */
++export const registerMapWrite = (doc, transaction, write) => {
++  const parent = write.parent
++  const key = write.key
++  /**
++   * @type {Map<string, { writes: Array<MapWrite>, conflict: MapConflict|null }> | undefined}
++   */
++  let parentMap = transaction.mapWrites.get(/** @type {import('../ytype.js').YType} */ (write.parent))
++  if (parentMap === undefined) {
++    parentMap = new Map()
++    transaction.mapWrites.set(/** @type {import('../ytype.js').YType} */ (write.parent), parentMap)
++  }
++  /** @type {{ writes: Array<MapWrite>, conflict: MapConflict|null } | undefined} */
++  let entry = parentMap.get(key)
++  if (entry === undefined) {
++    entry = { writes: [], conflict: null }
++    parentMap.set(key, entry)
++  }
++  entry.writes.push(write)
++  const type = classifyWrites(entry.writes)
++  if (type === null) {
++    return null
++  }
++  if (entry.conflict === null) {
++    entry.conflict = buildConflict({ writes: entry.writes, type, source: 'local' })
++    if (doc.mapConflictPolicy === 'collect') {
++      doc._mapConflicts.push(entry.conflict)
++    }
++  } else {
++    updateConflict(entry.conflict, entry.writes, type, 'local')
++  }
++  return [entry.conflict]
++}
++
++/**
++ * Read the parent map key of a blockset item.
++ *
++ * @param {import('../structs/Item.js').Item} item
++ * @return {string}
++ */
++export const parentKeyOfItem = (item) => {
++  const parent = item.parent
++  if (typeof parent === 'string') {
++    return parent === '' ? 'root' : parent
++  }
++  if (parent instanceof ID) {
++    return `nested:${parent.client}:${parent.clock}`
++  }
++  if (parent && parent.constructor?.name === 'YType') {
++    return getMapParentId(parent)
++  }
++  return 'unknown'
++}
++
++/**
++ * Check whether a content object involves Yjs types or subdocs.
++ *
++ * @param {any} content
++ * @return {boolean}
++ */
++export const isContentAmbiguous = (content) => {
++  if (content === null || content === undefined) return false
++  const constructorName = content.constructor?.name ?? ''
++  return constructorName === 'ContentType' || constructorName === 'ContentDoc'
++}
++
++/**
++ * Serialize a content object to a value for the snapshot summary.
++ *
++ * @param {any} content
++ * @return {any}
++ */
++export const contentToValue = (content) => {
++  if (content === null || content === undefined) return undefined
++  if (typeof content.getContent === 'function') {
++    try {
++      return content.getContent()[0]
++    } catch {
++      return undefined
++    }
++  }
++  return undefined
++}
++
++/**
++ * Scan an update for conflicting map writes (set-set / delete-set).
++ *
++ * @param {import('../utils/Doc.js').Doc} doc
++ * @param {Uint8Array} update
++ * @param {typeof import('../utils/UpdateDecoder.js').UpdateDecoderV2 | typeof import('../utils/UpdateDecoder.js').UpdateDecoderV1} [YDecoder]
++ * @return {Array<MapConflict>}
++ */
++export const scanUpdateForMapConflicts = (doc, update, YDecoder = UpdateDecoderV2) => {
++  const policy = doc.mapConflictPolicy ?? 'allow'
++  if (policy === 'allow') {
++    return []
++  }
++  const decoder = new (YDecoder ?? UpdateDecoderV2)(decoding.createDecoder(update))
++  const ss = readBlockSet(decoder)
++
++  /**
++   * @type {Array<import('../structs/Item.js').Item>}
++   */
++  const items = []
++  ss.clients.forEach((ranges) => {
++    for (const block of ranges.refs) {
++      if (block instanceof Item) {
++        items.push(block)
++      }
++    }
++  })
++
++  const store = doc.store
++
++  // Filter out items that are already known to the doc (already applied).
++  // Conflicts are only relevant for new writes contained in the update.
++  const knownItemIds = new Set()
++  store.clients.forEach((structs, client) => {
++    for (const struct of structs) {
++      knownItemIds.add(`${client}:${struct.id.clock}`)
++    }
++  })
++  const newItems = items.filter(item => !knownItemIds.has(`${item.id.client}:${item.id.clock}`))
++
++  // index items by id for origin lookups
++  const itemsById = new Map()
++  for (const item of newItems) {
++    itemsById.set(`${item.id.client}:${item.id.clock}`, item)
++  }
++
++  /** @param {ID} id */
++  const findItemInStore = (id) => {
++    const structs = store.clients.get(id.client)
++    if (!structs) return null
++    for (const struct of structs) {
++      if (struct instanceof Item && struct.id.clock === id.clock) {
++        return struct
++      }
++    }
++    return null
++  }
++
++  /**
++   * Resolve the parent key of an item (inherits from the left item when the
++   * item does not carry its own parentSub).
++   *
++   * @param {import('../structs/Item.js').Item} item
++   * @return {{ parentKey: string, key: string, ambiguous: boolean, contentType: string, value: any } | null}
++   */
++  const resolveMapWrite = (item) => {
++    if (item.parentSub !== null && item.parentSub !== undefined) {
++      return {
++        parentKey: parentKeyOfItem(item),
++        key: item.parentSub,
++        ambiguous: isContentAmbiguous(item.content),
++        contentType: item.content?.constructor?.name ?? 'unknown',
++        value: contentToValue(item.content)
++      }
++    }
++    // inherit from the left (origin) item
++    if (item.origin !== null && item.origin !== undefined) {
++      const left = itemsById.get(`${item.origin.client}:${item.origin.clock}`) ?? findItemInStore(item.origin)
++      if (left && left.parentSub !== null && left.parentSub !== undefined) {
++        return {
++          parentKey: parentKeyOfItem(left),
++          key: left.parentSub,
++          ambiguous: isContentAmbiguous(item.content),
++          contentType: item.content?.constructor?.name ?? 'unknown',
++          value: contentToValue(item.content)
++        }
++      }
++    }
++    return null
++  }
++
++  /**
++   * @type {Array<MapWrite>}
++   */
++  const setWrites = []
++  for (const item of newItems) {
++    const resolved = resolveMapWrite(item)
++    if (resolved === null) continue
++    const content = item.content
++    const write = /** @type {MapWrite} */ ({
++      kind: 'set',
++      key: resolved.key,
++      parentId: resolved.parentKey,
++      clientId: item.id.client,
++      clock: item.id.clock,
++      value: resolved.value,
++      ambiguous: resolved.ambiguous,
++      contentType: resolved.contentType,
++      snapshot: { summary: '' }
++    })
++    write.snapshot.summary = buildWriteSummary(write)
++    setWrites.push(write)
++  }
++
++  // set-write counts per group, used to skip implicit deletes
++  const setCountByGid = new Map()
++  for (const w of setWrites) {
++    const gid = `${w.parentId}::${w.key}`
++    setCountByGid.set(gid, (setCountByGid.get(gid) || 0) + 1)
++  }
++
++  // read the delete set
++  const ds = readIdSet(decoder)
++  /**
++   * @type {Array<MapWrite>}
++   */
++  const deleteWrites = []
++  ds.clients.forEach((ranges, client) => {
++    for (const range of ranges.getIds()) {
++      const clockEnd = range.clock + range.len
++      // first: look at the update's own items
++      for (const w of setWrites) {
++        if (w.clientId === client && w.clock >= range.clock && w.clock < clockEnd) {
++          const gid = `${w.parentId}::${w.key}`
++          if ((setCountByGid.get(gid) || 0) >= 2) {
++            // implicit delete (set-set), not a separate delete-set conflict
++            continue
++          }
++          deleteWrites.push(/** @type {MapWrite} */ ({
++            kind: 'delete',
++            key: w.key,
++            parentId: w.parentId,
++            clientId: w.clientId,
++            clock: w.clock,
++            value: undefined,
++            ambiguous: w.ambiguous,
++            contentType: w.contentType,
++            snapshot: { summary: `delete "${w.key}" by client ${w.clientId}` }
++          }))
++        }
++      }
++      // second: look at the doc store for items not in the update
++      const structs = store.clients.get(client) ?? []
++      for (const struct of structs) {
++        if (!(struct instanceof Item)) continue
++        if (struct.parentSub === null || struct.parentSub === undefined) continue
++        if (struct.id.clock >= range.clock && struct.id.clock < clockEnd) {
++          const gid = `${parentKeyOfItem(struct)}::${struct.parentSub}`
++          if ((setCountByGid.get(gid) || 0) >= 2) {
++            continue
++          }
++          deleteWrites.push(/** @type {MapWrite} */ ({
++            kind: 'delete',
++            key: struct.parentSub,
++            parentId: parentKeyOfItem(struct),
++            clientId: client,
++            clock: struct.id.clock,
++            value: undefined,
++            ambiguous: isContentAmbiguous(struct.content),
++            contentType: struct.content?.constructor?.name ?? 'unknown',
++            snapshot: { summary: `delete "${struct.parentSub}" by client ${client}` }
++          }))
++        }
++      }
++    }
++  })
++
++  // group by (parentId, key)
++  /**
++   * @type {Map<string, { key: string, parentId: string, writes: Array<MapWrite> }>}
++   */
++  const groups = new Map()
++  for (const w of [...setWrites, ...deleteWrites]) {
++    const gid = `${w.parentId}::${w.key}`
++    let group = groups.get(gid)
++    if (group === undefined) {
++      group = { key: w.key, parentId: w.parentId, writes: [] }
++      groups.set(gid, group)
++    }
++    group.writes.push(w)
++  }
++
++  /**
++   * @type {Array<MapConflict>}
++   */
++  const conflicts = []
++  for (const group of groups.values()) {
++    const type = classifyWrites(group.writes)
++    if (type === null) continue
++    // source: distinct client ids
++    const clientIds = new Set(group.writes.map(w => w.clientId))
++    let source
++    if (clientIds.size === 1) {
++      source = clientIds.has(doc.clientID) ? 'local' : 'remote'
++    } else {
++      source = 'mixed'
++    }
++    conflicts.push(buildConflict({ writes: group.writes, type, source }))
++  }
++
++  // record conflicts on the doc
++  if (conflicts.length > 0 && policy === 'collect') {
++    doc._mapConflicts.push(...conflicts)
++  }
++  if (policy === 'error' && conflicts.length > 0) {
++    throw new MapConflictError(conflicts)
++  }
++  return conflicts
++}
+diff --git a/src/utils/Transaction.js b/src/utils/Transaction.js
+index d1a3a4e7..485e1632 100644
+--- a/src/utils/Transaction.js
++++ b/src/utils/Transaction.js
+@@ -113,6 +113,12 @@ export class Transaction {
+      * @type {boolean}
+      */
+     this.local = local
++    /**
++     * Tracks Y.Map-style key writes within this transaction.
++     * Maps parent YType -> (key -> { writes: Array<Object>, conflict: Object|null })
++     * @type {Map<import('../ytype.js').YType, Map<string, { writes: Array<any>, conflict: any|null }>>}
++     */
++    this.mapWrites = new Map()
+     /**
+      * @type {Set<Doc>}
+      */
+diff --git a/src/utils/encoding.js b/src/utils/encoding.js
+index 1cb6bf25..d3e2cc77 100644
+--- a/src/utils/encoding.js
++++ b/src/utils/encoding.js
+@@ -42,6 +42,7 @@ import {
+ 
+ import * as encoding from 'lib0/encoding'
+ import * as decoding from 'lib0/decoding'
++import { scanUpdateForMapConflicts } from './MapConflicts.js'
+ import * as map from 'lib0/map'
+ import * as math from 'lib0/math'
+ import * as array from 'lib0/array'
+@@ -422,7 +423,8 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = n
+     if (retry) {
+       const update = /** @type {{update: Uint8Array}} */ (store.pendingStructs).update
+       store.pendingStructs = null
+-      applyUpdateV2(transaction.doc, update)
++      const retryDecoder = decoding.createDecoder(update)
++      readUpdateV2(retryDecoder, transaction.doc, null, new UpdateDecoderV2(retryDecoder))
+     }
+   }, transactionOrigin, false)
+ 
+@@ -452,6 +454,7 @@ export const readUpdate = (decoder, ydoc, transactionOrigin) => readUpdateV2(dec
+  * @function
+  */
+ export const applyUpdateV2 = (ydoc, update, transactionOrigin, YDecoder = UpdateDecoderV2) => {
++  scanUpdateForMapConflicts(ydoc, update, YDecoder)
+   const decoder = decoding.createDecoder(update)
+   readUpdateV2(decoder, ydoc, transactionOrigin, new YDecoder(decoder))
+ }
+diff --git a/src/ytype.js b/src/ytype.js
+index b90f4faa..97a646e3 100644
+--- a/src/ytype.js
++++ b/src/ytype.js
+@@ -23,6 +23,7 @@ import {
+ } from './internals.js'
+ 
+ import * as contentType from './structs/ContentType.js'
++import { registerMapWrite, buildWriteSummary, getMapParentId, isContentAmbiguous, MapConflictError } from './utils/MapConflicts.js'
+ 
+ import * as traits from 'lib0/traits'
+ import * as delta from 'lib0/delta'
+@@ -1740,6 +1741,27 @@ export const typeListDelete = (transaction, parent, index, length) => {
+ export const typeMapDelete = (transaction, parent, key) => {
+   const c = parent._map.get(key)
+   if (c !== undefined) {
++    const doc = transaction.doc
++    const policy = doc.mapConflictPolicy ?? 'allow'
++    if (policy !== 'allow') {
++      const write = /** @type {import('./utils/MapConflicts.js').MapWrite} */ ({
++        kind: 'delete',
++        key,
++        parent,
++        parentId: getMapParentId(parent),
++        clientId: doc.clientID,
++        clock: c.id.clock,
++        value: undefined,
++        ambiguous: isContentAmbiguous(c.content),
++        contentType: c.content?.constructor?.name ?? 'unknown',
++        snapshot: { summary: '' }
++      })
++      write.snapshot.summary = buildWriteSummary(write)
++      const conflicts = registerMapWrite(doc, transaction, write)
++      if (conflicts !== null && policy === 'error') {
++        throw new MapConflictError(conflicts)
++      }
++    }
+     c.delete(transaction)
+   }
+ }
+@@ -1785,6 +1807,26 @@ export const typeMapSet = (transaction, parent, key, value) => {
+         }
+     }
+   }
++  const policy = doc.mapConflictPolicy ?? 'allow'
++  if (policy !== 'allow') {
++    const write = /** @type {import('./utils/MapConflicts.js').MapWrite} */ ({
++      kind: 'set',
++      key,
++      parent,
++      parentId: getMapParentId(parent),
++      clientId: ownClientId,
++      clock: getState(doc.store, ownClientId),
++      value,
++      ambiguous: value instanceof YType || value instanceof Doc,
++      contentType: content?.constructor?.name ?? 'unknown',
++      snapshot: { summary: '' }
++    })
++    write.snapshot.summary = buildWriteSummary(write)
++    const conflicts = registerMapWrite(doc, transaction, write)
++    if (conflicts !== null && policy === 'error') {
++      throw new MapConflictError(conflicts)
++    }
++  }
+   new Item(createID(ownClientId, getState(doc.store, ownClientId)), left, left && left.lastId, null, null, parent, key, content).integrate(transaction, 0)
+ }
+ 
+diff --git a/tests/index.js b/tests/index.js
+index 83b536e0..8c33f7df 100644
+--- a/tests/index.js
++++ b/tests/index.js
+@@ -8,6 +8,7 @@ import * as encoding from './encoding.tests.js'
+ import * as undoredo from './undo-redo.tests.js'
+ import * as compatibility from './compatibility.tests.js'
+ import * as doc from './doc.tests.js'
++import * as mapConflicts from './map-conflicts.tests.js'
+ import * as snapshot from './snapshot.tests.js'
+ import * as updates from './updates.tests.js'
+ import * as relativePositions from './relativePositions.tests.js'
+@@ -25,7 +26,7 @@ if (isBrowser) {
+ }
+ 
+ const tests = {
+-  doc, map, array, text, xml, encoding, undoredo, compatibility, snapshot, updates, relativePositions, idset, idmap, attribution, delta
++  doc, map, array, text, xml, encoding, undoredo, compatibility, snapshot, updates, relativePositions, idset, idmap, attribution, delta, mapConflicts
+ }
+ 
+ const run = async () => {
+diff --git a/tests/map-conflicts.tests.js b/tests/map-conflicts.tests.js
+new file mode 100644
+index 00000000..df29ec16
+--- /dev/null
++++ b/tests/map-conflicts.tests.js
+@@ -0,0 +1,333 @@
++import * as Y from '../src/index.js'
++import * as t from 'lib0/testing'
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testLocalSetSetErrorMode = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'error' })
++  const map = doc.get()
++  t.fails(() => {
++    doc.transact(() => {
++      map.setAttr('k', 1)
++      map.setAttr('k', 2)
++    })
++  })
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testLocalSetSetErrorModeConflicts = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'error' })
++  const map = doc.get()
++  let threw = null
++  try {
++    doc.transact(() => {
++      map.setAttr('k', 1)
++      map.setAttr('k', 2)
++    })
++  } catch (e) {
++    threw = e
++  }
++  t.assert(threw instanceof Y.MapConflictError)
++  t.assert(Array.isArray(threw.conflicts))
++  t.assert(threw.conflicts.length === 1)
++  t.compare(threw.conflicts[0].type, 'set-set')
++  t.compare(threw.conflicts[0].key, 'k')
++  t.compare(threw.conflicts[0].source, 'local')
++  t.assert(typeof threw.conflicts[0].message === 'string' && threw.conflicts[0].message.length > 0)
++  t.assert(threw.conflicts[0].resolution.strategy.length > 0)
++  t.assert(typeof threw.conflicts[0].resolution.deterministic === 'boolean')
++  t.assert(threw.conflicts[0].writes.length >= 2)
++  for (const w of threw.conflicts[0].writes) {
++    t.assert(typeof w.snapshot?.summary === 'string' && w.snapshot.summary.length > 0)
++  }
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testLocalSetSetCollectMode = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const map = doc.get()
++  doc.transact(() => {
++    map.setAttr('k', 1)
++    map.setAttr('k', 2)
++  })
++  const conflicts = doc.getMapConflicts()
++  t.assert(conflicts.length === 1)
++  t.compare(conflicts[0].type, 'set-set')
++  t.compare(conflicts[0].key, 'k')
++  t.compare(conflicts[0].source, 'local')
++  const summary = doc.getMapConflictSummary()
++  t.compare(summary.byType['set-set'], 1)
++  t.compare(summary.byKey['k'], 1)
++  t.compare(summary.bySource['local'], 1)
++  t.assert(typeof summary.byParent === 'object')
++  t.assert(typeof summary.count === 'number' || typeof summary.total === 'number')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testLocalSetSetAllowMode = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'allow' })
++  const map = doc.get()
++  doc.transact(() => {
++    map.setAttr('k', 1)
++    map.setAttr('k', 2)
++  })
++  t.assert(doc.getMapConflicts().length === 0)
++  t.compare(map.getAttr('k'), 2)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testLocalDeleteSetCollectMode = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const map = doc.get()
++  doc.transact(() => {
++    map.setAttr('k', 1)
++    map.deleteAttr('k')
++  })
++  const conflicts = doc.getMapConflicts()
++  t.assert(conflicts.length === 1)
++  t.compare(conflicts[0].type, 'delete-set')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testLocalDeleteSetErrorMode = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'error' })
++  const map = doc.get()
++  t.fails(() => {
++    doc.transact(() => {
++      map.setAttr('k', 1)
++      map.deleteAttr('k')
++    })
++  })
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testLocalDeleteThenSet = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const map = doc.get()
++  map.setAttr('k', 1)
++  doc.transact(() => {
++    map.deleteAttr('k')
++    map.setAttr('k', 2)
++  })
++  const conflicts = doc.getMapConflicts()
++  t.assert(conflicts.length === 1)
++  t.compare(conflicts[0].type, 'delete-set')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testAmbiguousNestedType = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const map = doc.get()
++  doc.transact(() => {
++    map.setAttr('k', new Y.Type())
++    map.setAttr('k', new Y.Type())
++  })
++  const conflicts = doc.getMapConflicts()
++  t.assert(conflicts.length === 1)
++  t.assert(conflicts[0].ambiguous === true)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testAmbiguousSubdoc = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const map = doc.get()
++  doc.transact(() => {
++    map.setAttr('k', new Y.Doc({ guid: 'sub-a' }))
++    map.setAttr('k', new Y.Doc({ guid: 'sub-b' }))
++  })
++  const conflicts = doc.getMapConflicts()
++  t.assert(conflicts.length === 1)
++  t.assert(conflicts[0].ambiguous === true)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMergedUpdateSetSet = _tc => {
++  const docA = new Y.Doc()
++  const mapA = docA.get()
++  docA.transact(() => {
++    mapA.setAttr('k', 1)
++  })
++  const updateA = Y.encodeStateAsUpdate(docA)
++
++  const docB = new Y.Doc()
++  const mapB = docB.get()
++  docB.transact(() => {
++    mapB.setAttr('k', 2)
++  })
++  const updateB = Y.encodeStateAsUpdate(docB)
++
++  const merged = Y.mergeUpdates([updateA, updateB])
++
++  const docC = new Y.Doc({ mapConflictPolicy: 'collect' })
++  Y.applyUpdate(docC, merged)
++  const conflicts = docC.getMapConflicts()
++  t.assert(conflicts.length >= 1)
++  t.compare(conflicts[0].type, 'set-set')
++  t.compare(conflicts[0].source, 'mixed')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMergedUpdateSetSetErrorMode = _tc => {
++  const docA = new Y.Doc()
++  const mapA = docA.get()
++  docA.transact(() => {
++    mapA.setAttr('k', 1)
++  })
++  const updateA = Y.encodeStateAsUpdate(docA)
++
++  const docB = new Y.Doc()
++  const mapB = docB.get()
++  docB.transact(() => {
++    mapB.setAttr('k', 2)
++  })
++  const updateB = Y.encodeStateAsUpdate(docB)
++
++  const merged = Y.mergeUpdates([updateA, updateB])
++
++  const docC = new Y.Doc({ mapConflictPolicy: 'error' })
++  t.fails(() => {
++    Y.applyUpdate(docC, merged)
++  })
++  // atomic: nothing applied
++  t.assert(docC.get().getAttr('k') === undefined)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMergedUpdateDeleteSet = _tc => {
++  const docA = new Y.Doc()
++  const mapA = docA.get()
++  docA.transact(() => {
++    mapA.setAttr('k', 1)
++  })
++  const updateA = Y.encodeStateAsUpdate(docA)
++
++  const docB = new Y.Doc()
++  Y.applyUpdate(docB, updateA)
++  const mapB = docB.get()
++  docB.transact(() => {
++    mapB.deleteAttr('k')
++  })
++  const updateB = Y.encodeStateAsUpdate(docB)
++
++  const merged = Y.mergeUpdates([updateA, updateB])
++
++  const docC = new Y.Doc({ mapConflictPolicy: 'collect' })
++  Y.applyUpdate(docC, merged)
++  const conflicts = docC.getMapConflicts()
++  t.assert(conflicts.length >= 1)
++  t.compare(conflicts[0].type, 'delete-set')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMergedUpdateDeleteSetErrorMode = _tc => {
++  const docA = new Y.Doc()
++  const mapA = docA.get()
++  docA.transact(() => {
++    mapA.setAttr('k', 1)
++  })
++  const updateA = Y.encodeStateAsUpdate(docA)
++
++  const docB = new Y.Doc()
++  Y.applyUpdate(docB, updateA)
++  const mapB = docB.get()
++  docB.transact(() => {
++    mapB.deleteAttr('k')
++  })
++  const updateB = Y.encodeStateAsUpdate(docB)
++
++  const merged = Y.mergeUpdates([updateA, updateB])
++
++  const docC = new Y.Doc({ mapConflictPolicy: 'error' })
++  t.fails(() => {
++    Y.applyUpdate(docC, merged)
++  })
++  t.assert(docC.get().getAttr('k') === undefined)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testGetMapConflictSummary = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const map = doc.get('root')
++  doc.transact(() => {
++    map.setAttr('k1', 1)
++    map.setAttr('k1', 2)
++    map.setAttr('k2', 1)
++    map.setAttr('k2', 2)
++  })
++  const summary = doc.getMapConflictSummary()
++  t.compare(summary.count, 2)
++  t.compare(summary.byType['set-set'], 2)
++  t.compare(summary.byKey['k1'], 1)
++  t.compare(summary.byKey['k2'], 1)
++  t.compare(summary.bySource['local'], 2)
++  t.assert(typeof summary.byParent === 'object')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testSummaryFieldsArePlainObjects = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const map = doc.get()
++  doc.transact(() => {
++    map.setAttr('k', 1)
++    map.setAttr('k', 2)
++  })
++  const summary = doc.getMapConflictSummary()
++  t.assert(!Array.isArray(summary.byType))
++  t.assert(!Array.isArray(summary.byKey))
++  t.assert(!Array.isArray(summary.byParent))
++  t.assert(!Array.isArray(summary.bySource))
++  t.assert(typeof summary.byType === 'object' && summary.byType.constructor === Object)
++  t.assert(typeof summary.byKey === 'object' && summary.byKey.constructor === Object)
++  t.assert(typeof summary.byParent === 'object' && summary.byParent.constructor === Object)
++  t.assert(typeof summary.bySource === 'object' && summary.bySource.constructor === Object)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testLocalConflictMergedIntoUpdate = _tc => {
++  // a single-peer update containing a set-set (written in allow mode) is detected on apply
++  const docA = new Y.Doc()
++  const mapA = docA.get()
++  docA.transact(() => {
++    mapA.setAttr('k', 1)
++    mapA.setAttr('k', 2)
++  })
++  const updateA = Y.encodeStateAsUpdate(docA)
++
++  const docB = new Y.Doc({ mapConflictPolicy: 'collect' })
++  Y.applyUpdate(docB, updateA)
++  const conflicts = docB.getMapConflicts()
++  t.assert(conflicts.length >= 1)
++  t.compare(conflicts[0].type, 'set-set')
++  t.compare(conflicts[0].source, 'remote')
++}

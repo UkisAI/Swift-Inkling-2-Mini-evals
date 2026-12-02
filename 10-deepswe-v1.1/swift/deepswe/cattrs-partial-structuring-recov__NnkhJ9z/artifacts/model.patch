@@ -1,0 +1,404 @@
+diff --git a/src/cattrs/__init__.py b/src/cattrs/__init__.py
+index 2252272..21d9eae 100644
+--- a/src/cattrs/__init__.py
++++ b/src/cattrs/__init__.py
+@@ -1,6 +1,7 @@
+ from typing import Final
+ 
+ from .converters import BaseConverter, Converter, GenConverter, UnstructureStrategy
++from .partial import PartialResult
+ from .errors import (
+     AttributeValidationNote,
+     BaseValidationError,
+@@ -26,6 +27,7 @@ __all__ = [
+     "IterableValidationNote",
+     "SimpleStructureHook",
+     "StructureHandlerNotFoundError",
++    "PartialResult",
+     "UnstructureStrategy",
+     "get_structure_hook",
+     "get_unstructure_hook",
+@@ -35,6 +37,7 @@ __all__ = [
+     "register_structure_hook_func",
+     "register_unstructure_hook",
+     "register_unstructure_hook_func",
++    "partial_structure",
+     "structure",
+     "structure_attrs_fromdict",
+     "structure_attrs_fromtuple",
+@@ -46,6 +49,7 @@ __all__ = [
+ global_converter: Final = Converter()
+ 
+ unstructure = global_converter.unstructure
++partial_structure = global_converter.partial_structure
+ structure = global_converter.structure
+ structure_attrs_fromtuple = global_converter.structure_attrs_fromtuple
+ structure_attrs_fromdict = global_converter.structure_attrs_fromdict
+diff --git a/src/cattrs/converters.py b/src/cattrs/converters.py
+index 54d67a4..d21fb07 100644
+--- a/src/cattrs/converters.py
++++ b/src/cattrs/converters.py
+@@ -101,6 +101,7 @@ from .typealiases import (
+     is_type_alias,
+     type_alias_structure_factory,
+ )
++from .partial import partial_structure as _partial_structure
+ from .types import SimpleStructureHook
+ 
+ __all__ = ["BaseConverter", "Converter", "GenConverter", "UnstructureStrategy"]
+@@ -590,6 +591,16 @@ class BaseConverter:
+         """Convert unstructured Python data structures to structured data."""
+         return self._structure_func.dispatch(cl)(obj, cl)
+ 
++    def partial_structure(self, obj: UnstructuredValue, cl: type[T]) -> "PartialResult":
++        """Convert unstructured Python data structures to structured data,
++        recovering partial results where possible.
++
++        Returns a `PartialResult` with the partially structured value, the names of
++        the fields that were successfully structured, the fields that failed, and
++        the errors encountered.  Never raises for structuring failures.
++        """
++        return _partial_structure(self, obj, cl)
++
+     def get_structure_hook(self, type: Any, cache_result: bool = True) -> StructureHook:
+         """Get the structure hook for the given type.
+ 
+diff --git a/src/cattrs/partial.py b/src/cattrs/partial.py
+new file mode 100644
+index 0000000..d307221
+--- /dev/null
++++ b/src/cattrs/partial.py
+@@ -0,0 +1,333 @@
++"""Partial structuring support.
++
++Provides a `partial_structure` entry point that recovers as much structure as
++possible from (possibly broken) input, instead of raising.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field as _dataclass_field
++from typing import Any, Mapping
++
++from attrs import NOTHING, Factory
++
++from ._compat import (
++    ExceptionGroup,
++    adapted_fields,
++    get_origin,
++    has,
++    is_typeddict,
++)
++from .errors import (
++    AttributeValidationNote,
++    ClassValidationError,
++    ForbiddenExtraKeysError,
++)
++from .gen._shared import find_structure_handler
++from .gen.typeddicts import _adapted_fields as _adapted_typeddict_fields
++from .gen.typeddicts import _required_keys as _typeddict_required_keys
++
++__all__ = ["PartialResult"]
++
++
++@dataclass(frozen=True, slots=True)
++class PartialResult:
++    """The result of a partial structuring.
++
++    :param value: The partially structured object, or `None` if no value can be
++        produced.
++    :param is_complete: Whether structuring was complete (no failed fields and no
++        extra keys when `forbid_extra_keys` is set).
++    :param structured_fields: Names of fields successfully structured from input.
++    :param failed_fields: Names of fields that failed to structure (or were absent
++        from input).
++    :param errors: An exception describing all failures, or `None` if complete.
++    :param error_map: A mapping of field names to the exceptions that caused them
++        to fail.
++    """
++
++    value: Any
++    is_complete: bool
++    structured_fields: frozenset
++    failed_fields: frozenset
++    errors: Exception | None
++    error_map: dict
++
++    _converter: Any = _dataclass_field(default=None, repr=False, compare=False)
++    _cl: Any = _dataclass_field(default=None, repr=False, compare=False)
++    _fields: Any = _dataclass_field(default=None, repr=False, compare=False)
++    _values: Any = _dataclass_field(default=None, repr=False, compare=False)
++    _extra_data: Any = _dataclass_field(default=None, repr=False, compare=False)
++    _forbid_extra_keys: bool = _dataclass_field(default=False, repr=False, compare=False)
++
++    def refine(self, data: Mapping[str, Any]) -> "PartialResult":
++        """Return a new result, fixing failed fields with the given data.
++
++        Structured fields are preserved.  Failed fields that are present in `data`
++        are re-structured; fields not present remain failed.
++        """
++        if self._converter is None:
++            return self
++        converter = self._converter
++        field_map = {a.name: a for a in (self._fields or [])}
++        new_values = dict(self._values or {})
++        new_failed = dict(self.error_map)
++        new_structured = set(self.structured_fields)
++        for name, raw in dict(data).items():
++            if name not in new_failed:
++                continue
++            a = field_map.get(name)
++            if a is None:
++                continue
++            value, err = _structure_field(converter, a, raw)
++            if err is not None:
++                if value is not None:
++                    new_values[name] = value
++                else:
++                    default = _default_of(a)
++                    if default is not NOTHING:
++                        new_values[name] = default
++                new_failed[name] = err
++                continue
++            new_values[name] = value
++            new_structured.add(name)
++            del new_failed[name]
++        return _finish(
++            converter,
++            self._cl,
++            self._fields,
++            new_values,
++            frozenset(new_structured),
++            new_failed,
++            self._extra_data,
++            self._forbid_extra_keys,
++        )
++
++
++def _default_of(a):
++    d = a.default
++    if d is NOTHING:
++        return NOTHING
++    if isinstance(d, Factory):
++        try:
++            return d.factory()
++        except Exception:
++            return NOTHING
++    return d
++
++
++def _is_nested(t) -> bool:
++    if is_typeddict(t):
++        return True
++    if has(t):
++        return True
++    origin = get_origin(t)
++    return origin is not None and has(origin)
++
++
++def _note(err, cl_name, name, t, detailed):
++    if detailed and not isinstance(err, ExceptionGroup):
++        try:
++            err.__notes__ = [
++                *getattr(err, "__notes__", []),
++                AttributeValidationNote(
++                    f"Structuring class {cl_name} @ attribute {name}", name, t
++                ),
++            ]
++        except Exception:
++            pass
++    return err
++
++
++def _structure_field(converter, a, raw, detailed=False, cl_name=""):
++    """Structure one field value.
++
++    Returns a ``(value, error)`` tuple.  ``value`` is `None` if no value can be
++    produced; ``error`` is an exception (or `None`) describing the failure.  A
++    nested partial value is returned together with the nested errors.
++    """
++    t = a.type
++    if t is None:
++        return raw, None
++    if _is_nested(t):
++        nested = partial_structure(converter, raw, t)
++        if nested.is_complete:
++            return nested.value, None
++        if nested.value is not None:
++            return nested.value, nested.errors
++        return None, (
++            nested.errors
++            if nested.errors is not None
++            else ValueError(f"Failed to structure {t!r}")
++        )
++    handler = find_structure_handler(
++        a, t, converter, converter._prefer_attrib_converters
++    )
++    if handler is None:
++        return raw, None
++    try:
++        return handler(raw, t), None
++    except Exception as e:
++        return None, e
++
++
++def partial_structure(converter, obj, cl):
++    """Partially structure ``obj`` into ``cl``.
++
++    Never raises for structuring failures: the result carries what could be
++    recovered.
++    """
++    detailed = converter.detailed_validation
++    forbid_extra_keys = getattr(converter, "forbid_extra_keys", False)
++    use_alias = getattr(converter, "use_alias", False)
++    cl_name = getattr(cl, "__name__", None) or str(cl)
++
++    if not isinstance(obj, Mapping):
++        try:
++            value = converter.structure(obj, cl)
++        except Exception as e:
++            return _atomic_result(converter, cl, None, e)
++        return _atomic_result(converter, cl, value, None)
++
++    is_td = is_typeddict(cl)
++    if is_td:
++        target = get_origin(cl) or cl
++        fields = _adapted_typeddict_fields(target)
++    else:
++        fields = adapted_fields(cl)
++
++    init_fields = [a for a in fields if (is_td or a.init)]
++
++    if is_td:
++        allowed = {a.name for a in fields}
++    else:
++        allowed = {a.alias if use_alias else a.name for a in fields}
++    extra_data = {k: v for k, v in obj.items() if k not in allowed}
++
++    values = {}
++    failed_map = {}
++    structured = set()
++
++    for a in init_fields:
++        name = a.name
++        key = a.name if is_td else (a.alias if use_alias else a.name)
++        if key not in obj:
++            err = TypeError(f"Missing field {name!r}")
++            default = _default_of(a)
++            if default is not NOTHING:
++                values[name] = default
++            failed_map[name] = _note(err, cl_name, name, a.type, detailed)
++            continue
++        raw = obj[key]
++        value, err = _structure_field(
++            converter, a, raw, detailed=detailed, cl_name=cl_name
++        )
++        if err is not None:
++            if value is not None:
++                values[name] = value
++            else:
++                default = _default_of(a)
++                if default is not NOTHING:
++                    values[name] = default
++            failed_map[name] = _note(err, cl_name, name, a.type, detailed)
++            continue
++        values[name] = value
++        structured.add(name)
++
++    return _finish(
++        converter,
++        cl,
++        fields,
++        values,
++        frozenset(structured),
++        failed_map,
++        extra_data,
++        forbid_extra_keys,
++    )
++
++
++def _atomic_result(converter, cl, value, err):
++    return PartialResult(
++        value=value,
++        is_complete=err is None,
++        structured_fields=frozenset(),
++        failed_fields=frozenset(),
++        errors=err,
++        error_map={},
++        _converter=converter,
++        _cl=cl,
++        _fields=[],
++        _values={},
++        _extra_data={},
++        _forbid_extra_keys=False,
++    )
++
++
++def _finish(
++    converter, cl, fields, values, structured, failed_map, extra_data, forbid_extra_keys
++):
++    detailed = converter.detailed_validation
++    cl_name = getattr(cl, "__name__", None) or str(cl)
++    errs = []
++    extras = set(extra_data or {})
++    if forbid_extra_keys and extras:
++        errs.append(ForbiddenExtraKeysError("", cl, extras))
++
++    value = None
++    construction_error = None
++    if is_typeddict(cl):
++        target = get_origin(cl) or cl
++        req = set(_typeddict_required_keys(target))
++        res = dict(extra_data or {})
++        for a in fields:
++            if a.name in values:
++                res[a.name] = values[a.name]
++        if any(k not in res for k in req):
++            value = None
++        else:
++            value = res
++    else:
++        if any(
++            a.init and a.default is NOTHING and a.name not in values for a in fields
++        ):
++            value = None
++        else:
++            try:
++                value = cl(
++                    **{a.alias: values[a.name] for a in fields if a.name in values}
++                )
++            except Exception as e:
++                construction_error = e
++                value = None
++    if construction_error is not None:
++        errs.append(construction_error)
++    for e in failed_map.values():
++        if e is not None:
++            errs.append(e)
++
++    is_complete = (
++        not failed_map
++        and construction_error is None
++        and not (forbid_extra_keys and extras)
++    )
++    errors = None
++    if errs:
++        if detailed:
++            errors = ClassValidationError(f"While structuring {cl_name}", errs, cl)
++        else:
++            errors = ExceptionGroup(f"While structuring {cl_name}", errs)
++
++    return PartialResult(
++        value=value,
++        is_complete=is_complete,
++        structured_fields=frozenset(structured),
++        failed_fields=frozenset(failed_map),
++        errors=errors,
++        error_map=dict(failed_map),
++        _converter=converter,
++        _cl=cl,
++        _fields=fields,
++        _values=dict(values),
++        _extra_data=extra_data,
++        _forbid_extra_keys=forbid_extra_keys,
++    )

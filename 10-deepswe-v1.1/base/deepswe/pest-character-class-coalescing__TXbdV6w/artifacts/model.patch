@@ -1,0 +1,979 @@
+diff --git a/generator/src/generator.rs b/generator/src/generator.rs
+index da0345e..0221028 100644
+--- a/generator/src/generator.rs
++++ b/generator/src/generator.rs
+@@ -414,6 +414,29 @@ fn generate_skip(rules: &[OptimizedRule]) -> TokenStream {
+     }
+ }
+ 
++/// Generates the body of the `match_char_by` closure for a `CharClass` or
++/// `NegCharClass`. `negated` negates the generated predicate.
++fn generate_char_class_body(ranges: &[(String, String)], negated: bool) -> TokenStream {
++    let mut body = TokenStream::new();
++
++    for (index, (start, end)) in ranges.iter().enumerate() {
++        let start = start.chars().next().expect("empty range start");
++        let end = end.chars().next().expect("empty range end");
++
++        if index > 0 {
++            body.append_all(quote! { || });
++        }
++
++        body.append_all(quote! { (#start..=#end).contains(&c) });
++    }
++
++    if negated {
++        quote! { !(#body) }
++    } else {
++        body
++    }
++}
++
+ fn generate_expr(expr: OptimizedExpr) -> TokenStream {
+     match expr {
+         OptimizedExpr::Str(string) => {
+@@ -434,6 +457,20 @@ fn generate_expr(expr: OptimizedExpr) -> TokenStream {
+                 state.match_range(#start..#end)
+             }
+         }
++        OptimizedExpr::CharClass(ranges) => {
++            let body = generate_char_class_body(&ranges, false);
++
++            quote! {
++                state.match_char_by(|c| #body)
++            }
++        }
++        OptimizedExpr::NegCharClass(ranges) => {
++            let body = generate_char_class_body(&ranges, true);
++
++            quote! {
++                state.match_char_by(|c| #body)
++            }
++        }
+         OptimizedExpr::Ident(ident) => {
+             let ident = format_ident!("r#{}", ident);
+             quote! { self::#ident(state) }
+@@ -643,6 +680,20 @@ fn generate_expr_atomic(expr: OptimizedExpr) -> TokenStream {
+                 state.match_range(#start..#end)
+             }
+         }
++        OptimizedExpr::CharClass(ranges) => {
++            let body = generate_char_class_body(&ranges, false);
++
++            quote! {
++                state.match_char_by(|c| #body)
++            }
++        }
++        OptimizedExpr::NegCharClass(ranges) => {
++            let body = generate_char_class_body(&ranges, true);
++
++            quote! {
++                state.match_char_by(|c| #body)
++            }
++        }
+         OptimizedExpr::Ident(ident) => {
+             let ident = format_ident!("r#{}", ident);
+             quote! { self::#ident(state) }
+diff --git a/meta/src/optimizer/coalescer.rs b/meta/src/optimizer/coalescer.rs
+new file mode 100644
+index 0000000..60b77a0
+--- /dev/null
++++ b/meta/src/optimizer/coalescer.rs
+@@ -0,0 +1,567 @@
++// pest. The Elegant Parser
++// Copyright (c) 2018 Dragoš Tiselice
++//
++// Licensed under the Apache License, Version 2.0
++// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT
++// license <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
++// option. All files in the project carrying such notice may not be copied,
++// modified, or distributed except according to those terms.
++
++//! Coalesces choice chains of qualifying alternatives into `CharClass`.
++//!
++//! A choice alternative qualifies if it is a single-character `Str`,
++//! single-character `Insens`, a `Range`, or an existing `CharClass` whose
++//! ranges are absorbed. A `RestoreOnErr`-wrapped alternative qualifies when
++//! its inner expression qualifies; its wrapper is stripped from the coalesced
++//! result.
++
++use crate::ast::RuleType;
++use crate::optimizer::OptimizedExpr;
++use crate::optimizer::OptimizedRule;
++
++/// The final optimizer pass.
++///
++/// Coalesces choice chains of qualifying alternatives into `CharClass` and
++/// negated predicates over qualifying alternatives followed by `ANY` into
++/// `NegCharClass`.
++pub fn coalesce(rule: OptimizedRule) -> OptimizedRule {
++    let OptimizedRule { name, ty, expr } = rule;
++    let atomic = matches!(ty, RuleType::Atomic | RuleType::CompoundAtomic);
++    let expr = coalesce_expr(expr, atomic);
++    OptimizedRule { name, ty, expr }
++}
++
++fn coalesce_expr(expr: OptimizedExpr, atomic: bool) -> OptimizedExpr {
++    match expr {
++        OptimizedExpr::Choice(lhs, rhs) => {
++            let mut alternatives = Vec::new();
++            collect_choice_alternatives(*lhs, &mut alternatives);
++            collect_choice_alternatives(*rhs, &mut alternatives);
++
++            let coalesced = coalesce_choice_alternatives(alternatives);
++
++            let coalesced = coalesced
++                .into_iter()
++                .map(|alternative| coalesce_expr(alternative, atomic))
++                .collect::<Vec<_>>();
++
++            rebuild_choice(coalesced)
++        }
++        OptimizedExpr::Seq(lhs, rhs) => {
++            if atomic {
++                if let OptimizedExpr::NegPred(pred) = lhs.as_ref() {
++                    if let OptimizedExpr::Ident(name) = rhs.as_ref() {
++                        if name == "ANY" {
++                            if let Some(negated) = coalesce_negated_pred(pred.as_ref()) {
++                                return negated;
++                            }
++                        }
++                    }
++                }
++            }
++
++            OptimizedExpr::Seq(
++                Box::new(coalesce_expr(*lhs, atomic)),
++                Box::new(coalesce_expr(*rhs, atomic)),
++            )
++        }
++        OptimizedExpr::PosPred(expr) => {
++            OptimizedExpr::PosPred(Box::new(coalesce_expr(*expr, atomic)))
++        }
++        OptimizedExpr::NegPred(expr) => {
++            OptimizedExpr::NegPred(Box::new(coalesce_expr(*expr, atomic)))
++        }
++        OptimizedExpr::Rep(expr) => OptimizedExpr::Rep(Box::new(coalesce_expr(*expr, atomic))),
++        OptimizedExpr::Opt(expr) => OptimizedExpr::Opt(Box::new(coalesce_expr(*expr, atomic))),
++        #[cfg(feature = "grammar-extras")]
++        OptimizedExpr::RepOnce(expr) => {
++            OptimizedExpr::RepOnce(Box::new(coalesce_expr(*expr, atomic)))
++        }
++        OptimizedExpr::Push(expr) => OptimizedExpr::Push(Box::new(coalesce_expr(*expr, atomic))),
++        #[cfg(feature = "grammar-extras")]
++        OptimizedExpr::NodeTag(expr, tag) => {
++            OptimizedExpr::NodeTag(Box::new(coalesce_expr(*expr, atomic)), tag)
++        }
++        OptimizedExpr::RestoreOnErr(expr) => {
++            OptimizedExpr::RestoreOnErr(Box::new(coalesce_expr(*expr, atomic)))
++        }
++        expr => expr,
++    }
++}
++
++/// Flattens a choice chain (left- or right-nested) into a list of alternatives.
++fn collect_choice_alternatives(expr: OptimizedExpr, alternatives: &mut Vec<OptimizedExpr>) {
++    match expr {
++        OptimizedExpr::Choice(lhs, rhs) => {
++            collect_choice_alternatives(*lhs, alternatives);
++            collect_choice_alternatives(*rhs, alternatives);
++        }
++        expr => alternatives.push(expr),
++    }
++}
++
++/// Rebuilds a choice chain from a list of alternatives (right-nested).
++fn rebuild_choice(alternatives: Vec<OptimizedExpr>) -> OptimizedExpr {
++    if alternatives.len() == 1 {
++        return alternatives.into_iter().next().unwrap();
++    }
++
++    let mut alternatives = alternatives.into_iter().rev();
++    let mut result = alternatives.next().unwrap();
++    while let Some(alternative) = alternatives.next() {
++        result = OptimizedExpr::Choice(Box::new(alternative), Box::new(result));
++    }
++    result
++}
++
++/// Coalesces every contiguous run of three or more qualifying alternatives.
++fn coalesce_choice_alternatives(alternatives: Vec<OptimizedExpr>) -> Vec<OptimizedExpr> {
++    let mut result = Vec::new();
++    let mut start = 0;
++
++    while start < alternatives.len() {
++        let mut end = start;
++        while end < alternatives.len() && is_qualifying(&alternatives[end]) {
++            end += 1;
++        }
++
++        let run = &alternatives[start..end];
++
++        if run.len() >= 3 {
++            if let Some(merged) = merge_run(run) {
++                result.push(merged);
++                start = end;
++                continue;
++            }
++        }
++
++        if run.is_empty() {
++            // Non-qualifying alternative: keep it as is and move on.
++            result.push(alternatives[start].clone());
++            start += 1;
++        } else {
++            result.extend(run.iter().cloned());
++            start = end;
++        }
++    }
++
++    result
++}
++
++/// Returns true if the alternative qualifies for coalescing.
++fn is_qualifying(expr: &OptimizedExpr) -> bool {
++    match expr {
++        OptimizedExpr::Str(string) => string.chars().count() == 1,
++        OptimizedExpr::Insens(string) => string.chars().count() == 1,
++        OptimizedExpr::Range(..) => true,
++        OptimizedExpr::CharClass(..) => true,
++        OptimizedExpr::RestoreOnErr(expr) => is_qualifying(expr),
++        _ => false,
++    }
++}
++
++/// Expands the alternative into a set of single-character ranges.
++/// The caller is responsible for checking that the alternative qualifies.
++fn ranges_for_alternative(expr: &OptimizedExpr) -> Vec<(char, char)> {
++    match expr {
++        OptimizedExpr::Str(string) => {
++            let c = string.chars().next().expect("empty string");
++            vec![(c, c)]
++        }
++        OptimizedExpr::Insens(string) => {
++            let c = string.chars().next().expect("empty string");
++            if c.is_ascii_alphabetic() {
++                let lower = c.to_ascii_lowercase();
++                let upper = c.to_ascii_uppercase();
++                vec![(lower, lower), (upper, upper)]
++            } else {
++                vec![(c, c)]
++            }
++        }
++        OptimizedExpr::Range(start, end) => {
++            let start = start.chars().next().expect("empty range start");
++            let end = end.chars().next().expect("empty range end");
++            vec![(start, end)]
++        }
++        OptimizedExpr::CharClass(ranges) => ranges
++            .iter()
++            .map(|(start, end)| {
++                let start = start.chars().next().expect("empty range start");
++                let end = end.chars().next().expect("empty range end");
++                (start, end)
++            })
++            .collect(),
++        OptimizedExpr::RestoreOnErr(expr) => ranges_for_alternative(expr),
++        _ => vec![],
++    }
++}
++
++/// Merges a run of qualifying alternatives into a single expression,
++/// or returns `None` if the merged ranges are not fewer than the run length.
++fn merge_run(run: &[OptimizedExpr]) -> Option<OptimizedExpr> {
++    let mut ranges = Vec::new();
++    for alternative in run {
++        ranges.extend(ranges_for_alternative(alternative));
++    }
++
++    let merged = merge_ranges(ranges);
++
++    if merged.len() < run.len() {
++        if merged.len() == 1 {
++            let (start, end) = merged[0];
++            if start == end {
++                return Some(OptimizedExpr::Str(start.to_string()));
++            } else {
++                return Some(OptimizedExpr::Range(start.to_string(), end.to_string()));
++            }
++        }
++
++        Some(OptimizedExpr::CharClass(
++            merged
++                .into_iter()
++                .map(|(start, end)| (start.to_string(), end.to_string()))
++                .collect(),
++        ))
++    } else {
++        None
++    }
++}
++
++/// Sorts the ranges ascending by start code point and merges overlapping and
++/// adjacent ranges.
++fn merge_ranges(mut ranges: Vec<(char, char)>) -> Vec<(char, char)> {
++    ranges.sort_by_key(|(start, _)| *start as u32);
++
++    let mut merged: Vec<(char, char)> = Vec::new();
++
++    for (start, end) in ranges {
++        if let Some(last) = merged.last_mut() {
++            let adjacent = match char::from_u32(last.1 as u32 + 1) {
++                Some(next) => start <= next,
++                None => true,
++            };
++
++            if adjacent {
++                if end > last.1 {
++                    last.1 = end;
++                }
++                continue;
++            }
++        }
++
++        merged.push((start, end));
++    }
++
++    merged
++}
++
++/// Collapses a negated predicate over qualifying alternatives into a `NegCharClass`.
++/// Returns `None` if the predicate is not over qualifying alternatives.
++fn coalesce_negated_pred(pred: &OptimizedExpr) -> Option<OptimizedExpr> {
++    let mut alternatives = Vec::new();
++    collect_choice_alternatives(pred.clone(), &mut alternatives);
++
++    if !alternatives.iter().all(is_qualifying) {
++        return None;
++    }
++
++    let mut ranges = Vec::new();
++    for alternative in &alternatives {
++        ranges.extend(ranges_for_alternative(alternative));
++    }
++
++    let merged = merge_ranges(ranges);
++
++    Some(OptimizedExpr::NegCharClass(
++        merged
++            .into_iter()
++            .map(|(start, end)| (start.to_string(), end.to_string()))
++            .collect(),
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn choice(alternatives: Vec<OptimizedExpr>) -> OptimizedExpr {
++        rebuild_choice(alternatives)
++    }
++
++    #[test]
++    fn coalesce_simple_choice() {
++        let expr = choice(vec![
++            OptimizedExpr::Str("a".to_owned()),
++            OptimizedExpr::Str("b".to_owned()),
++            OptimizedExpr::Str("c".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            OptimizedExpr::Range("a".to_owned(), "c".to_owned())
++        );
++    }
++
++    #[test]
++    fn coalesce_equal_single_char() {
++        let expr = choice(vec![
++            OptimizedExpr::Str("a".to_owned()),
++            OptimizedExpr::Str("a".to_owned()),
++            OptimizedExpr::Str("a".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            OptimizedExpr::Str("a".to_owned())
++        );
++    }
++
++    #[test]
++    fn no_coalesce_below_three_alternatives() {
++        let expr = choice(vec![
++            OptimizedExpr::Str("a".to_owned()),
++            OptimizedExpr::Str("b".to_owned()),
++        ]);
++
++        assert_eq!(coalesce_expr(expr.clone(), false), expr);
++    }
++
++    #[test]
++    fn no_coalesce_when_not_fewer_ranges() {
++        let expr = choice(vec![
++            OptimizedExpr::Str("a".to_owned()),
++            OptimizedExpr::Str("c".to_owned()),
++            OptimizedExpr::Str("e".to_owned()),
++        ]);
++
++        assert_eq!(coalesce_expr(expr.clone(), false), expr);
++    }
++
++    #[test]
++    fn partial_run_coalesces() {
++        let expr = choice(vec![
++            OptimizedExpr::Ident("x".to_owned()),
++            OptimizedExpr::Str("a".to_owned()),
++            OptimizedExpr::Str("b".to_owned()),
++            OptimizedExpr::Str("c".to_owned()),
++            OptimizedExpr::Ident("y".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            choice(vec![
++                OptimizedExpr::Ident("x".to_owned()),
++                OptimizedExpr::Range("a".to_owned(), "c".to_owned()),
++                OptimizedExpr::Ident("y".to_owned()),
++            ])
++        );
++    }
++
++    #[test]
++    fn runs_separated_by_nonqualifying() {
++        let expr = choice(vec![
++            OptimizedExpr::Str("a".to_owned()),
++            OptimizedExpr::Str("b".to_owned()),
++            OptimizedExpr::Str("c".to_owned()),
++            OptimizedExpr::Ident("x".to_owned()),
++            OptimizedExpr::Str("d".to_owned()),
++            OptimizedExpr::Str("e".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            choice(vec![
++                OptimizedExpr::Range("a".to_owned(), "c".to_owned()),
++                OptimizedExpr::Ident("x".to_owned()),
++                OptimizedExpr::Str("d".to_owned()),
++                OptimizedExpr::Str("e".to_owned()),
++            ])
++        );
++    }
++
++    #[test]
++    fn ranges_merge_overlapping_and_adjacent() {
++        let expr = choice(vec![
++            OptimizedExpr::Range("a".to_owned(), "c".to_owned()),
++            OptimizedExpr::Range("b".to_owned(), "d".to_owned()),
++            OptimizedExpr::Str("e".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            OptimizedExpr::Range("a".to_owned(), "e".to_owned())
++        );
++    }
++
++    #[test]
++    fn case_insensitive_alphabetic_expands() {
++        let expr = choice(vec![
++            OptimizedExpr::Insens("a".to_owned()),
++            OptimizedExpr::Insens("b".to_owned()),
++            OptimizedExpr::Insens("c".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            OptimizedExpr::CharClass(vec![
++                ("A".to_owned(), "C".to_owned()),
++                ("a".to_owned(), "c".to_owned()),
++            ])
++        );
++    }
++
++    #[test]
++    fn case_insensitive_non_alphabetic_does_not_expand() {
++        let expr = choice(vec![
++            OptimizedExpr::Insens("5".to_owned()),
++            OptimizedExpr::Str("5".to_owned()),
++            OptimizedExpr::Str("5".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            OptimizedExpr::Str("5".to_owned())
++        );
++    }
++
++    #[test]
++    fn existing_char_class_is_absorbed() {
++        let expr = choice(vec![
++            OptimizedExpr::CharClass(vec![("a".to_owned(), "c".to_owned())]),
++            OptimizedExpr::Str("d".to_owned()),
++            OptimizedExpr::Str("e".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            OptimizedExpr::Range("a".to_owned(), "e".to_owned())
++        );
++    }
++
++    #[test]
++    fn restore_on_err_wrapped_alternative_qualifies() {
++        let expr = choice(vec![
++            OptimizedExpr::RestoreOnErr(Box::new(OptimizedExpr::Str("a".to_owned()))),
++            OptimizedExpr::RestoreOnErr(Box::new(OptimizedExpr::Str("b".to_owned()))),
++            OptimizedExpr::Str("c".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            OptimizedExpr::Range("a".to_owned(), "c".to_owned())
++        );
++    }
++
++    #[test]
++    fn restore_on_err_wrapped_nonqualifying_does_not_qualify() {
++        let expr = choice(vec![
++            OptimizedExpr::RestoreOnErr(Box::new(OptimizedExpr::Ident("x".to_owned()))),
++            OptimizedExpr::Str("a".to_owned()),
++            OptimizedExpr::Str("b".to_owned()),
++            OptimizedExpr::Str("c".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr.clone(), false),
++            choice(vec![
++                OptimizedExpr::RestoreOnErr(Box::new(OptimizedExpr::Ident("x".to_owned()))),
++                OptimizedExpr::Range("a".to_owned(), "c".to_owned()),
++            ])
++        );
++    }
++
++    #[test]
++    fn merged_ranges_sorted_ascending() {
++        let expr = choice(vec![
++            OptimizedExpr::Str("z".to_owned()),
++            OptimizedExpr::Str("a".to_owned()),
++            OptimizedExpr::Str("b".to_owned()),
++        ]);
++
++        assert_eq!(
++            coalesce_expr(expr, false),
++            OptimizedExpr::CharClass(vec![
++                ("a".to_owned(), "b".to_owned()),
++                ("z".to_owned(), "z".to_owned()),
++            ])
++        );
++    }
++
++    #[test]
++    fn negated_pred_collapses_to_neg_char_class() {
++        let expr = OptimizedExpr::Seq(
++            Box::new(OptimizedExpr::NegPred(Box::new(choice(vec![
++                OptimizedExpr::Str("a".to_owned()),
++                OptimizedExpr::Str("b".to_owned()),
++                OptimizedExpr::Str("c".to_owned()),
++            ])))),
++            Box::new(OptimizedExpr::Ident("ANY".to_owned())),
++        );
++
++        assert_eq!(
++            coalesce_expr(expr, true),
++            OptimizedExpr::NegCharClass(vec![("a".to_owned(), "c".to_owned())])
++        );
++    }
++
++    #[test]
++    fn negated_pred_not_collapsed_in_non_atomic_rule() {
++        let expr = OptimizedExpr::Seq(
++            Box::new(OptimizedExpr::NegPred(Box::new(choice(vec![
++                OptimizedExpr::Str("a".to_owned()),
++                OptimizedExpr::Str("b".to_owned()),
++                OptimizedExpr::Str("c".to_owned()),
++            ])))),
++            Box::new(OptimizedExpr::Ident("ANY".to_owned())),
++        );
++
++        let expected = OptimizedExpr::Seq(
++            Box::new(OptimizedExpr::NegPred(Box::new(OptimizedExpr::Range(
++                "a".to_owned(),
++                "c".to_owned(),
++            )))),
++            Box::new(OptimizedExpr::Ident("ANY".to_owned())),
++        );
++
++        assert_eq!(coalesce_expr(expr, false), expected);
++    }
++
++    #[test]
++    fn negated_pred_in_atomic_rule_with_mixed_alternatives() {
++        let expr = OptimizedExpr::Seq(
++            Box::new(OptimizedExpr::NegPred(Box::new(choice(vec![
++                OptimizedExpr::Str("a".to_owned()),
++                OptimizedExpr::Ident("x".to_owned()),
++                OptimizedExpr::Str("b".to_owned()),
++            ])))),
++            Box::new(OptimizedExpr::Ident("ANY".to_owned())),
++        );
++
++        let expected = OptimizedExpr::Seq(
++            Box::new(OptimizedExpr::NegPred(Box::new(choice(vec![
++                OptimizedExpr::Str("a".to_owned()),
++                OptimizedExpr::Ident("x".to_owned()),
++                OptimizedExpr::Str("b".to_owned()),
++            ])))),
++            Box::new(OptimizedExpr::Ident("ANY".to_owned())),
++        );
++
++        assert_eq!(coalesce_expr(expr, true), expected);
++    }
++
++    #[test]
++    fn negated_pred_over_ranges_collapses() {
++        let expr = OptimizedExpr::Seq(
++            Box::new(OptimizedExpr::NegPred(Box::new(choice(vec![
++                OptimizedExpr::Range("a".to_owned(), "c".to_owned()),
++                OptimizedExpr::Range("d".to_owned(), "f".to_owned()),
++            ])))),
++            Box::new(OptimizedExpr::Ident("ANY".to_owned())),
++        );
++
++        assert_eq!(
++            coalesce_expr(expr, true),
++            OptimizedExpr::NegCharClass(vec![("a".to_owned(), "f".to_owned())])
++        );
++    }
++}
+diff --git a/meta/src/optimizer/mod.rs b/meta/src/optimizer/mod.rs
+index cb02457..3a11870 100644
+--- a/meta/src/optimizer/mod.rs
++++ b/meta/src/optimizer/mod.rs
+@@ -20,6 +20,7 @@ macro_rules! box_tree {
+     ($expr:expr) => ($expr);
+ }
+ 
++mod coalescer;
+ mod concatenator;
+ mod factorizer;
+ mod lister;
+@@ -46,6 +47,7 @@ pub fn optimize(rules: Vec<Rule>) -> Vec<OptimizedRule> {
+     optimized
+         .into_iter()
+         .map(|rule| restorer::restore_on_err(rule, &optimized_map))
++        .map(coalescer::coalesce)
+         .collect()
+ }
+ 
+@@ -130,6 +132,10 @@ pub enum OptimizedExpr {
+     Insens(String),
+     /// Matches one character in the range, e.g. `'a'..'z'`
+     Range(String, String),
++    /// Matches one character in any of the given ranges, e.g. `'a'..'z' | 'A'..'F'`
++    CharClass(Vec<(String, String)>),
++    /// Matches one character NOT in any of the given ranges, e.g. `'a'..'z' | 'A'..'F'` (negated)
++    NegCharClass(Vec<(String, String)>),
+     /// Matches the rule with the given name, e.g. `a`
+     Ident(String),
+     /// Matches a custom part of the stack, e.g. `PEEK[..]`
+@@ -278,6 +284,30 @@ impl core::fmt::Display for OptimizedExpr {
+                 let end = end.chars().next().expect("Empty range end.");
+                 write!(f, "({:?}..{:?})", start, end)
+             }
++            OptimizedExpr::CharClass(ranges) => {
++                let parts = ranges
++                    .iter()
++                    .map(|(start, end)| {
++                        let start = start.chars().next().expect("Empty range start.");
++                        let end = end.chars().next().expect("Empty range end.");
++                        format!("({:?}..{:?})", start, end)
++                    })
++                    .collect::<Vec<_>>()
++                    .join(" | ");
++                write!(f, "CharClass({})", parts)
++            }
++            OptimizedExpr::NegCharClass(ranges) => {
++                let parts = ranges
++                    .iter()
++                    .map(|(start, end)| {
++                        let start = start.chars().next().expect("Empty range start.");
++                        let end = end.chars().next().expect("Empty range end.");
++                        format!("({:?}..{:?})", start, end)
++                    })
++                    .collect::<Vec<_>>()
++                    .join(" | ");
++                write!(f, "NegCharClass({})", parts)
++            }
+             OptimizedExpr::Ident(id) => write!(f, "{}", id),
+             OptimizedExpr::PeekSlice(start, end) => match end {
+                 Some(end) => write!(f, "PEEK[{}..{}]", start, end),
+@@ -414,10 +444,10 @@ mod tests {
+                 ty: RuleType::Normal,
+                 expr: box_tree!(Choice(
+                     Choice(
+-                        Choice(Str(String::from("a")), Str(String::from("b"))),
+-                        Str(String::from("c"))
++                        Choice(Str(String::from("aa")), Str(String::from("bb"))),
++                        Str(String::from("cc"))
+                     ),
+-                    Str(String::from("d"))
++                    Str(String::from("dd"))
+                 )),
+             }]
+         };
+@@ -427,10 +457,10 @@ mod tests {
+                 name: "rule".to_owned(),
+                 ty: RuleType::Normal,
+                 expr: box_tree!(Choice(
+-                    Str(String::from("a")),
++                    Str(String::from("aa")),
+                     Choice(
+-                        Str(String::from("b")),
+-                        Choice(Str(String::from("c")), Str(String::from("d")))
++                        Str(String::from("bb")),
++                        Choice(Str(String::from("cc")), Str(String::from("dd")))
+                     )
+                 )),
+             }]
+@@ -1007,6 +1037,34 @@ mod tests {
+             );
+         }
+ 
++        #[test]
++        fn char_class() {
++            assert_eq!(
++                OptimizedExpr::CharClass(vec![
++                    ("a".to_owned(), "z".to_owned()),
++                    ("A".to_owned(), "F".to_owned()),
++                ])
++                .to_string(),
++                "CharClass(('a'..'z') | ('A'..'F'))",
++            );
++            assert_eq!(
++                OptimizedExpr::CharClass(vec![("a".to_owned(), "a".to_owned())]).to_string(),
++                "CharClass(('a'..'a'))",
++            );
++        }
++
++        #[test]
++        fn neg_char_class() {
++            assert_eq!(
++                OptimizedExpr::NegCharClass(vec![
++                    ("a".to_owned(), "z".to_owned()),
++                    ("A".to_owned(), "F".to_owned()),
++                ])
++                .to_string(),
++                "NegCharClass(('a'..'z') | ('A'..'F'))",
++            );
++        }
++
+         #[test]
+         fn rep() {
+             assert_eq!(
+diff --git a/vm/src/lib.rs b/vm/src/lib.rs
+index b4a54b0..b1c428f 100644
+--- a/vm/src/lib.rs
++++ b/vm/src/lib.rs
+@@ -193,6 +193,34 @@ impl Vm {
+ 
+                 state.match_range(start..end)
+             }
++            OptimizedExpr::CharClass(ref ranges) => {
++                let ranges = ranges
++                    .iter()
++                    .map(|(start, end)| {
++                        let start = start.chars().next().expect("empty range start");
++                        let end = end.chars().next().expect("empty range end");
++                        (start, end)
++                    })
++                    .collect::<Vec<_>>();
++
++                state.match_char_by(move |c| {
++                    ranges.iter().any(|&(start, end)| start <= c && c <= end)
++                })
++            }
++            OptimizedExpr::NegCharClass(ref ranges) => {
++                let ranges = ranges
++                    .iter()
++                    .map(|(start, end)| {
++                        let start = start.chars().next().expect("empty range start");
++                        let end = end.chars().next().expect("empty range end");
++                        (start, end)
++                    })
++                    .collect::<Vec<_>>();
++
++                state.match_char_by(move |c| {
++                    !ranges.iter().any(|&(start, end)| start <= c && c <= end)
++                })
++            }
+             OptimizedExpr::Ident(ref name) => self.parse_rule(name, state),
+             OptimizedExpr::PeekSlice(start, end) => {
+                 state.stack_match_peek_slice(start, end, MatchDir::BottomToTop)
+diff --git a/vm/tests/charclass.pest b/vm/tests/charclass.pest
+new file mode 100644
+index 0000000..d45441d
+--- /dev/null
++++ b/vm/tests/charclass.pest
+@@ -0,0 +1,8 @@
++char_class = @{ "a" | "b" | "c" | "d" }
++char_class_non_atomic = { "a" | "b" | "c" | "d" }
++char_class_insensitive = @{ ^"a" | ^"b" | ^"c" }
++char_class_mixed = @{ "a" | "b" | "c" | "xy" }
++char_class_insens_mixed = @{ "a" | "b" | "c" | ^"d" }
++neg_char_class = @{ !("a" | "b" | "c" | "d") ~ ANY }
++neg_char_class_mixed = @{ !("a" | "b" | "c" | "xy") ~ ANY }
++neg_char_class_insens = @{ !(^"a" | ^"b" | ^"c") ~ ANY }
+diff --git a/vm/tests/charclass.rs b/vm/tests/charclass.rs
+new file mode 100644
+index 0000000..c61370b
+--- /dev/null
++++ b/vm/tests/charclass.rs
+@@ -0,0 +1,146 @@
++// pest. The Elegant Parser
++// Copyright (c) 2018 Dragoš Tiselice
++//
++// Licensed under the Apache License, Version 2.0
++// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT
++// license <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
++// option. All files in the project carrying such notice may not be copied,
++// modified, or distributed except according to those terms.
++
++extern crate pest;
++extern crate pest_meta;
++#[macro_use]
++extern crate pest_vm;
++
++use pest_meta::parser::Rule;
++use pest_meta::{optimizer, parser};
++use pest_vm::Vm;
++
++const GRAMMAR: &str = include_str!("charclass.pest");
++
++fn vm() -> Vm {
++    let pairs = parser::parse(Rule::grammar_rules, GRAMMAR).unwrap();
++    let ast = parser::consume_rules(pairs).unwrap();
++    Vm::new(optimizer::optimize(ast))
++}
++
++#[test]
++fn char_class_matches_single_chars() {
++    parses_to! {
++        parser: vm(),
++        input: "c",
++        rule: "char_class",
++        tokens: [
++            char_class(0, 1)
++        ]
++    };
++}
++
++#[test]
++fn char_class_rejects_outside_range() {
++    assert!(vm().parse("char_class", "e").is_err());
++}
++
++#[test]
++fn char_class_non_atomic_matches_single_chars() {
++    parses_to! {
++        parser: vm(),
++        input: "d",
++        rule: "char_class_non_atomic",
++        tokens: [
++            char_class_non_atomic(0, 1)
++        ]
++    };
++}
++
++#[test]
++fn char_class_insensitive_matches_both_cases() {
++    parses_to! {
++        parser: vm(),
++        input: "B",
++        rule: "char_class_insensitive",
++        tokens: [
++            char_class_insensitive(0, 1)
++        ]
++    };
++}
++
++#[test]
++fn char_class_mixed_run_matches() {
++    parses_to! {
++        parser: vm(),
++        input: "c",
++        rule: "char_class_mixed",
++        tokens: [
++            char_class_mixed(0, 1)
++        ]
++    };
++}
++
++#[test]
++fn char_class_mixed_run_rejects() {
++    assert!(vm().parse("char_class_mixed", "e").is_err());
++}
++
++#[test]
++fn char_class_insens_mixed_matches_either_case() {
++    parses_to! {
++        parser: vm(),
++        input: "D",
++        rule: "char_class_insens_mixed",
++        tokens: [
++            char_class_insens_mixed(0, 1)
++        ]
++    };
++}
++
++#[test]
++fn neg_char_class_matches_outside_range() {
++    parses_to! {
++        parser: vm(),
++        input: "e",
++        rule: "neg_char_class",
++        tokens: [
++            neg_char_class(0, 1)
++        ]
++    };
++}
++
++#[test]
++fn neg_char_class_rejects_inside_range() {
++    assert!(vm().parse("neg_char_class", "b").is_err());
++}
++
++#[test]
++fn neg_char_class_mixed_does_not_collapse_and_matches_any_other_char() {
++    // the "xy" alternative does not qualify, so the predicate must not
++    // collapse into a NegCharClass. "xy" matches through the choice, so the
++    // negated predicate rejects it; "e" matches through ANY.
++    assert!(vm().parse("neg_char_class_mixed", "xy").is_err());
++
++    parses_to! {
++        parser: vm(),
++        input: "e",
++        rule: "neg_char_class_mixed",
++        tokens: [
++            neg_char_class_mixed(0, 1)
++        ]
++    };
++}
++
++#[test]
++fn neg_char_class_insens_matches_outside_range() {
++    parses_to! {
++        parser: vm(),
++        input: "D",
++        rule: "neg_char_class_insens",
++        tokens: [
++            neg_char_class_insens(0, 1)
++        ]
++    };
++}
++
++#[test]
++fn neg_char_class_insens_rejects_inside_range_any_case() {
++    assert!(vm().parse("neg_char_class_insens", "A").is_err());
++}

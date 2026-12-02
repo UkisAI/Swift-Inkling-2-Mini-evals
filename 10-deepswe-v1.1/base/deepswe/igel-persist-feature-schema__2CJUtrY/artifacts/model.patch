@@ -1,0 +1,800 @@
+diff --git a/docs/usage.rst b/docs/usage.rst
+index f0c718a..29052e3 100644
+--- a/docs/usage.rst
++++ b/docs/usage.rst
+@@ -165,6 +165,12 @@ Here is an overview of all supported configurations (for now):
+                 method: standard    # standardization will scale values to have a 0 mean and 1 standard deviation  | you can also try minmax
+                 target: inputs  # scale inputs. | other possible values: [outputs, all] # if you choose all then all values in the dataset will be scaled
+ 
++        features: # raw feature selection options (optional)
++            include: [age, bmi]  # single column name or list of unique non-empty raw feature names. Fixes the raw feature order of the model inputs
++            exclude: [old_col]   # single column name or list of raw columns to remove
++            drop_constant: true  # drop constant columns from the model inputs
++            drop_duplicate: true # canonicalize duplicated columns by keeping the first surviving column
++
+ 
+     # model definition
+     model:
+diff --git a/igel/constants.py b/igel/constants.py
+index d0d4af7..6da0a06 100644
+--- a/igel/constants.py
++++ b/igel/constants.py
+@@ -9,4 +9,5 @@ class Constants:
+     init_file = "igel.yaml"
+     post_req_data_file = "post_req_data.csv"
+     evaluation_file = "evaluation.json"
++    feature_schema_file = "feature_schema.joblib"
+     supported_model_types = ["regression", "classification", "clustering"]
+diff --git a/igel/feature_schema.py b/igel/feature_schema.py
+new file mode 100644
+index 0000000..2a49f50
+--- /dev/null
++++ b/igel/feature_schema.py
+@@ -0,0 +1,272 @@
++"""Helpers to validate, persist and apply the selected raw feature schema.
++
++The raw feature schema is derived from the ``dataset.features`` configuration of
++the igel yaml/json file.  It is persisted as ``feature_schema.joblib`` in the
++results directory after ``fit`` and is applied (before any model call) by
++``evaluate``, ``predict`` and the ``/predict`` endpoint.
++"""
++
++import logging
++from pathlib import Path
++
++import joblib
++import pandas as pd
++
++logger = logging.getLogger(__name__)
++
++
++class FeatureSchemaError(Exception):
++    """Raised when the dataset.features configuration is invalid or the input data does not satisfy the persisted schema."""
++
++
++def _normalize_name_list(value, option_name):
++    """
++    normalize an include/exclude option into a list of unique non-empty column names.
++    A single column name is accepted. Raises FeatureSchemaError on invalid entries.
++    """
++    if value is None:
++        return []
++    if isinstance(value, str):
++        value = [value]
++    if not isinstance(value, list):
++        raise FeatureSchemaError(
++            f"features.{option_name} must be a single column name or a list of "
++            f"unique non-empty raw feature names, got {type(value).__name__}: {value!r}"
++        )
++    names = []
++    for item in value:
++        if not isinstance(item, str) or not item.strip():
++            raise FeatureSchemaError(
++                f"features.{option_name} contains an empty or invalid entry: {item!r}"
++            )
++        if item in names:
++            raise FeatureSchemaError(
++                f"features.{option_name} contains duplicate entry: {item!r}"
++            )
++        names.append(item)
++    return names
++
++
++def _is_constant_column(series):
++    """a column is constant when it has at most one distinct non-null value"""
++    return series.nunique(dropna=True) <= 1
++
++
++def build_feature_schema(dataset, features_config, target_cols=()):
++    """
++    Validate the features configuration against the raw dataset and build the
++    selected raw feature schema.
++
++    :param dataset: raw (unmodified) pandas dataframe read from the dataset file
++    :param features_config: the ``dataset.features`` mapping
++    :param target_cols: target columns (excluded from the raw features)
++    :return: schema dict with input_features, duplicate_feature_aliases and dropped_features
++    :raises FeatureSchemaError: on any validation error
++    """
++    if not isinstance(features_config, dict):
++        raise FeatureSchemaError(
++            f"features must be a mapping with include/exclude/drop_constant/drop_duplicate keys, "
++            f"got {type(features_config).__name__}: {features_config!r}"
++        )
++
++    include = _normalize_name_list(features_config.get("include"), "include")
++    exclude = _normalize_name_list(features_config.get("exclude"), "exclude")
++
++    targets = set(target_cols or ())
++    for entry in include:
++        if entry in targets:
++            raise FeatureSchemaError(
++                f"features.include cannot contain target column(s): {entry!r}"
++            )
++    for entry in exclude:
++        if entry in targets:
++            raise FeatureSchemaError(
++                f"features.exclude cannot contain target column(s): {entry!r}"
++            )
++    overlap = sorted(set(include) & set(exclude))
++    if overlap:
++        raise FeatureSchemaError(
++            f"features.include and features.exclude both name the same column(s): {overlap}"
++        )
++
++    raw_columns = list(dataset.columns)
++    raw_features = [c for c in raw_columns if c not in targets]
++
++    unknown = [c for c in list(include) + list(exclude) if c not in raw_columns]
++    if unknown:
++        raise FeatureSchemaError(
++            f"unknown feature(s) in features configuration: {unknown}. "
++            f"available raw columns: {raw_columns}"
++        )
++
++    # selection: include fixes the raw feature order, exclude removes raw columns
++    selected = list(include) if include else list(raw_features)
++    excluded = [c for c in raw_features if c in set(exclude)]
++    if excluded:
++        excluded_set = set(excluded)
++        selected = [c for c in selected if c not in excluded_set]
++
++    # constant columns are dropped from model inputs
++    dropped_constant = []
++    if features_config.get("drop_constant"):
++        kept = []
++        for col in selected:
++            if _is_constant_column(dataset[col]):
++                dropped_constant.append(col)
++            else:
++                kept.append(col)
++        selected = kept
++
++    # duplicate columns are canonicalized by keeping the first surviving column
++    duplicate_aliases = {}
++    dropped_duplicate = []
++    if features_config.get("drop_duplicate"):
++        kept = []
++        for col in selected:
++            dup_of = None
++            for kept_col in kept:
++                if dataset[kept_col].equals(dataset[col]):
++                    dup_of = kept_col
++                    break
++            if dup_of:
++                duplicate_aliases.setdefault(dup_of, []).append(col)
++                dropped_duplicate.append(col)
++            else:
++                kept.append(col)
++        selected = kept
++
++    if not selected:
++        raise FeatureSchemaError(
++            "the features configuration removes every feature "
++            f"(include={include or 'all'}, exclude={exclude}, "
++            f"drop_constant={bool(features_config.get('drop_constant'))}, "
++            f"drop_duplicate={bool(features_config.get('drop_duplicate'))})"
++        )
++
++    dropped_features = {
++        "excluded": excluded,
++        "constant": dropped_constant,
++        "duplicate": dropped_duplicate,
++    }
++    schema = {
++        "input_features": selected,
++        "duplicate_feature_aliases": duplicate_aliases,
++        "dropped_features": dropped_features,
++    }
++    return schema
++
++
++def validate_feature_schema(schema):
++    """validate the structure of a persisted feature schema"""
++    if not isinstance(schema, dict):
++        raise FeatureSchemaError(
++            f"persisted feature schema must be a dict, got {type(schema).__name__}"
++        )
++    input_features = schema.get("input_features")
++    if not isinstance(input_features, list) or not input_features:
++        raise FeatureSchemaError(
++            "persisted feature schema is missing a non-empty 'input_features' list"
++        )
++    for col in input_features:
++        if not isinstance(col, str) or not col.strip():
++            raise FeatureSchemaError(
++                f"persisted feature schema contains an invalid 'input_features' entry: {col!r}"
++            )
++    aliases = schema.get("duplicate_feature_aliases", {})
++    if aliases is None:
++        aliases = {}
++    if not isinstance(aliases, dict):
++        raise FeatureSchemaError(
++            "persisted feature schema has an invalid 'duplicate_feature_aliases' mapping"
++        )
++    for canonical, alias_list in aliases.items():
++        if not isinstance(alias_list, list) or any(
++            not isinstance(alias, str) or not alias for alias in alias_list
++        ):
++            raise FeatureSchemaError(
++                f"persisted feature schema has an invalid alias list for {canonical!r}"
++            )
++    dropped = schema.get("dropped_features", {})
++    if dropped is not None and not isinstance(dropped, dict):
++        raise FeatureSchemaError(
++            "persisted feature schema has an invalid 'dropped_features' object"
++        )
++    return schema
++
++
++def apply_feature_schema(dataset, schema):
++    """
++    select and order the columns of a raw dataset according to the persisted schema.
++
++    Extra raw columns are ignored. Any recorded alias may satisfy a canonical
++    feature; if multiple duplicate sources are supplied they must agree row-wise
++    for every row. Raises FeatureSchemaError on any violation.
++    """
++    schema = validate_feature_schema(schema)
++    input_features = schema["input_features"]
++    aliases = schema.get("duplicate_feature_aliases", {}) or {}
++
++    sources = {}
++    missing = []
++    for col in input_features:
++        col_sources = []
++        if col in dataset.columns:
++            col_sources.append(col)
++        for alias in aliases.get(col, []) or []:
++            if alias in dataset.columns and alias not in col_sources:
++                col_sources.append(alias)
++        if not col_sources:
++            missing.append(col)
++            continue
++        ref = col_sources[0]
++        for other in col_sources[1:]:
++            if not dataset[ref].equals(dataset[other]):
++                raise FeatureSchemaError(
++                    f"conflicting duplicate feature sources for '{col}': "
++                    f"'{ref}' and '{other}' do not agree row-wise"
++                )
++        sources[col] = ref
++
++    if missing:
++        details = ", ".join(
++            f"'{col}'"
++            + (
++                f" (aliases: {aliases.get(col)})"
++                if aliases.get(col)
++                else ""
++            )
++            for col in missing
++        )
++        raise FeatureSchemaError(f"missing required feature(s): {details}")
++
++    selected = pd.DataFrame(
++        {col: dataset[sources[col]] for col in input_features},
++        index=dataset.index,
++    )
++    return selected
++
++
++def save_feature_schema(schema, path):
++    """persist the feature schema to a joblib file"""
++    schema = validate_feature_schema(schema)
++    path = Path(path)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    with open(path, "wb") as f:
++        joblib.dump(schema, f)
++    logger.info(f"saved feature schema to {path}")
++    return path
++
++
++def load_feature_schema(path):
++    """load and validate the persisted feature schema"""
++    path = Path(path)
++    if not path.exists():
++        raise FeatureSchemaError(f"feature schema file not found: {path}")
++    try:
++        with open(path, "rb") as f:
++            schema = joblib.load(f)
++    except Exception as e:
++        raise FeatureSchemaError(
++            f"failed to load feature schema from {path}: {e}"
++        )
++    return validate_feature_schema(schema)
+diff --git a/igel/igel.py b/igel/igel.py
+index b332890..ce1f715 100644
+--- a/igel/igel.py
++++ b/igel/igel.py
+@@ -4,6 +4,7 @@ import json
+ import logging
+ import os
+ import warnings
++from pathlib import Path
+ 
+ import joblib
+ import numpy as np
+@@ -11,7 +12,15 @@ import pandas as pd
+ 
+ try:
+     from igel.configs import configs
++    from igel.constants import Constants
+     from igel.data import evaluate_model, metrics_dict, models_dict
++    from igel.feature_schema import (
++        FeatureSchemaError,
++        apply_feature_schema,
++        build_feature_schema,
++        load_feature_schema,
++        save_feature_schema,
++    )
+     from igel.hyperparams import hyperparameter_search
+     from igel.preprocessing import (
+         encode,
+@@ -35,6 +44,14 @@ except ImportError:
+         _reshape,
+         read_json,
+     )
++    from igel.constants import Constants
++    from igel.feature_schema import (
++        FeatureSchemaError,
++        apply_feature_schema,
++        build_feature_schema,
++        load_feature_schema,
++        save_feature_schema,
++    )
+     from data import evaluate_model
+     from configs import configs
+     from data import models_dict, metrics_dict
+@@ -105,6 +122,11 @@ class Igel:
+                 f"available commands: {self.available_commands}"
+             )
+ 
++        # selected raw feature schema (persisted after fit when dataset.features is configured)
++        self._feature_schema = None
++        self._feature_schema_path = None
++        self._description = None
++
+         if self.command == "fit":
+             self.yml_path = str(cli_args.get("yaml_path"))
+             file_ext = self.yml_path.split(".")[-1]
+@@ -157,7 +179,10 @@ class Igel:
+                 "model_path", self.default_model_path
+             )
+             logger.info(f"path of the pre-fitted model => {self.model_path}")
+-        
++            self.description_file = cli_args.get(
++                "description_file", self.description_file
++            )
++
+         # if entered command is evaluate or predict, then the pre-fitted model needs to be loaded and used
+         else:
+             self.model_path = cli_args.get(
+@@ -177,6 +202,7 @@ class Igel:
+             # load description file to read stored training parameters
+             with open(self.description_file) as f:
+                 dic = json.load(f)
++                self._description = dic
+                 self.target: list = dic.get(
+                     "target"
+                 )  # target to predict as a list
+@@ -290,6 +316,24 @@ class Igel:
+         except FileNotFoundError:
+             logger.error(f"File not found in {self.default_model_path} ")
+ 
++    def _save_feature_schema(self):
++        """
++        persist the selected raw feature schema to a joblib file in the results directory
++        @return: path of the saved schema file
++        """
++        schema_path = Path(self.results_path) / Constants.feature_schema_file
++        if not os.path.exists(self.results_path):
++            logger.info(
++                f"creating model_results folder to save results...\n"
++                f"path of the results folder: {self.results_path}"
++            )
++            os.mkdir(self.results_path)
++        self._feature_schema_path = save_feature_schema(
++            self._feature_schema, schema_path
++        )
++        logger.info(f"saved feature schema to {self._feature_schema_path}")
++        return self._feature_schema_path
++
+     def _prepare_fit_data(self):
+         return self._process_data(target="fit")
+ 
+@@ -319,6 +363,10 @@ class Igel:
+             attributes = list(dataset.columns)
+             logger.info(f"dataset attributes: {attributes}")
+ 
++            # apply the selected raw feature schema before any other processing
++            dataset = self._select_features(dataset, target=target)
++            attributes = list(dataset.columns)
++
+             # handle missing values in the dataset
+             preprocess_props = self.dataset_props.get("preprocess", None)
+             if preprocess_props:
+@@ -408,9 +456,77 @@ class Igel:
+ 
+             return x_train, y_train, x_test, y_test
+ 
++        except FeatureSchemaError:
++            raise
+         except Exception as e:
+             logger.exception(f"error occured while preparing the data: {e}")
+ 
++    def _select_features(self, dataset, target="fit"):
++        """
++        apply the selected raw feature schema to the raw dataset.
++
++        - fit: build the schema from the dataset.features configuration
++        - evaluate/predict: load and apply the persisted schema
++
++        Extra raw columns are ignored; the selected columns are kept in the
++        order fixed by the schema (include order).
++        """
++        if self.command == "fit":
++            return self._apply_features_config(dataset, target=target)
++        return self._apply_persisted_schema(dataset, target=target)
++
++    def _apply_features_config(self, dataset, target="fit"):
++        features_cfg = self.dataset_props.get("features", None)
++        if not features_cfg:
++            self._feature_schema = None
++            self._feature_schema_path = None
++            return dataset
++        targets = self.target if self.model_type != "clustering" else ()
++        schema = build_feature_schema(
++            dataset, features_cfg, target_cols=targets
++        )
++        self._feature_schema = schema
++        keep = list(schema["input_features"])
++        if (
++            target not in ("predict", "fit_cluster")
++            and self.model_type != "clustering"
++        ):
++            keep = keep + [t for t in targets if t in dataset.columns]
++        return dataset[keep]
++
++    def _apply_persisted_schema(self, dataset, target="fit"):
++        schema = self._load_persisted_schema()
++        if schema is None:
++            self._feature_schema = None
++            self._feature_schema_path = None
++            return dataset
++        self._feature_schema = schema
++        selected = apply_feature_schema(dataset, schema)
++        if (
++            target not in ("predict", "fit_cluster")
++            and self.model_type != "clustering"
++        ):
++            present_targets = [t for t in self.target if t in dataset.columns]
++            if present_targets:
++                selected = pd.concat(
++                    [selected, dataset[present_targets]], axis=1
++                )
++        return selected
++
++    def _load_persisted_schema(self):
++        desc = self._description
++        if not desc:
++            return None
++        path = desc.get("feature_schema_path", None)
++        if not path:
++            return None
++        schema_path = Path(path)
++        if not schema_path.is_absolute():
++            schema_path = Path(self.description_file).parent / schema_path
++        schema = load_feature_schema(schema_path)
++        self._feature_schema_path = schema_path
++        return schema
++
+     def _prepare_clustering_data(self):
+         """
+         preprocess data for the clustering algorithm
+@@ -529,6 +645,10 @@ class Igel:
+                 f"model saved successfully and can be found in the {self.results_path} folder"
+             )
+ 
++        # persist the selected raw feature schema (when dataset.features is configured)
++        if self._feature_schema:
++            self._save_feature_schema()
++
+         if self.model_type == "clustering":
+             eval_results = self.model.score(x_train)
+         else:
+@@ -570,6 +690,19 @@ class Igel:
+             "results_on_test_data": eval_results,
+             "hyperparameter_search_results": hp_search_results,
+         }
++        if self._feature_schema:
++            fit_description["feature_schema_path"] = str(
++                self._feature_schema_path
++            )
++            fit_description["input_features"] = self._feature_schema[
++                "input_features"
++            ]
++            fit_description["dropped_features"] = self._feature_schema[
++                "dropped_features"
++            ]
++            fit_description["duplicate_feature_aliases"] = self._feature_schema[
++                "duplicate_feature_aliases"
++            ]
+         if self.model_type == "clustering":
+             clustering_res = {
+                 "cluster_centers": self.model.cluster_centers_.tolist(),
+@@ -625,6 +758,8 @@ class Igel:
+             with open(self.evaluation_file, "w", encoding="utf-8") as f:
+                 json.dump(eval_results, f, ensure_ascii=False, indent=4)
+ 
++        except FeatureSchemaError:
++            raise
+         except Exception as e:
+             logger.exception(f"error occured during evaluation: {e}")
+ 
+@@ -656,6 +791,8 @@ class Igel:
+             )
+             return df_pred
+ 
++        except FeatureSchemaError:
++            raise
+         except Exception as e:
+             logger.exception(f"Error while preparing predictions: {e}")
+ 
+@@ -669,6 +806,28 @@ class Igel:
+         logger.info(f"saving the predictions to {self.prediction_file}")
+         df_pred.to_csv(self.prediction_file, index=False)
+ 
++    def _derive_input_width(self, description):
++        """
++        derive the input width of the model from the fit description.json:
++        the selected input features when the raw feature schema was persisted,
++        otherwise the width of the training data.
++        """
++        if not isinstance(description, dict):
++            raise Exception(
++                f"could not read the fit description at {self.description_file} "
++                f"to derive the input width"
++            )
++        input_features = description.get("input_features")
++        if isinstance(input_features, list) and input_features:
++            return len(input_features)
++        shape = description.get("train_data_shape")
++        if isinstance(shape, (list, tuple)) and len(shape) >= 2:
++            return int(shape[1])
++        raise Exception(
++            f"could not derive the input width from the fit description at "
++            f"{self.description_file} (expected 'input_features' or 'train_data_shape')"
++        )
++
+     def export(self):
+         """
+         export a sklearn model to ONNX. This is used as a command from cli
+@@ -680,7 +839,9 @@ class Igel:
+                 f"Trying to load sklearn model from directory - {self.model_path} "
+             )
+             model = self._load_model(f=self.model_path)
+-            initial_type = [('float_input', FloatTensorType([None, 4]))]
++            description = read_json(self.description_file)
++            input_width = self._derive_input_width(description)
++            initial_type = [('float_input', FloatTensorType([None, input_width]))]
+             onx = convert_sklearn(model, initial_types=initial_type)
+             
+             # check if model_results folder is present and create if absent
+diff --git a/igel/servers/fastapi_server.py b/igel/servers/fastapi_server.py
+index ef86929..fb25390 100644
+--- a/igel/servers/fastapi_server.py
++++ b/igel/servers/fastapi_server.py
+@@ -5,9 +5,11 @@ from pathlib import Path
+ import pandas as pd
+ import uvicorn
+ from fastapi import Body, FastAPI
++from fastapi.responses import JSONResponse
+ from igel import Igel
+ from igel.configs import temp_post_req_data_path
+ from igel.constants import Constants
++from igel.feature_schema import FeatureSchemaError
+ 
+ try:
+     from .helper import remove_temp_data_file
+@@ -76,6 +78,11 @@ async def predict(data: dict = Body(...)):
+             logger.info("sending predictions back to client...")
+             return {"prediction": res.predictions.to_numpy().tolist()}
+ 
++    except FeatureSchemaError as ex:
++        remove_temp_data_file(temp_post_req_data_path)
++        logger.exception(ex)
++        return JSONResponse(status_code=400, content={"detail": str(ex)})
++
+     except FileNotFoundError as ex:
+         remove_temp_data_file(temp_post_req_data_path)
+         logger.exception(ex)
+diff --git a/tests/test_igel/test_feature_schema.py b/tests/test_igel/test_feature_schema.py
+new file mode 100644
+index 0000000..f0c0f65
+--- /dev/null
++++ b/tests/test_igel/test_feature_schema.py
+@@ -0,0 +1,183 @@
++#!/usr/bin/env python
++
++"""Tests for the dataset.features raw feature schema functionality."""
++
++import json
++import os
++import tempfile
++from pathlib import Path
++
++import pandas as pd
++import pytest
++
++os.chdir(os.path.dirname(__file__))
++
++from igel import Igel
++from igel.feature_schema import FeatureSchemaError
++
++from .helper import remove_folder
++from .constants import Constants
++
++
++RESULTS_DIR = Constants.model_results_dir
++_TEMP_DIRS = []
++
++
++def _temp_dir():
++    temp_dir = Path(tempfile.mkdtemp())
++    _TEMP_DIRS.append(temp_dir)
++    return temp_dir
++
++
++def _write_dataset(df, name):
++    path = _temp_dir() / name
++    df.to_csv(path, index=False)
++    return str(path)
++
++
++def _make_dataset():
++    df = pd.DataFrame(
++        {
++            "age": [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0] * 10,
++            "bmi": [20.0, 22.0, 24.0, 26.0, 28.0, 30.0, 32.0, 34.0] * 10,
++            "constant_col": [7.0] * 80,
++            "dup_a": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] * 10,
++            "dup_b": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] * 10,
++            "extra_col": [0.5] * 80,
++            "sick": [0, 1, 0, 1, 0, 1, 0, 1] * 10,
++        }
++    )
++    return df
++
++
++def _make_yaml(features_block, extra_dataset=""):
++    yaml_path = _temp_dir() / "feature_schema_test.yaml"
++    yaml_path.write_text(
++        f"""dataset:
++    type: csv
++{features_block}
++{extra_dataset}    split:
++        test_size: 0.2
++        shuffle: true
++    preprocess:
++        missing_values: mean
++
++model:
++    type: classification
++    algorithm: LogisticRegression
++
++target:
++    - sick
++"""
++    )
++    return str(yaml_path)
++
++
++@pytest.fixture
++def cleanup():
++    yield
++    remove_folder(RESULTS_DIR)
++    import shutil
++
++    for temp_dir in _TEMP_DIRS:
++        shutil.rmtree(temp_dir, ignore_errors=True)
++    _TEMP_DIRS.clear()
++
++
++def _fit_with_features(features_block, dataset_name="feature_schema_train.csv"):
++    df = _make_dataset()
++    data_path = _write_dataset(df, dataset_name)
++    yaml_path = _make_yaml(features_block)
++    Igel(cmd="fit", data_path=data_path, yaml_path=yaml_path)
++
++
++def test_fit_persists_schema_and_description(cleanup):
++    _fit_with_features(
++        """    features:
++        include: [age, bmi, constant_col, dup_a, dup_b]
++        drop_constant: true
++        drop_duplicate: true
++"""
++    )
++    assert (RESULTS_DIR / "feature_schema.joblib").exists()
++    desc = json.loads((RESULTS_DIR / "description.json").read_text())
++    assert desc["feature_schema_path"].endswith("feature_schema.joblib")
++    assert desc["input_features"] == ["age", "bmi", "dup_a"]
++    assert desc["dropped_features"] == {
++        "excluded": [],
++        "constant": ["constant_col"],
++        "duplicate": ["dup_b"],
++    }
++    assert desc["duplicate_feature_aliases"] == {"dup_a": ["dup_b"]}
++
++
++def test_predict_applies_persisted_schema(cleanup):
++    _fit_with_features(
++        """    features:
++        include: [age, bmi, dup_a, dup_b]
++        drop_duplicate: true
++"""
++    )
++    # prediction data with the alias instead of the canonical feature
++    df = _make_dataset().iloc[:5]
++    pred = df.rename(columns={"dup_a": "dup_b"})
++    pred_path = _write_dataset(pred, "feature_schema_pred.csv")
++    Igel(cmd="predict", data_path=pred_path)
++    predictions = pd.read_csv(RESULTS_DIR / "predictions.csv")
++    assert len(predictions) == 5
++
++
++def test_predict_missing_required_feature_raises(cleanup):
++    _fit_with_features(
++        """    features:
++        include: [age, bmi, dup_a, dup_b]
++        drop_duplicate: true
++"""
++    )
++    df = _make_dataset().iloc[:5].drop(columns=["bmi"])
++    pred_path = _write_dataset(df, "feature_schema_missing.csv")
++    with pytest.raises(FeatureSchemaError, match="bmi"):
++        Igel(cmd="predict", data_path=pred_path)
++
++
++def test_predict_conflicting_duplicates_raise(cleanup):
++    _fit_with_features(
++        """    features:
++        include: [age, bmi, dup_a, dup_b]
++        drop_duplicate: true
++"""
++    )
++    df = _make_dataset().iloc[:5].copy()
++    df["dup_b"] = df["dup_a"] + 100
++    pred_path = _write_dataset(df, "feature_schema_conflict.csv")
++    with pytest.raises(FeatureSchemaError, match="conflicting"):
++        Igel(cmd="predict", data_path=pred_path)
++
++
++def test_unknown_feature_raises(cleanup):
++    with pytest.raises(FeatureSchemaError, match="unknown feature"):
++        _fit_with_features(
++            """    features:
++        include: [age, bmi, does_not_exist]
++"""
++        )
++
++
++def test_remove_every_feature_raises(cleanup):
++    with pytest.raises(FeatureSchemaError, match="removes every feature"):
++        _fit_with_features(
++            """    features:
++        include: [constant_col]
++        drop_constant: true
++"""
++        )
++
++
++def test_export_derives_width_from_description(cleanup):
++    _fit_with_features(
++        """    features:
++        include: [age, bmi]
++"""
++    )
++    Igel(cmd="export", model_path=str(RESULTS_DIR / "model.joblib"))
++    assert (RESULTS_DIR / "model.onnx").exists()

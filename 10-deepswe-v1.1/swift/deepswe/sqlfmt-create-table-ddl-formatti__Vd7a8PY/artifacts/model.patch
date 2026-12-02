@@ -1,0 +1,818 @@
+diff --git a/src/sqlfmt/api.py b/src/sqlfmt/api.py
+index b009e30..626cf9a 100755
+--- a/src/sqlfmt/api.py
++++ b/src/sqlfmt/api.py
+@@ -42,6 +42,12 @@ def format_string(source_string: str, mode: Mode) -> str:
+     If mode.fast is False, also performs a safety check to ensure no tokens
+     are dropped from the original input.
+     """
++    from sqlfmt.ddl import format_create_table
++
++    ddl_result = format_create_table(source_string, mode.line_length)
++    if ddl_result is not None:
++        return ddl_result
++
+     analyzer = mode.dialect.initialize_analyzer(line_length=mode.line_length)
+     raw_query = analyzer.parse_query(source_string=source_string)
+     formatter = QueryFormatter(mode)
+diff --git a/src/sqlfmt/ddl.py b/src/sqlfmt/ddl.py
+new file mode 100644
+index 0000000..8afc7d7
+--- /dev/null
++++ b/src/sqlfmt/ddl.py
+@@ -0,0 +1,643 @@
++"""CREATE TABLE DDL support: dedicated parsing and formatting.
++
++Other CREATE TABLE variants (AS SELECT, LIKE) are out of scope and are
++returned unchanged by the normal (unsupported DDL) pipeline.
++"""
++import re
++from dataclasses import dataclass, field
++from typing import List, Optional, Tuple
++
++from sqlfmt.line import Line
++from sqlfmt.tokens import TokenType
++
++
++@dataclass
++class DdlColumn:
++    name: str
++    type_name: str
++    has_inline_constraint: bool = False
++
++    def __str__(self) -> str:
++        s = f"{self.name} {self.type_name}"
++        if self.has_inline_constraint:
++            s += "<+constraint>"
++        return s
++
++
++@dataclass
++class DdlTableConstraint:
++    keyword: str
++
++    def __str__(self) -> str:
++        return self.keyword
++
++
++@dataclass
++class DdlTable:
++    table_name: str
++    columns: List[DdlColumn] = field(default_factory=list)
++    table_constraints: List[DdlTableConstraint] = field(default_factory=list)
++
++    @property
++    def column_count(self) -> int:
++        return len(self.columns)
++
++    @property
++    def constraint_count(self) -> int:
++        return len(self.table_constraints)
++
++    @property
++    def constrained_columns(self) -> List[str]:
++        return [c.name for c in self.columns if c.has_inline_constraint]
++
++    @property
++    def unconstrained_columns(self) -> List[str]:
++        return [c.name for c in self.columns if not c.has_inline_constraint]
++
++
++# ---------------------------------------------------------------------------
++# tokenizer
++# ---------------------------------------------------------------------------
++
++_TOKEN_RE = re.compile(
++    r"(?P<comment>--[^\n]*|#[^\n]*|//[^\n]*|/\*.*?\*/)"
++    r"|(?P<string>'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|`[^`]*`|\$\$.*?\$\$|\$[A-Za-z_][A-Za-z0-9_]*\$.*?\$[A-Za-z_][A-Za-z0-9_]*\$)"
++    r"|(?P<number>0x[0-9a-fA-F]+|0o[0-7]+|0b[01]+|(?:\+|-)?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|(?:\+|-)?\.\d+)"
++    r"|(?P<name>\w+)"
++    r"|(?P<symbol>::|[^\s\w])",
++    re.DOTALL,
++)
++
++
++@dataclass
++class _Tok:
++    kind: str  # 'comment', 'string', 'number', 'name', 'symbol'
++    text: str
++    prefix: str
++
++
++def _tokenize(source: str) -> List[_Tok]:
++    tokens: List[_Tok] = []
++    pos = 0
++    for m in _TOKEN_RE.finditer(source):
++        tokens.append(_Tok(m.lastgroup, m.group(), source[pos:m.start()]))
++        pos = m.end()
++    return tokens
++
++
++_KEYWORDS = {
++    "create",
++    "table",
++    "if",
++    "not",
++    "exists",
++    "primary",
++    "key",
++    "foreign",
++    "unique",
++    "check",
++    "constraint",
++    "references",
++    "default",
++    "partition",
++    "by",
++    "cluster",
++    "options",
++    "null",
++    "exclude",
++    "generated",
++}
++
++_INLINE_KEYWORDS = {"not", "default", "references", "constraint", "check", "null"}
++
++
++@dataclass
++class _Comment:
++    text: str
++
++
++@dataclass
++class _Column:
++    name: str
++    type_raw: str
++    constraint_raw: str
++
++
++@dataclass
++class _Constraint:
++    keyword: str
++    raw: str
++
++
++@dataclass
++class _PostBody:
++    keyword_raw: str
++    args_raw: str
++
++
++@dataclass
++class _ParsedTable:
++    name: str
++    if_not_exists: bool
++    body: List  # _Column | _Constraint | _Comment
++    post_body: List[_PostBody]
++    has_semicolon: bool
++    leading_comments: List[str]
++    trailing_comments: List[str]
++
++
++def _join_raw(toks: List[_Tok]) -> str:
++    return "".join(t.prefix + t.text for t in toks).strip()
++
++
++class _Parser:
++    def __init__(self, tokens: List[_Tok]):
++        self.tokens = tokens
++        self.pos = 0
++        self.comments: List[Tuple[str, str]] = []  # (anchor, text)
++        self.anchor = "leading"
++
++    def _peek(self) -> Optional[_Tok]:
++        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
++
++    def _peek_nc(self) -> Optional[_Tok]:
++        i = self.pos
++        while i < len(self.tokens) and self.tokens[i].kind == "comment":
++            i += 1
++        return self.tokens[i] if i < len(self.tokens) else None
++
++    def _next_nc(self) -> Optional[_Tok]:
++        while self._peek() is not None and self._peek().kind == "comment":
++            self.comments.append((self.anchor, self._next().text))
++        return self._next()
++
++    def _next(self) -> Optional[_Tok]:
++        tok = self.tokens[self.pos]
++        self.pos += 1
++        return tok
++
++    def parse(self) -> Optional[_ParsedTable]:
++        # header
++        tok = self._next_nc()
++        if tok is None:
++            return None
++        if not (tok.kind == "name" and tok.text.lower() == "create"):
++            return None
++        tok = self._next_nc()
++        if tok is None or not (tok.kind == "name" and tok.text.lower() == "table"):
++            return None
++
++        if_not_exists = False
++        tok = self._next_nc()
++        if tok is not None and tok.kind == "name" and tok.text.lower() == "if":
++            t2 = self._next_nc()
++            t3 = self._next_nc()
++            if (
++                t2 is None
++                or t2.kind != "name"
++                or t2.text.lower() != "not"
++                or t3 is None
++                or t3.kind != "name"
++                or t3.text.lower() != "exists"
++            ):
++                return None
++            if_not_exists = True
++            tok = self._next_nc()
++        if tok is None:
++            return None
++        if tok.kind not in ("name", "string"):
++            return None
++        name_tokens = [tok]
++        while True:
++            peek = self._peek_nc()
++            if peek is not None and peek.kind == "symbol" and peek.text == ".":
++                dot = self._next_nc()
++                name_token = self._next_nc()
++                if (
++                    name_token is None
++                    or name_token.kind not in ("name", "string")
++                ):
++                    return None
++                name_tokens.extend([dot, name_token])
++            else:
++                break
++        # CREATE TABLE AS / LIKE -> out of scope
++        peek = self._peek_nc()
++        if peek is not None and peek.kind == "name" and peek.text.lower() in (
++            "as",
++            "like",
++        ):
++            return None
++        # opening paren
++        tok = self._next_nc()
++        if tok is None or not (tok.kind == "symbol" and tok.text == "("):
++            return None
++
++        self.anchor = "body"
++        # collect body tokens up to the closing paren
++        body_tokens: List[_Tok] = []
++        depth = 0
++        while True:
++            tok = self._peek_nc()
++            if tok is None:
++                return None
++            if tok.kind == "symbol" and tok.text == "(":
++                depth += 1
++            elif tok.kind == "symbol" and tok.text == ")":
++                if depth == 0:
++                    break
++                depth -= 1
++            body_tokens.append(self._next_nc())
++        closing = self._next_nc()
++        if (
++            closing is None
++            or not (closing.kind == "symbol" and closing.text == ")")
++        ):
++            return None
++
++        # split at top-level commas
++        item_token_lists: List[List[_Tok]] = []
++        current: List[_Tok] = []
++        depth = 0
++        for tok in body_tokens:
++            if tok.kind == "symbol" and tok.text == "(":
++                depth += 1
++            elif tok.kind == "symbol" and tok.text == ")":
++                depth -= 1
++            elif tok.kind == "symbol" and tok.text == "," and depth == 0:
++                if current:
++                    item_token_lists.append(current)
++                current = []
++                continue
++            current.append(tok)
++        if current:
++            item_token_lists.append(current)
++
++        body: List = []
++        for toks in item_token_lists:
++            item = _parse_item(toks)
++            if item is None:
++                return None
++            body.append(item)
++
++        # interleave body comments (recorded with anchor='body') into body
++        # comments are placed before the first item (or trailing)
++        body_comments = [text for anchor, text in self.comments if anchor == "body"]
++        self.comments = [
++            (anchor, text) for anchor, text in self.comments if anchor != "body"
++        ]
++        body = [_Comment(text) for text in body_comments] + body
++
++        # post-body clauses
++        self.anchor = "post_body"
++        post_body: List[_PostBody] = []
++        has_semicolon = False
++        while True:
++            tok = self._peek_nc()
++            if tok is None:
++                break
++            if tok.kind == "symbol" and tok.text == ";":
++                self._next_nc()
++                has_semicolon = True
++                break
++            if (
++                tok.kind == "name"
++                and tok.text.lower() in ("partition", "cluster", "options")
++            ):
++                kw_tokens = [self._next_nc()]
++                if kw_tokens[0].text.lower() in ("partition", "cluster"):
++                    t2 = self._next_nc()
++                    if t2 is not None and t2.text.lower() == "by":
++                        kw_tokens.append(t2)
++                args_tokens: List[_Tok] = []
++                depth = 0
++                while True:
++                    t = self._peek_nc()
++                    if t is None:
++                        break
++                    if t.kind == "symbol" and t.text == ";":
++                        break
++                    if (
++                        t.kind == "name"
++                        and t.text.lower() in ("partition", "cluster", "options")
++                        and depth == 0
++                    ):
++                        break
++                    if t.kind == "symbol" and t.text == "(":
++                        depth += 1
++                    elif t.kind == "symbol" and t.text == ")":
++                        depth -= 1
++                    args_tokens.append(self._next_nc())
++                post_body.append(
++                    _PostBody(
++                        keyword_raw=_join_raw(kw_tokens), args_raw=_join_raw(args_tokens)
++                    )
++                )
++                continue
++            return None
++
++        # trailing comments
++        while True:
++            tok = self._peek()
++            if tok is None:
++                break
++            if tok.kind == "comment":
++                self.comments.append(("trailing", self._next().text))
++                continue
++            return None
++
++        leading_comments = [
++            text for anchor, text in self.comments if anchor == "leading"
++        ]
++        trailing_comments = [
++            text for anchor, text in self.comments if anchor == "trailing"
++        ]
++        self.comments = []
++
++        name = _join_raw(name_tokens)
++        return _ParsedTable(
++            name=name,
++            if_not_exists=if_not_exists,
++            body=body,
++            post_body=post_body,
++            has_semicolon=has_semicolon,
++            leading_comments=leading_comments,
++            trailing_comments=trailing_comments,
++        )
++
++
++def _parse_item(toks: List[_Tok]):
++    first = toks[0]
++    if first.kind == "name":
++        t = first.text.lower()
++        if t == "primary" and len(toks) >= 2 and toks[1].kind == "name" and toks[1].text.lower() == "key":
++            return _Constraint(keyword="primary key", raw=_join_raw(toks))
++        if t == "foreign" and len(toks) >= 2 and toks[1].kind == "name" and toks[1].text.lower() == "key":
++            return _Constraint(keyword="foreign key", raw=_join_raw(toks))
++        if t == "unique":
++            return _Constraint(keyword="unique", raw=_join_raw(toks))
++        if t == "check":
++            return _Constraint(keyword="check", raw=_join_raw(toks))
++        if t == "constraint":
++            return _Constraint(keyword="constraint", raw=_join_raw(toks))
++    name_tok = toks[0]
++    name = name_tok.text
++    idx = None
++    for i in range(1, len(toks)):
++        t = toks[i]
++        if t.kind != "name":
++            continue
++        s = t.text.lower()
++        if s == "not" and i + 1 < len(toks) and toks[i + 1].kind == "name" and toks[i + 1].text.lower() == "null":
++            idx = i
++            break
++        if s in _INLINE_KEYWORDS:
++            idx = i
++            break
++    if idx is None:
++        type_tokens = toks[1:]
++        constraint_tokens = []
++    else:
++        type_tokens = toks[1:idx]
++        constraint_tokens = toks[idx:]
++    type_raw = _join_raw(type_tokens)
++    constraint_raw = _join_raw(constraint_tokens)
++    return _Column(name=name, type_raw=type_raw, constraint_raw=constraint_raw)
++
++
++def _parse(source: str) -> Optional[_ParsedTable]:
++    if "{%" in source or "{{" in source or "{#" in source:
++        return None
++    tokens = _tokenize(source)
++    parser = _Parser(tokens)
++    try:
++        return parser.parse()
++    except Exception:
++        return None
++
++
++def parse_ddl_table(lines: List[Line]) -> Optional[DdlTable]:
++    """Parse a list of Lines from a CREATE TABLE query into a DdlTable.
++
++    Returns None if the lines do not represent a CREATE TABLE.
++    """
++    source = "".join(
++        node.token.prefix + node.token.token
++        for line in lines
++        for node in line.nodes
++        if node.token.type is not TokenType.NEWLINE
++    )
++    parsed = _parse(source)
++    if parsed is None:
++        return None
++    columns: List[DdlColumn] = []
++    constraints: List[DdlTableConstraint] = []
++    for item in parsed.body:
++        if isinstance(item, _Comment):
++            continue
++        if isinstance(item, _Column):
++            type_name = _normalize_type_name(item.type_raw)
++            columns.append(
++                DdlColumn(
++                    name=item.name,
++                    type_name=type_name,
++                    has_inline_constraint=bool(item.constraint_raw),
++                )
++            )
++        elif isinstance(item, _Constraint):
++            constraints.append(DdlTableConstraint(keyword=item.keyword))
++    return DdlTable(
++        table_name=parsed.name,
++        columns=columns,
++        table_constraints=constraints,
++    )
++
++
++def _normalize_type_name(raw: str) -> str:
++    if not raw:
++        return ""
++    toks = _tokenize(raw)
++    parts = []
++    for tok in toks:
++        if tok.kind == "comment":
++            continue
++        if tok.kind == "name":
++            tok_text = tok.text.lower()
++        else:
++            tok_text = tok.text
++        parts.append(tok.prefix + tok_text)
++    return "".join(parts).strip()
++
++
++# ---------------------------------------------------------------------------
++# formatting
++# ---------------------------------------------------------------------------
++
++_NO_SPACE_BEFORE = {"(", ",", ")", "<", ">", "[", "]"}
++_NO_SPACE_AFTER = {"(", "<", "["}
++
++
++def _render_tokens(toks: List[_Tok], lowercase_names: bool, in_type: bool = False) -> str:
++    parts = []
++    for i, tok in enumerate(toks):
++        text = tok.text
++        if tok.kind == "name":
++            text = text.lower() if (lowercase_names or text.lower() in _KEYWORDS) else text
++        if i == 0:
++            parts.append(text)
++            continue
++        prev_text = toks[i - 1].text
++        if text == "(" and prev_text.lower() in _KEYWORDS:
++            parts.append(" " + text)
++        elif text in _NO_SPACE_BEFORE and not (text in ("<", ">") and not in_type):
++            parts.append(text)
++        elif prev_text in _NO_SPACE_AFTER and not (prev_text in ("<", ">") and not in_type):
++            parts.append(text)
++        else:
++            parts.append(" " + text)
++    return "".join(parts)
++
++
++def _render_column(item: _Column) -> str:
++    name = item.name
++    type_text = _render_tokens(_tokenize(item.type_raw), lowercase_names=True, in_type=True)
++    constraint_text = _render_tokens(_tokenize(item.constraint_raw), lowercase_names=False)
++    parts = [name]
++    if type_text:
++        parts.append(type_text)
++    if constraint_text:
++        parts.append(constraint_text)
++    return " ".join(parts)
++
++
++def _render_constraint(item: _Constraint) -> str:
++    return _render_tokens(_tokenize(item.raw), lowercase_names=False)
++
++
++def _render_post_body(clause: _PostBody) -> str:
++    keyword = _render_tokens(_tokenize(clause.keyword_raw), lowercase_names=False)
++    args = _render_tokens(_tokenize(clause.args_raw), lowercase_names=False)
++    if not args:
++        return keyword
++    return f"{keyword} {args}"
++
++
++def _split_paren_contents(contents):
++    parts = []
++    cur = []
++    depth = 1
++    for t in contents:
++        if t.kind == "symbol" and t.text == "(":
++            depth += 1
++        elif t.kind == "symbol" and t.text == ")":
++            depth -= 1
++        elif t.kind == "symbol" and t.text == "," and depth == 1:
++            parts.append(cur)
++            cur = []
++            continue
++        cur.append(t)
++    if cur:
++        parts.append(cur)
++    return parts
++
++
++def _find_paren(toks):
++    for i, t in enumerate(toks):
++        if t.kind == "symbol" and t.text == "(":
++            depth = 0
++            for j in range(i, len(toks)):
++                t2 = toks[j]
++                if t2.kind == "symbol" and t2.text == "(":
++                    depth += 1
++                elif t2.kind == "symbol" and t2.text == ")":
++                    depth -= 1
++                    if depth == 0:
++                        return i, j
++            return i, None
++    return None, None
++
++
++def _wrap_constraint(item: _Constraint, indent: str, max_len: int) -> List[str]:
++    toks = [t for t in _tokenize(item.raw) if t.kind != "comment"]
++
++    def render(ts):
++        return _render_tokens(ts, lowercase_names=False, in_type=True)
++
++    open_idx, close_idx = _find_paren(toks)
++    if open_idx is None or close_idx is None:
++        return [indent + render(toks)]
++    parts = _split_paren_contents(toks[open_idx + 1 : close_idx])
++    if len(parts) <= 1:
++        return [indent + render(toks)]
++
++    lines = [indent + render(toks[: open_idx + 1])]
++    for j, part in enumerate(parts):
++        lines.append(
++            indent + "    " + render(part) + ("," if j < len(parts) - 1 else "")
++        )
++
++    remainder = toks[close_idx:]
++    closing = indent + render(remainder)
++    if len(closing) > max_len:
++        r_open, r_close = _find_paren(remainder)
++        if r_open is not None and r_close is not None:
++            r_parts = _split_paren_contents(remainder[r_open + 1 : r_close])
++            if len(r_parts) > 1:
++                # drop the closing line we just built (it is not appended yet)
++                lines.append(indent + render(remainder[: r_open + 1]))
++                for j, part in enumerate(r_parts):
++                    lines.append(
++                        indent
++                        + "    "
++                        + render(part)
++                        + ("," if j < len(r_parts) - 1 else "")
++                    )
++                lines.append(indent + render(remainder[r_close:]))
++                return lines
++    lines.append(closing)
++    return lines
++
++
++def format_create_table(source: str, line_length: int) -> Optional[str]:
++    parsed = _parse(source)
++    if parsed is None:
++        return None
++    lines: List[str] = list(parsed.leading_comments)
++    header = "create table"
++    if parsed.if_not_exists:
++        header += " if not exists"
++    header += " " + parsed.name + " ("
++    lines.append(header)
++    code_items = [i for i, b in enumerate(parsed.body) if not isinstance(b, _Comment)]
++    last_code_idx = max(code_items) if code_items else None
++    for i, item in enumerate(parsed.body):
++        if isinstance(item, _Comment):
++            lines.append("    " + item.text)
++            continue
++        comma = "" if i == last_code_idx else ","
++        if isinstance(item, _Column):
++            lines.append("    " + _render_column(item) + comma)
++        else:
++            line = "    " + _render_constraint(item) + comma
++            if len(line) > line_length:
++                wrapped = _wrap_constraint(item, "    ", line_length)
++                if len(wrapped) > 1:
++                    wrapped[-1] = wrapped[-1] + comma
++                    lines.extend(wrapped)
++                    continue
++            lines.append(line)
++    lines.append(")")
++    for text in parsed.post_body:
++        clause = _render_post_body(text)
++        lines.append(clause)
++    if parsed.has_semicolon:
++        lines.append(";")
++    for text in parsed.trailing_comments:
++        lines.append(text)
++    return "\n".join(lines) + ("\n" if parsed.has_semicolon else "")
++
++
++def format_ddl(source: str, line_length: int) -> Optional[str]:
++    """Formats a CREATE TABLE statement. Returns None if it is not a plain
++    CREATE TABLE (e.g., CREATE TABLE AS / LIKE)."""
++    return format_create_table(source, line_length)
+diff --git a/tests/data/preformatted/400_create_table.sql b/tests/data/preformatted/400_create_table.sql
+index c4802fb..d2076ff 100644
+--- a/tests/data/preformatted/400_create_table.sql
++++ b/tests/data/preformatted/400_create_table.sql
+@@ -1,8 +1,9 @@
+-CREATE TABLE films (
+-    code        char(5) CONSTRAINT firstkey PRIMARY KEY,
+-    title       varchar(40) NOT NULL,
+-    did         integer NOT NULL,
+-    date_prod   date,
+-    kind        varchar(10),
+-    len         interval hour to minute
+-);
++create table films (
++    code char(5) constraint firstkey primary key,
++    title varchar(40) not null,
++    did integer not null,
++    date_prod date,
++    kind varchar(10),
++    len interval hour to minute
++)
++;
+diff --git a/tests/unit_tests/test_ddl.py b/tests/unit_tests/test_ddl.py
+new file mode 100644
+index 0000000..e3aacbd
+--- /dev/null
++++ b/tests/unit_tests/test_ddl.py
+@@ -0,0 +1,124 @@
++from sqlfmt.analyzer import Analyzer
++from sqlfmt.ddl import (
++    DdlColumn,
++    DdlTable,
++    DdlTableConstraint,
++    format_create_table,
++    parse_ddl_table,
++)
++from sqlfmt.dialect import Polyglot
++
++
++def _parse(src: str):
++    analyzer = Polyglot().initialize_analyzer(88)
++    return analyzer.parse_query(src).lines
++
++
++def test_parse_ddl_table_columns_and_constraints() -> None:
++    src = (
++        "create table films (code char(5) constraint firstkey primary key, "
++        "title varchar(40) not null, did integer not null, date_prod date, "
++        "kind varchar(10), len interval hour to minute);"
++    )
++    table = parse_ddl_table(_parse(src))
++    assert table is not None
++    assert table.table_name == "films"
++    assert table.column_count == 6
++    assert table.constraint_count == 0
++    assert table.constrained_columns == ["code", "title", "did"]
++    assert table.unconstrained_columns == ["date_prod", "kind", "len"]
++    assert table.columns[0] == DdlColumn("code", "char(5)", True)
++    assert table.columns[5] == DdlColumn("len", "interval hour to minute", False)
++    assert str(table.columns[0]) == "code char(5)<+constraint>"
++    assert str(table.columns[3]) == "date_prod date"
++
++
++def test_parse_ddl_table_table_constraints() -> None:
++    src = (
++        "create table t (a int, b text, primary key (a), "
++        "foreign key (b) references f (x), unique (b), check (a > 1), "
++        "constraint fk constraint check (b is not null));"
++    )
++    table = parse_ddl_table(_parse(src))
++    assert table is not None
++    assert table.constraint_count == 5
++    assert [c.keyword for c in table.table_constraints] == [
++        "primary key",
++        "foreign key",
++        "unique",
++        "check",
++        "constraint",
++    ]
++
++
++def test_parse_ddl_table_if_not_exists() -> None:
++    src = "create table if not exists t (a int);"
++    table = parse_ddl_table(_parse(src))
++    assert table is not None
++    assert table.table_name == "t"
++
++
++def test_parse_ddl_table_rejects_non_create_table() -> None:
++    analyzer = Polyglot().initialize_analyzer(88)
++    lines = analyzer.parse_query("select 1;").lines
++    assert parse_ddl_table(lines) is None
++
++
++def test_parse_ddl_table_rejects_create_table_as() -> None:
++    analyzer = Polyglot().initialize_analyzer(88)
++    lines = analyzer.parse_query("create table foo as select 1;").lines
++    assert parse_ddl_table(lines) is None
++
++
++def test_format_create_table_basic() -> None:
++    src = (
++        "CREATE TABLE films (code char(5) CONSTRAINT firstkey PRIMARY KEY, "
++        "title varchar(40) NOT NULL, did integer NOT NULL, date_prod date, "
++        "kind varchar(10), len interval hour to minute);"
++    )
++    expected = (
++        "create table films (\n"
++        "    code char(5) constraint firstkey primary key,\n"
++        "    title varchar(40) not null,\n"
++        "    did integer not null,\n"
++        "    date_prod date,\n"
++        "    kind varchar(10),\n"
++        "    len interval hour to minute\n"
++        ")\n"
++        ";\n"
++    )
++    assert format_create_table(src, 88) == expected
++
++
++def test_format_create_table_table_level_constraints() -> None:
++    src = "create table t (a int, b text, primary key (a), check (a > 1));"
++    expected = (
++        "create table t (\n"
++        "    a int,\n"
++        "    b text,\n"
++        "    primary key (a),\n"
++        "    check (a > 1)\n"
++        ")\n"
++        ";\n"
++    )
++    assert format_create_table(src, 88) == expected
++
++
++def test_format_create_table_post_body() -> None:
++    src = "create table if not exists t (a int) partition by (a) options (a = 1);"
++    expected = (
++        "create table if not exists t (\n"
++        "    a int\n"
++        ")\n"
++        "partition by (a)\n"
++        "options (a = 1)\n"
++        ";\n"
++    )
++    assert format_create_table(src, 88) == expected
++
++
++def test_format_create_table_line_length() -> None:
++    src = "create table t (a int, b text, unique (a, b, c, d, e, f, g, h, i, j));"
++    out = format_create_table(src, 40)
++    for line in out.splitlines():
++        assert len(line) <= 40

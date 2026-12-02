@@ -1,0 +1,534 @@
+diff --git a/checkers/brokenDocLink_checker.go b/checkers/brokenDocLink_checker.go
+new file mode 100644
+index 0000000..eab3ebe
+--- /dev/null
++++ b/checkers/brokenDocLink_checker.go
+@@ -0,0 +1,293 @@
++package checkers
++
++import (
++	"go/ast"
++	"go/doc/comment"
++	"go/types"
++	"strconv"
++	"strings"
++	"unicode"
++
++	"github.com/go-critic/go-critic/checkers/internal/astwalk"
++	"github.com/go-critic/go-critic/linter"
++)
++
++func init() {
++	var info linter.CheckerInfo
++	info.Name = "brokenDocLink"
++	info.Tags = []string{linter.DiagnosticTag, linter.ExperimentalTag}
++	info.Summary = "Detects broken doc-comment symbol links"
++	info.Before = `
++// See [Nonexistent].
++func Foo() {}`
++	info.After = `
++// See [Existing].
++func Foo() {}`
++
++	collection.AddChecker(&info, func(ctx *linter.CheckerContext) (linter.FileWalker, error) {
++		return astwalk.WalkerForDocLink(&brokenDocLinkChecker{ctx: ctx}), nil
++	})
++}
++
++type brokenDocLinkChecker struct {
++	astwalk.WalkHandler
++	ctx *linter.CheckerContext
++}
++
++type importIndex struct {
++	byLocal map[string]*types.Package
++	byPath  map[string]*types.Package
++	aliasOf map[*types.Package]string
++	dot     []*types.Package
++}
++
++func newImportIndex(ctx *linter.CheckerContext, f *ast.File) *importIndex {
++	idx := &importIndex{
++		byLocal: make(map[string]*types.Package),
++		byPath:  make(map[string]*types.Package),
++		aliasOf: make(map[*types.Package]string),
++	}
++	for _, spec := range f.Imports {
++		path, err := strconv.Unquote(spec.Path.Value)
++		if err != nil {
++			continue
++		}
++		var obj *types.PkgName
++		if spec.Name != nil {
++			if o := ctx.TypesInfo.ObjectOf(spec.Name); o != nil {
++				obj = o.(*types.PkgName)
++			}
++		} else {
++			if o := ctx.TypesInfo.Implicits[spec]; o != nil {
++				obj = o.(*types.PkgName)
++			}
++		}
++		if obj == nil {
++			continue
++		}
++		pkg := obj.Imported()
++		if pkg == nil {
++			continue
++		}
++		localName := obj.Name()
++		idx.byPath[path] = pkg
++		idx.aliasOf[pkg] = localName
++		if localName == "." {
++			idx.dot = append(idx.dot, pkg)
++		} else {
++			idx.byLocal[localName] = pkg
++		}
++	}
++	return idx
++}
++
++func (idx *importIndex) resolve(name string) (*types.Package, string) {
++	if pkg, ok := idx.byLocal[name]; ok {
++		return pkg, name
++	}
++	if pkg, ok := idx.byPath[name]; ok {
++		return pkg, idx.aliasOf[pkg]
++	}
++	return nil, ""
++}
++
++func (idx *importIndex) localSymbol(ctx *linter.CheckerContext, name string) types.Object {
++	if obj := ctx.Pkg.Scope().Lookup(name); obj != nil {
++		return obj
++	}
++	for _, pkg := range idx.dot {
++		if obj := pkg.Scope().Lookup(name); obj != nil {
++			return obj
++		}
++	}
++	return nil
++}
++
++func (c *brokenDocLinkChecker) VisitDocLink(f *ast.File, doc *ast.CommentGroup, decl ast.Node) {
++	text := docText(doc)
++	if text == "" {
++		return
++	}
++	idx := newImportIndex(c.ctx, f)
++	parser := &comment.Parser{
++		LookupPackage: func(name string) (string, bool) {
++			if !validPkgName(name) {
++				return "", false
++			}
++			if name == c.ctx.Pkg.Name() || name == c.ctx.Pkg.Path() {
++				// Reference to the current package.
++				return "", true
++			}
++			return name, true
++		},
++		LookupSym: func(recv, name string) bool {
++			return (recv == "" || validIdent(recv)) && validIdent(name)
++		},
++	}
++	parsed := parser.Parse(text)
++	for _, link := range collectDocLinks(parsed) {
++		c.checkLink(idx, link, decl)
++	}
++}
++
++func (c *brokenDocLinkChecker) checkLink(idx *importIndex, link *comment.DocLink, decl ast.Node) {
++	ref := linkText(link)
++	if link.ImportPath != "" {
++		pkg, alias := idx.resolve(link.ImportPath)
++		if pkg == nil {
++			c.ctx.Warn(decl, "[%s]: package \"%s\" is not imported", ref, link.ImportPath)
++			return
++		}
++		if link.Recv == "" {
++			if pkg.Scope().Lookup(link.Name) == nil {
++				c.ctx.Warn(decl, "[%s]: \"%s\" not found in package \"%s\"", ref, link.Name, alias)
++			}
++			return
++		}
++		obj := pkg.Scope().Lookup(link.Recv)
++		if obj == nil {
++			c.ctx.Warn(decl, "[%s]: type \"%s\" not found in package \"%s\"", ref, link.Recv, alias)
++			return
++		}
++		c.checkMember(obj, link.Name, decl, ref)
++		return
++	}
++	if link.Recv == "" {
++		if idx.localSymbol(c.ctx, link.Name) != nil || types.Universe.Lookup(link.Name) != nil {
++			return
++		}
++		c.ctx.Warn(decl, "[%s]: unknown symbol \"%s\" in current package", ref, link.Name)
++		return
++	}
++	obj := idx.localSymbol(c.ctx, link.Recv)
++	if obj == nil {
++		if types.Universe.Lookup(link.Recv) != nil {
++			return
++		}
++		c.ctx.Warn(decl, "[%s]: type \"%s\" not found in current package", ref, link.Recv)
++		return
++	}
++	c.checkMember(obj, link.Name, decl, ref)
++}
++
++func (c *brokenDocLinkChecker) checkMember(obj types.Object, name string, decl ast.Node, ref string) {
++	if _, ok := obj.(*types.TypeName); !ok {
++		c.ctx.Warn(decl, "[%s]: \"%s\" is not a type", ref, obj.Name())
++		return
++	}
++	if obj2, _, _ := types.LookupFieldOrMethod(obj.Type(), true, obj.Pkg(), name); obj2 == nil {
++		c.ctx.Warn(decl, "[%s]: type \"%s\" has no method or field \"%s\"", ref, obj.Name(), name)
++	}
++}
++
++func docText(doc *ast.CommentGroup) string {
++	if doc == nil {
++		return ""
++	}
++	var lines []string
++	for _, c := range doc.List {
++		if strings.HasPrefix(c.Text, "/*") {
++			// Skip raw comments (e.g. the `/*! ... */` directives used in tests).
++			continue
++		}
++		lines = append(lines, strings.TrimPrefix(c.Text, "//"))
++	}
++	return strings.Join(lines, "\n")
++}
++
++func collectDocLinks(doc *comment.Doc) []*comment.DocLink {
++	var out []*comment.DocLink
++	var walkText func([]comment.Text)
++	walkText = func(texts []comment.Text) {
++		for _, t := range texts {
++			if l, ok := t.(*comment.DocLink); ok {
++				out = append(out, l)
++			}
++		}
++	}
++	var walkBlock func(comment.Block)
++	walkBlock = func(b comment.Block) {
++		switch b := b.(type) {
++		case *comment.Paragraph:
++			walkText(b.Text)
++		case *comment.Heading:
++			walkText(b.Text)
++		case *comment.List:
++			for _, item := range b.Items {
++				for _, itemBlock := range item.Content {
++					walkBlock(itemBlock)
++				}
++			}
++		}
++	}
++	for _, b := range doc.Content {
++		walkBlock(b)
++	}
++	return out
++}
++
++func linkText(link *comment.DocLink) string {
++	var b strings.Builder
++	if link.ImportPath != "" {
++		b.WriteString(link.ImportPath)
++		if link.Recv != "" {
++			b.WriteByte('.')
++			b.WriteString(link.Recv)
++		}
++	} else if link.Recv != "" {
++		b.WriteString(link.Recv)
++	}
++	if link.Name != "" {
++		if b.Len() > 0 {
++			b.WriteByte('.')
++		}
++		b.WriteString(link.Name)
++	}
++	return b.String()
++}
++
++func validIdent(s string) bool {
++	if s == "" {
++		return false
++	}
++	for i, r := range s {
++		if i == 0 {
++			if !unicode.IsLetter(r) && r != '_' {
++				return false
++			}
++		} else {
++			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
++				return false
++			}
++		}
++	}
++	return true
++}
++
++func validPkgName(name string) bool {
++	if strings.Contains(name, "/") {
++		if name == "" || name[0] == '-' || strings.Contains(name, "//") || strings.HasSuffix(name, "/") {
++			return false
++		}
++		for _, elem := range strings.Split(name, "/") {
++			if !validImportPathElem(elem) {
++				return false
++			}
++		}
++		return true
++	}
++	return validIdent(name)
++}
++
++func validImportPathElem(elem string) bool {
++	if elem == "" || elem[0] == '.' || elem[len(elem)-1] == '.' {
++		return false
++	}
++	for i := 0; i < len(elem); i++ {
++		c := elem[i]
++		if !('A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '-' || c == '.' || c == '~' || c == '_' || c == '+') {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/checkers/internal/astwalk/doc_link_walker.go b/checkers/internal/astwalk/doc_link_walker.go
+new file mode 100644
+index 0000000..23786e0
+--- /dev/null
++++ b/checkers/internal/astwalk/doc_link_walker.go
+@@ -0,0 +1,48 @@
++package astwalk
++
++import (
++	"go/ast"
++)
++
++type docLinkWalker struct {
++	visitor DocLinkVisitor
++}
++
++func (w *docLinkWalker) WalkFile(f *ast.File) {
++	for _, decl := range f.Decls {
++		switch decl := decl.(type) {
++		case *ast.FuncDecl:
++			if decl.Doc != nil {
++				w.visitor.VisitDocLink(f, decl.Doc, decl)
++			}
++		case *ast.GenDecl:
++			if decl.Doc != nil {
++				w.visitor.VisitDocLink(f, decl.Doc, decl)
++			}
++			for _, spec := range decl.Specs {
++				switch spec := spec.(type) {
++				case *ast.ImportSpec:
++					if spec.Doc != nil {
++						w.visitor.VisitDocLink(f, spec.Doc, spec)
++					}
++				case *ast.ValueSpec:
++					if spec.Doc != nil {
++						w.visitor.VisitDocLink(f, spec.Doc, spec)
++					}
++				case *ast.TypeSpec:
++					if spec.Doc != nil {
++						w.visitor.VisitDocLink(f, spec.Doc, spec)
++					}
++					ast.Inspect(spec.Type, func(n ast.Node) bool {
++						if n, ok := n.(*ast.Field); ok {
++							if n.Doc != nil {
++								w.visitor.VisitDocLink(f, n.Doc, n)
++							}
++						}
++						return true
++					})
++				}
++			}
++		}
++	}
++}
+diff --git a/checkers/internal/astwalk/visitor.go b/checkers/internal/astwalk/visitor.go
+index 3486a8e..48cc688 100644
+--- a/checkers/internal/astwalk/visitor.go
++++ b/checkers/internal/astwalk/visitor.go
+@@ -75,3 +75,10 @@ type walkerEvents interface {
+ 
+ 	skipChilds() bool
+ }
++
++// DocLinkVisitor visits every doc-comment together with the node it documents.
++// Does not visit doc-comments for function-local definitions (types, etc).
++// Also does not visit package doc-comment (file-level doc-comments).
++type DocLinkVisitor interface {
++	VisitDocLink(*ast.File, *ast.CommentGroup, ast.Node)
++}
+diff --git a/checkers/internal/astwalk/walker.go b/checkers/internal/astwalk/walker.go
+index f838a64..1864820 100644
+--- a/checkers/internal/astwalk/walker.go
++++ b/checkers/internal/astwalk/walker.go
+@@ -55,3 +55,8 @@ func WalkerForDocComment(v DocCommentVisitor) linter.FileWalker {
+ func WalkerForLocalDef(v LocalDefVisitor, info *types.Info) linter.FileWalker {
+ 	return &localDefWalker{visitor: v, info: info}
+ }
++
++// WalkerForDocLink returns file walker implementation for DocLinkVisitor.
++func WalkerForDocLink(v DocLinkVisitor) linter.FileWalker {
++	return &docLinkWalker{visitor: v}
++}
+diff --git a/checkers/testdata/brokenDocLink/negative_tests.go b/checkers/testdata/brokenDocLink/negative_tests.go
+new file mode 100644
+index 0000000..e4ee96a
+--- /dev/null
++++ b/checkers/testdata/brokenDocLink/negative_tests.go
+@@ -0,0 +1,63 @@
++package checker_test
++
++import (
++	// See [ExistingType].
++	"fmt"
++	renamed "fmt"
++	_ "math"
++	. "strings"
++)
++
++type ExistingType struct{}
++
++func (t ExistingType) ExistingMethod() {}
++
++type Embedded struct{ ExistingType }
++
++// See [ExistingType].
++func NegativeLocalType() {}
++
++// See [ExistingType.ExistingMethod].
++func NegativeLocalMethod() {}
++
++// See [ExistingType.field].
++func NegativeLocalField() {}
++
++// See [Embedded.ExistingMethod].
++func NegativeEmbeddedMethod() {}
++
++// See [checker_test.ExistingType].
++func NegativeCurrentPackageRef() {}
++
++// See [fmt.Printf].
++func NegativeQualifiedSymbol() {}
++
++// See [renamed.Printf].
++func NegativeRenamedImport() {}
++
++// See [Contains].
++func NegativeDotImport() {}
++
++// See [TypeWithMethod.Method].
++func NegativeMethodExists() {}
++
++// See [not a link].
++func NegativeNotALink() {}
++
++// See [TypeWithNoMethod.field].
++func NegativeStructField() {}
++
++type Nested struct {
++	// See [ExistingType].
++	bar int
++}
++
++// See [Builder.Write].
++func NegativeDotImportedTypeReceiver() {}
++
++// See [strings.Builder.Write].
++func NegativeQualifiedMethodRef() {}
++
++var _ = fmt.Sprintf
++var _ = renamed.Printf
++var _ = Contains
+diff --git a/checkers/testdata/brokenDocLink/positive_tests.go b/checkers/testdata/brokenDocLink/positive_tests.go
+new file mode 100644
+index 0000000..43559e9
+--- /dev/null
++++ b/checkers/testdata/brokenDocLink/positive_tests.go
+@@ -0,0 +1,78 @@
++package checker_test
++
++import (
++	"fmt"
++	"strings"
++)
++
++var _ = fmt.Sprintf
++var _ = strings.Contains
++
++type TypeWithMethod struct{}
++
++func (t TypeWithMethod) Method() {}
++
++type TypeWithNoMethod struct{ field int }
++
++type TypeWithoutMethodReceiver struct{}
++
++var NotAType = 1
++
++// See [Nonexistent].
++/*! [Nonexistent]: unknown symbol "Nonexistent" in current package */
++func BrokenLocalSymbol() {}
++
++// See [strings.Nonexistent].
++/*! [strings.Nonexistent]: "Nonexistent" not found in package "strings" */
++func BrokenQualifiedSymbol() {}
++
++// See [strings.Contains.Method].
++/*! [strings.Contains.Method]: "Contains" is not a type */
++func QualifiedNonTypeReceiver() {}
++
++// See [fmt.TypeThatDoesNotExist.Method].
++/*! [fmt.TypeThatDoesNotExist.Method]: type "TypeThatDoesNotExist" not found in package "fmt" */
++func BrokenQualifiedType() {}
++
++// See [fmt.Nonexistent.Method].
++/*! [fmt.Nonexistent.Method]: type "Nonexistent" not found in package "fmt" */
++func BrokenQualifiedMember() {}
++
++// See [nosuchpkg.Symbol].
++/*! [nosuchpkg.Symbol]: package "nosuchpkg" is not imported */
++func NotImportedPackage() {}
++
++// See [TypeWithNoMethod.NoMethod].
++/*! [TypeWithNoMethod.NoMethod]: type "TypeWithNoMethod" has no method or field "NoMethod" */
++func BrokenMember() {}
++
++// See [NonexistentType.Method].
++/*! [NonexistentType.Method]: type "NonexistentType" not found in current package */
++func BrokenLocalType() {}
++
++// See [NotAType.Method].
++/*! [NotAType.Method]: "NotAType" is not a type */
++func NonTypeReceiver() {}
++
++// See [TypeWithMethod.Missing].
++/*! [TypeWithMethod.Missing]: type "TypeWithMethod" has no method or field "Missing" */
++func BrokenMethod() {}
++
++// See [TypeWithNoMethod.Missing].
++/*! [TypeWithNoMethod.Missing]: type "TypeWithNoMethod" has no method or field "Missing" */
++type TypeWithNoMethodDoc struct{}
++
++// See [fmt.TypeWithMethod].
++/*! [fmt.TypeWithMethod]: "TypeWithMethod" not found in package "fmt" */
++func BrokenQualifiedSymbolInPackage() {}
++
++// See [Nonexistent].
++/*! [Nonexistent]: unknown symbol "Nonexistent" in current package */
++const (
++	A = iota
++	B
++)
++
++// - See [Nonexistent].
++/*! [Nonexistent]: unknown symbol "Nonexistent" in current package */
++func BrokenListItem() {}

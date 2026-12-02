@@ -1,0 +1,929 @@
+diff --git a/interp/ast.go b/interp/ast.go
+index a94354b5..f7b0e02d 100644
+--- a/interp/ast.go
++++ b/interp/ast.go
+@@ -366,7 +366,7 @@ func wrapInMain(src string) string {
+ }
+ 
+ func (interp *Interpreter) parse(src, name string, inc bool) (node ast.Node, err error) {
+-	mode := parser.DeclarationErrors
++	mode := parser.DeclarationErrors | parser.ParseComments
+ 
+ 	// Allow incremental parsing of declarations or statements, by inserting
+ 	// them in a pseudo file package or function. Those statements or
+@@ -384,8 +384,6 @@ func (interp *Interpreter) parse(src, name string, inc bool) (node ast.Node, err
+ 			inFunc = true
+ 			src = wrapInMain(src)
+ 		}
+-		// Parse comments in REPL mode, to allow tag setting.
+-		mode |= parser.ParseComments
+ 	}
+ 
+ 	if ok, err := interp.buildOk(&interp.context, name, src); !ok || err != nil {
+@@ -435,6 +433,11 @@ func (interp *Interpreter) ast(f ast.Node) (string, *node, error) {
+ 	var st nodestack
+ 	pkgName := "main"
+ 
++	var embeds map[*ast.ValueSpec][]string
++	if file, ok := f.(*ast.File); ok {
++		embeds = interp.collectEmbeds(file)
++	}
++
+ 	addChild := func(root **node, anc astNode, pos token.Pos, kind nkind, act action) *node {
+ 		var i interface{}
+ 		nindex := atomic.AddInt64(&interp.nindex, 1)
+@@ -926,6 +929,17 @@ func (interp *Interpreter) ast(f ast.Node) (string, *node, error) {
+ 			n := addChild(&root, anc, pos, kind, act)
+ 			n.nleft = len(a.Names)
+ 			n.nright = len(a.Values)
++			if patterns, ok := embeds[a]; ok {
++				if anc.node.kind != varDecl {
++					err = astError(fmt.Errorf("//go:embed directive requires a var declaration, line %s", interp.fset.Position(pos)))
++					return false
++				}
++				if len(a.Names) != 1 || a.Values != nil {
++					err = astError(fmt.Errorf("//go:embed directive requires a single variable, line %s", interp.fset.Position(pos)))
++					return false
++				}
++				n.embed = &embedData{patterns: patterns, filename: interp.fset.Position(pos).Filename}
++			}
+ 			st.push(n, nod)
+ 
+ 		default:
+diff --git a/interp/cfg.go b/interp/cfg.go
+index 3c0e1121..8e233f4c 100644
+--- a/interp/cfg.go
++++ b/interp/cfg.go
+@@ -839,6 +839,12 @@ func (interp *Interpreter) cfg(root *node, sc *scope, importPath, pkgName string
+ 					n.gen = reset
+ 				}
+ 
++				if n.embed != nil {
++					if err = interp.initEmbedVar(n); err != nil {
++						return
++					}
++				}
++
+ 				n.typ = dest.typ
+ 				if sym != nil {
+ 					sym.typ = n.typ
+@@ -2296,6 +2302,11 @@ func (interp *Interpreter) cfg(root *node, sc *scope, importPath, pkgName string
+ 				c.typ = n.typ
+ 				c.findex = index
+ 			}
++			if n.embed != nil {
++				if err = interp.initEmbedVar(n); err != nil {
++					return
++				}
++			}
+ 		}
+ 	})
+ 
+diff --git a/interp/embed.go b/interp/embed.go
+new file mode 100644
+index 00000000..0dd3d8e7
+--- /dev/null
++++ b/interp/embed.go
+@@ -0,0 +1,610 @@
++package interp
++
++import (
++	"errors"
++	"fmt"
++	"go/ast"
++	"go/token"
++	"io"
++	"io/fs"
++	"path"
++	"path/filepath"
++	"reflect"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++	"unicode"
++)
++
++// embedFS is a read-only filesystem backed by files embedded at compile time.
++type embedFS struct {
++	files map[string][]byte // relative path (slash-separated) -> content
++	dirs  map[string]bool   // relative directory path (slash-separated) -> true
++}
++
++func (f embedFS) Open(name string) (fs.File, error) {
++	name = strings.TrimSuffix(name, "/")
++	if name == "" || name == "." {
++		return &openDir{name: ".", entries: f.dirEntries(".")}, nil
++	}
++	if f.dirs[name] {
++		return &openDir{name: name, entries: f.dirEntries(name)}, nil
++	}
++	data, ok := f.files[name]
++	if !ok {
++		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
++	}
++	return &openFile{name: name, data: data}, nil
++}
++
++func (f embedFS) ReadDir(name string) ([]fs.DirEntry, error) {
++	name = strings.TrimSuffix(name, "/")
++	if name == "" || name == "." {
++		return f.dirEntries("."), nil
++	}
++	if !f.dirs[name] {
++		if _, ok := f.files[name]; ok {
++			return nil, &fs.PathError{Op: "read", Path: name, Err: errors.New("not a directory")}
++		}
++		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrNotExist}
++	}
++	return f.dirEntries(name), nil
++}
++
++func (f embedFS) ReadFile(name string) ([]byte, error) {
++	name = strings.TrimSuffix(name, "/")
++	data, ok := f.files[name]
++	if !ok {
++		if f.dirs[name] {
++			return nil, &fs.PathError{Op: "read", Path: name, Err: errors.New("is a directory")}
++		}
++		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrNotExist}
++	}
++	out := make([]byte, len(data))
++	copy(out, data)
++	return out, nil
++}
++
++// dirEntries returns the immediate children of dir ("." for the root), sorted by name.
++func (f embedFS) dirEntries(dir string) []fs.DirEntry {
++	entries := map[string]*embedDirEntry{} // name -> entry
++	prefix := ""
++	if dir != "." {
++		prefix = dir + "/"
++	}
++	for p, data := range f.files {
++		if !strings.HasPrefix(p, prefix) {
++			continue
++		}
++		rest := strings.TrimPrefix(p, prefix)
++		if i := strings.Index(rest, "/"); i >= 0 {
++			name := rest[:i]
++			if _, ok := entries[name]; !ok {
++				entries[name] = &embedDirEntry{name: name, isDir: true}
++			}
++			continue
++		}
++		entries[rest] = &embedDirEntry{name: rest, isDir: false, size: int64(len(data))}
++	}
++	// Directories that contain no files directly under dir (only nested ones).
++	for d := range f.dirs {
++		if d == "." {
++			continue
++		}
++		if !strings.HasPrefix(d, prefix) {
++			continue
++		}
++		rest := strings.TrimPrefix(d, prefix)
++		if i := strings.Index(rest, "/"); i >= 0 {
++			name := rest[:i]
++			if _, ok := entries[name]; !ok {
++				entries[name] = &embedDirEntry{name: name, isDir: true}
++			}
++			continue
++		}
++		if _, ok := entries[rest]; !ok {
++			entries[rest] = &embedDirEntry{name: rest, isDir: true}
++		}
++	}
++	list := make([]fs.DirEntry, 0, len(entries))
++	for _, e := range entries {
++		list = append(list, *e)
++	}
++	sort.Slice(list, func(i, j int) bool {
++		return list[i].(embedDirEntry).name < list[j].(embedDirEntry).name
++	})
++	return list
++}
++
++type embedDirEntry struct {
++	name  string
++	isDir bool
++	size  int64
++}
++
++func (e embedDirEntry) Name() string      { return e.name }
++func (e embedDirEntry) IsDir() bool       { return e.isDir }
++func (e embedDirEntry) Type() fs.FileMode { return e.isDirMode() }
++func (e embedDirEntry) Info() (fs.FileInfo, error) {
++	return embedFileInfo{name: e.name, size: e.size, isDir: e.isDir}, nil
++}
++
++func (e embedDirEntry) isDirMode() fs.FileMode {
++	if e.isDir {
++		return fs.ModeDir
++	}
++	return 0
++}
++
++type embedFileInfo struct {
++	name  string
++	size  int64
++	isDir bool
++}
++
++func (i embedFileInfo) Name() string       { return i.name }
++func (i embedFileInfo) Size() int64        { return i.size }
++func (i embedFileInfo) Mode() fs.FileMode  { return i.isDirMode() }
++func (i embedFileInfo) ModTime() time.Time { return time.Time{} }
++func (i embedFileInfo) IsDir() bool        { return i.isDir }
++func (i embedFileInfo) Sys() interface{}   { return nil }
++
++func (i embedFileInfo) isDirMode() fs.FileMode {
++	if i.isDir {
++		return fs.ModeDir
++	}
++	return 0
++}
++
++type openFile struct {
++	name string
++	data []byte
++	off  int64
++}
++
++func (f *openFile) Close() error { return nil }
++
++func (f *openFile) Read(b []byte) (int, error) {
++	if f.off >= int64(len(f.data)) {
++		return 0, io.EOF
++	}
++	n := copy(b, f.data[f.off:])
++	f.off += int64(n)
++	return n, nil
++}
++
++func (f *openFile) Stat() (fs.FileInfo, error) {
++	return embedFileInfo{name: path.Base(f.name), size: int64(len(f.data)), isDir: false}, nil
++}
++
++func (f *openFile) Seek(offset int64, whence int) (int64, error) {
++	switch whence {
++	case 0:
++		// offset += 0
++	case 1:
++		offset += f.off
++	case 2:
++		offset += int64(len(f.data))
++	}
++	if offset < 0 || offset > int64(len(f.data)) {
++		return 0, &fs.PathError{Op: "seek", Path: f.name, Err: fs.ErrInvalid}
++	}
++	f.off = offset
++	return offset, nil
++}
++
++func (f *openFile) ReadAt(b []byte, offset int64) (int, error) {
++	if offset < 0 || offset > int64(len(f.data)) {
++		return 0, &fs.PathError{Op: "read", Path: f.name, Err: fs.ErrInvalid}
++	}
++	n := copy(b, f.data[offset:])
++	if n < len(b) {
++		return n, io.EOF
++	}
++	return n, nil
++}
++
++type openDir struct {
++	name    string
++	entries []fs.DirEntry
++	offset  int
++}
++
++func (d *openDir) Close() error { return nil }
++
++func (d *openDir) Read([]byte) (int, error) {
++	return 0, &fs.PathError{Op: "read", Path: d.name, Err: errors.New("is a directory")}
++}
++
++func (d *openDir) ReadDir(count int) ([]fs.DirEntry, error) {
++	n := len(d.entries) - d.offset
++	if n == 0 {
++		if count <= 0 {
++			return nil, nil
++		}
++		return nil, io.EOF
++	}
++	if count > 0 && n > count {
++		n = count
++	}
++	list := make([]fs.DirEntry, n)
++	copy(list, d.entries[d.offset:d.offset+n])
++	d.offset += n
++	return list, nil
++}
++
++func (d *openDir) Stat() (fs.FileInfo, error) {
++	return embedFileInfo{name: path.Base(d.name), isDir: true}, nil
++}
++
++// embedData carries the embed directive info attached to a valueSpec node.
++type embedData struct {
++	patterns []string // unquoted glob patterns
++	filename string   // source file name
++}
++
++// embedKind constants for embed values.
++const (
++	embedString = iota
++	embedBytes
++	embedFiles
++)
++
++// collectEmbeds scans the parsed file for //go:embed directives and returns a
++// map from the target ValueSpec to the directive patterns (in order).
++func (interp *Interpreter) collectEmbeds(f *ast.File) map[*ast.ValueSpec][]string {
++	result := map[*ast.ValueSpec][]string{}
++	for i, decl := range f.Decls {
++		gd, ok := decl.(*ast.GenDecl)
++		if !ok || gd.Tok != token.VAR {
++			continue
++		}
++		standalone := gd.Lparen == token.NoPos
++		var prevEnd token.Pos
++		if i > 0 {
++			prevEnd = f.Decls[i-1].End()
++		}
++		var prevSpecEnd token.Pos
++		for _, spec := range gd.Specs {
++			vs, ok := spec.(*ast.ValueSpec)
++			if !ok {
++				continue
++			}
++			for _, g := range f.Comments {
++				patterns := embedPatternsInGroup(g)
++				if len(patterns) == 0 {
++					continue
++				}
++				if standalone {
++					// The directive must precede the whole var declaration.
++					if g.End() >= gd.Pos() || (prevEnd != token.NoPos && g.End() < prevEnd) {
++						continue
++					}
++				} else {
++					// In a grouped var, the directive must be inside the group
++					// and precede the specific value spec.
++					if g.Pos() < gd.Pos() || g.End() >= vs.Pos() {
++						continue
++					}
++					if prevSpecEnd != token.NoPos && g.End() <= prevSpecEnd {
++						continue
++					}
++				}
++				result[vs] = append(result[vs], patterns...)
++			}
++			prevSpecEnd = vs.End()
++		}
++	}
++	return result
++}
++
++// embedPatternsInGroup parses the //go:embed patterns in a comment group.
++func embedPatternsInGroup(g *ast.CommentGroup) []string {
++	var patterns []string
++	for _, c := range g.List {
++		text := c.Text
++		if !strings.HasPrefix(text, "//") {
++			continue
++		}
++		text = strings.TrimPrefix(text, "//")
++		text = strings.TrimLeft(text, " \t")
++		if !strings.HasPrefix(text, "go:embed") {
++			continue
++		}
++		text = text[len("go:embed"):]
++		if len(text) > 0 && text[0] != ' ' && text[0] != '\t' {
++			continue
++		}
++		patterns = append(patterns, parseEmbedPatterns(text)...)
++	}
++	return patterns
++}
++
++// parseEmbedPatterns splits a directive line into glob patterns, handling
++// double-quoted and back-quoted patterns.
++func parseEmbedPatterns(text string) []string {
++	var patterns []string
++	for len(text) > 0 {
++		text = strings.TrimLeft(text, " \t")
++		if text == "" {
++			break
++		}
++		var pattern string
++		switch text[0] {
++		case '`':
++			i := strings.Index(text[1:], "`")
++			if i < 0 {
++				return nil
++			}
++			pattern = text[1 : i+1]
++			text = text[i+2:]
++		case '"':
++			i := 1
++			for ; i < len(text); i++ {
++				if text[i] == '\\' {
++					i++
++					continue
++				}
++				if text[i] == '"' {
++					break
++				}
++			}
++			if i >= len(text) {
++				return nil
++			}
++			q, err := strconv.Unquote(text[:i+1])
++			if err != nil {
++				return nil
++			}
++			pattern = q
++			text = text[i+1:]
++		default:
++			i := 0
++			for i < len(text) && !unicode.IsSpace(rune(text[i])) {
++				i++
++			}
++			pattern = text[:i]
++			text = text[i:]
++		}
++		patterns = append(patterns, pattern)
++	}
++	return patterns
++}
++
++func validEmbedPattern(pattern string) bool {
++	return pattern != "." && fs.ValidPath(pattern)
++}
++
++func hasHiddenElement(path string) bool {
++	for _, elem := range strings.Split(path, "/") {
++		if elem == "" {
++			continue
++		}
++		if elem[0] == '.' || elem[0] == '_' {
++			return true
++		}
++	}
++	return false
++}
++
++// resolveEmbedFiles resolves patterns relative to dir using the interpreter's
++// source filesystem. It returns the sorted list of unique relative file paths.
++func (interp *Interpreter) resolveEmbedFiles(dir string, patterns []string) ([]string, error) {
++	// Collect regular files under dir, relative to dir, slash-separated.
++	var allFiles []string
++	err := fs.WalkDir(interp.opt.filesystem, dir, func(p string, d fs.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		if d.IsDir() || !d.Type().IsRegular() {
++			return nil
++		}
++		rel, err := filepath.Rel(dir, p)
++		if err != nil {
++			return err
++		}
++		allFiles = append(allFiles, filepath.ToSlash(rel))
++		return nil
++	})
++	if err != nil {
++		return nil, err
++	}
++
++	// All directories (relative paths) under dir.
++	dirSet := map[string]bool{}
++	for _, f := range allFiles {
++		for d := path.Dir(f); d != "."; d = path.Dir(d) {
++			dirSet[d] = true
++		}
++	}
++
++	have := map[string]bool{}
++	var list []string
++	for _, pattern := range patterns {
++		glob, all := strings.CutPrefix(pattern, "all:")
++		if _, err := path.Match(glob, ""); err != nil || !validEmbedPattern(glob) {
++			return nil, fmt.Errorf("invalid pattern syntax: %s", pattern)
++		}
++
++		var matched []string
++		for _, f := range allFiles {
++			if m, _ := path.Match(glob, f); m {
++				matched = append(matched, f)
++			}
++		}
++		for d := range dirSet {
++			if m, _ := path.Match(glob, d); !m {
++				continue
++			}
++			for _, f := range allFiles {
++				if f != d && !strings.HasPrefix(f, d+"/") {
++					continue
++				}
++				if !all && hasHiddenElement(f) {
++					continue
++				}
++				matched = append(matched, f)
++			}
++		}
++
++		seen := map[string]bool{}
++		patternList := []string{}
++		for _, f := range matched {
++			if !seen[f] {
++				seen[f] = true
++				patternList = append(patternList, f)
++			}
++		}
++		if len(patternList) == 0 {
++			return nil, fmt.Errorf("no matching files found: %s", pattern)
++		}
++		for _, f := range patternList {
++			if !have[f] {
++				have[f] = true
++				list = append(list, f)
++			}
++		}
++	}
++	sort.Strings(list)
++	return list, nil
++}
++
++// embedKindOf determines the embed value kind for the given type.
++func embedKindOf(typ *itype) int {
++	t := typ
++	for t != nil && (t.cat == linkedT || t.cat == ptrT) && t.val != nil {
++		t = t.val
++	}
++	if t == nil {
++		return -1
++	}
++	switch t.cat {
++	case stringT:
++		return embedString
++	case valueT:
++		switch t.rtype.Kind() {
++		case reflect.String:
++			return embedString
++		case reflect.Slice:
++			if t.rtype.Elem().Kind() == reflect.Uint8 {
++				return embedBytes
++			}
++		case reflect.Struct:
++			if t.rtype == reflect.TypeOf(embedFS{}) {
++				return embedFiles
++			}
++		}
++	case sliceT:
++		if t.val != nil && t.val.cat == uint8T {
++			return embedBytes
++		}
++		// Named slice types ([]byte with a type name).
++		if t.rtype != nil && t.rtype.Kind() == reflect.Slice && t.rtype.Elem().Kind() == reflect.Uint8 {
++			return embedBytes
++		}
++	}
++	return -1
++}
++
++// newEmbedFS builds a synthetic embedFS from resolved files.
++func (interp *Interpreter) newEmbedFS(dir string, files []string) (embedFS, error) {
++	fs := embedFS{
++		files: map[string][]byte{},
++		dirs:  map[string]bool{},
++	}
++	for _, f := range files {
++		data, err := fsReadFileFromFS(interp.opt.filesystem, path.Join(dir, f))
++		if err != nil {
++			return fs, err
++		}
++		fs.files[f] = data
++		for d := path.Dir(f); d != "."; d = path.Dir(d) {
++			fs.dirs[d] = true
++		}
++	}
++	return fs, nil
++}
++
++func fsReadFileFromFS(filesystem fs.FS, name string) ([]byte, error) {
++	data, err := fs.ReadFile(filesystem, name)
++	if err != nil {
++		return nil, err
++	}
++	return data, nil
++}
++
++// embedValue computes the embedded value for a var of the given type.
++func (interp *Interpreter) embedValue(typ *itype, files []string, dir string) (reflect.Value, error) {
++	kind := embedKindOf(typ)
++	switch kind {
++	case embedString:
++		if len(files) != 1 {
++			return reflect.Value{}, fmt.Errorf("go:embed: pattern must match exactly one file, got %d", len(files))
++		}
++		data, err := fsReadFileFromFS(interp.opt.filesystem, path.Join(dir, files[0]))
++		if err != nil {
++			return reflect.Value{}, err
++		}
++		return reflect.ValueOf(string(data)), nil
++	case embedBytes:
++		if len(files) != 1 {
++			return reflect.Value{}, fmt.Errorf("go:embed: pattern must match exactly one file, got %d", len(files))
++		}
++		data, err := fsReadFileFromFS(interp.opt.filesystem, path.Join(dir, files[0]))
++		if err != nil {
++			return reflect.Value{}, err
++		}
++		out := make([]byte, len(data))
++		copy(out, data)
++		return reflect.ValueOf(out), nil
++	case embedFiles:
++		if len(files) == 0 {
++			return reflect.Value{}, fmt.Errorf("go:embed: no files matched")
++		}
++		fs, err := interp.newEmbedFS(dir, files)
++		if err != nil {
++			return reflect.Value{}, err
++		}
++		return reflect.ValueOf(fs), nil
++	}
++	return reflect.Value{}, fmt.Errorf("go:embed cannot apply to var of type %s", typ.str)
++}
++
++// genEmbed returns a bltnGenerator that sets the given value at the frame slot
++// of the valueSpec's first ident child.
++func genEmbed(value reflect.Value) bltnGenerator {
++	return func(n *node) {
++		next := getExec(n.tnext)
++		i := n.child[0].findex
++		l := n.child[0].level
++		n.exec = func(f *frame) bltn {
++			getFrame(f, l).data[i] = value
++			return next
++		}
++	}
++}
++
++// initEmbedVar computes the embedded value for the given valueSpec node and
++// installs it as the node's exec generator.
++func (interp *Interpreter) initEmbedVar(n *node) error {
++	data := n.embed
++	if data == nil {
++		return nil
++	}
++	if n.nleft != 1 || n.nright != 0 {
++		return n.cfgErrorf("//go:embed directive requires a single variable")
++	}
++	dir := path.Dir(data.filename)
++	files, err := interp.resolveEmbedFiles(dir, data.patterns)
++	if err != nil {
++		return n.cfgErrorf("%v", err)
++	}
++	value, err := interp.embedValue(n.child[0].typ, files, dir)
++	if err != nil {
++		return n.cfgErrorf("%v", err)
++	}
++	n.gen = genEmbed(value)
++	return nil
++}
++
+diff --git a/interp/embed_test.go b/interp/embed_test.go
+new file mode 100644
+index 00000000..1754aafa
+--- /dev/null
++++ b/interp/embed_test.go
+@@ -0,0 +1,201 @@
++package interp_test
++
++import (
++	"testing"
++	"testing/fstest"
++
++	"github.com/traefik/yaegi/interp"
++	"github.com/traefik/yaegi/stdlib"
++)
++
++func TestEmbed(t *testing.T) {
++	t.Parallel()
++
++	testFS := fstest.MapFS{
++		"main.go": &fstest.MapFile{Data: []byte(`package main
++
++import (
++	"embed"
++	"fmt"
++	"io/fs"
++)
++
++//go:embed hello.txt
++var s string
++
++//go:embed data.bin
++var b []byte
++
++//go:embed *
++var f embed.FS
++
++//go:embed sub
++var f2 embed.FS
++
++var (
++	//go:embed root.txt
++	g string
++	//go:embed all:sub
++	f3 embed.FS
++)
++
++func main() {
++	fmt.Printf("s=%q\n", s)
++	fmt.Printf("b=%d bytes\n", len(b))
++	data, err := f.ReadFile("hello.txt")
++	fmt.Printf("read=%q err=%v\n", string(data), err)
++	entries, err := f.ReadDir(".")
++	fmt.Printf("entries=%d err=%v\n", len(entries), err)
++	for _, e := range entries {
++		fmt.Printf("%s dir=%v\n", e.Name(), e.IsDir())
++	}
++	var fsIface fs.FS = f
++	_ = fsIface
++	var rf interface {
++		ReadFile(string) ([]byte, error)
++	} = f
++	_ = rf
++	rd, err := f.Open(".")
++	if err != nil {
++		panic(err)
++	}
++	dir, ok := rd.(fs.ReadDirFile)
++	fmt.Printf("dir-ok=%v\n", ok)
++	if ok {
++		entries, err := dir.ReadDir(0)
++		fmt.Printf("dir-entries=%d err=%v\n", len(entries), err)
++	}
++	entries, err = f2.ReadDir(".")
++	fmt.Printf("sub-entries=%d err=%v\n", len(entries), err)
++	for _, e := range entries {
++		fmt.Printf("%s dir=%v\n", e.Name(), e.IsDir())
++	}
++	data, err = f3.ReadFile("sub/.hidden")
++	fmt.Printf("hidden=%q err=%v\n", string(data), err)
++	fmt.Printf("g=%q\n", g)
++}
++`)},
++		"hello.txt":      &fstest.MapFile{Data: []byte("hello world\n")},
++		"data.bin":       &fstest.MapFile{Data: []byte{0, 1, 2, 3, 4, 5, 6, 7}},
++		"root.txt":       &fstest.MapFile{Data: []byte("root\n")},
++		"sub/nested.txt": &fstest.MapFile{Data: []byte("nested\n")},
++		"sub/.hidden":    &fstest.MapFile{Data: []byte("hidden\n")},
++		"sub/_under":     &fstest.MapFile{Data: []byte("under\n")},
++	}
++
++	i := interp.New(interp.Options{SourcecodeFilesystem: testFS})
++	if err := i.Use(stdlib.Symbols); err != nil {
++		t.Fatal(err)
++	}
++
++	_, err := i.EvalPath("main.go")
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestEmbedNoMatch(t *testing.T) {
++	t.Parallel()
++	testFS := fstest.MapFS{
++		"main.go": &fstest.MapFile{Data: []byte(`package main
++
++import "embed"
++
++//go:embed nonexistent
++var s string
++
++func main() {}
++`)},
++	}
++	i := interp.New(interp.Options{SourcecodeFilesystem: testFS})
++	if err := i.Use(stdlib.Symbols); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := i.EvalPath("main.go"); err == nil {
++		t.Fatal("expected an error for non-matching pattern")
++	}
++}
++
++func TestEmbedMultipleFilesString(t *testing.T) {
++	t.Parallel()
++	testFS := fstest.MapFS{
++		"main.go": &fstest.MapFile{Data: []byte(`package main
++
++import "embed"
++
++//go:embed *.txt
++var s string
++
++func main() {}
++`)},
++		"a.txt": &fstest.MapFile{Data: []byte("a")},
++		"b.txt": &fstest.MapFile{Data: []byte("b")},
++	}
++	i := interp.New(interp.Options{SourcecodeFilesystem: testFS})
++	if err := i.Use(stdlib.Symbols); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := i.EvalPath("main.go"); err == nil {
++		t.Fatal("expected an error for multiple matching files")
++	}
++}
++
++func TestEmbedFSCopyIndependence(t *testing.T) {
++	t.Parallel()
++	testFS := fstest.MapFS{
++		"main.go": &fstest.MapFile{Data: []byte(`package main
++
++import (
++	"embed"
++	"fmt"
++)
++
++//go:embed hello.txt
++var f embed.FS
++
++func main() {
++	a, _ := f.ReadFile("hello.txt")
++	b, _ := f.ReadFile("hello.txt")
++	a[0] = 'X'
++	fmt.Printf("%q %q\n", string(a), string(b))
++}
++`)},
++		"hello.txt": &fstest.MapFile{Data: []byte("hello\n")},
++	}
++	i := interp.New(interp.Options{SourcecodeFilesystem: testFS})
++	if err := i.Use(stdlib.Symbols); err != nil {
++		t.Fatal(err)
++	}
++	_, err := i.EvalPath("main.go")
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestEmbedStringBytesFromDirectory(t *testing.T) {
++	t.Parallel()
++	testFS := fstest.MapFS{
++		"main.go": &fstest.MapFile{Data: []byte(`package main
++
++import "embed"
++
++//go:embed dir/file.txt
++var s string
++
++//go:embed dir/file.bin
++var b []byte
++
++func main() {}
++`)},
++		"dir/file.txt": &fstest.MapFile{Data: []byte("txt\n")},
++		"dir/file.bin": &fstest.MapFile{Data: []byte{1, 2, 3}},
++	}
++	i := interp.New(interp.Options{SourcecodeFilesystem: testFS})
++	if err := i.Use(stdlib.Symbols); err != nil {
++		t.Fatal(err)
++	}
++	_, err := i.EvalPath("main.go")
++	if err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/interp/interp.go b/interp/interp.go
+index 8a1d72ad..56185ebd 100644
+--- a/interp/interp.go
++++ b/interp/interp.go
+@@ -53,6 +53,7 @@ type node struct {
+ 	ident      string         // set if node is a var or func
+ 	redeclared bool           // set if node is a redeclared variable (CFG)
+ 	meta       interface{}    // meta stores meta information between gta runs, like errors
++	embed      *embedData     // embed directive info, if any
+ }
+ 
+ func (n *node) shouldBreak() bool {
+@@ -336,6 +337,12 @@ func New(options Options) *Interpreter {
+ 		generic:  map[string]*node{},
+ 	}
+ 
++	// Provide the embed package so //go:embed directives can be used.
++	i.binPkg["embed"] = map[string]reflect.Value{
++		"FS": reflect.ValueOf((*embedFS)(nil)),
++	}
++	i.pkgNames["embed"] = "embed"
++
+ 	if i.opt.stdin = options.Stdin; i.opt.stdin == nil {
+ 		i.opt.stdin = os.Stdin
+ 	}

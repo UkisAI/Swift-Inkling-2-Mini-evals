@@ -1,0 +1,991 @@
+diff --git a/mnamer/__main__.py b/mnamer/__main__.py
+index 259f711..0958f4d 100644
+--- a/mnamer/__main__.py
++++ b/mnamer/__main__.py
+@@ -2,6 +2,7 @@
+ 
+ from mnamer import tty
+ from mnamer.const import IS_DEBUG
++from mnamer.daemon import is_daemon_command, run_daemon
+ from mnamer.exceptions import MnamerException
+ from mnamer.frontends import Cli
+ from mnamer.setting_store import SettingStore
+@@ -19,6 +20,8 @@ def main():  # pragma: no cover
+         tty.error(e)
+         raise SystemExit(2) from None
+     try:
++        if is_daemon_command(settings):
++            raise SystemExit(run_daemon(settings))
+         frontend = Cli(settings)
+         frontend.launch()
+     except SystemExit:
+diff --git a/mnamer/daemon.py b/mnamer/daemon.py
+new file mode 100644
+index 0000000..cd1c37a
+--- /dev/null
++++ b/mnamer/daemon.py
+@@ -0,0 +1,552 @@
++"""File-watching daemon.
++
++Scans watch directories (top-level only) and moves files into a movie
++directory, keeping their names. No recursion, no network, no prompts.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import shutil
++import signal
++import subprocess
++import sys
++import time
++from fnmatch import fnmatch
++from pathlib import Path
++
++from mnamer.setting_store import SettingStore
++
++WORKER_POLL_INTERVAL = 0.25  # seconds between worker cycles
++WEBHOOK_TIMEOUT = 3.0  # seconds
++
++
++class DaemonError(Exception):
++    """Raised when the daemon configuration is invalid."""
++
++
++def is_daemon_command(settings: SettingStore) -> bool:
++    """Returns True if the given settings target the daemon flow."""
++    return bool(
++        settings.daemon
++        or settings.daemon_run_once
++        or settings.validate_daemon_config
++        or settings.daemon_worker
++    )
++
++
++def run_daemon(settings: SettingStore) -> int:
++    """Dispatches a daemon command and returns the process exit code."""
++    if settings.daemon_worker:
++        _run_worker(settings)
++        return 0  # unreachable
++    if settings.validate_daemon_config:
++        return _handle_validate(settings)
++    if settings.daemon_run_once:
++        return _handle_run_once(settings, dry_run=settings.dry_run)
++    if settings.daemon == "start":
++        return _handle_start(settings)
++    if settings.daemon == "stop":
++        return _handle_stop(settings)
++    if settings.daemon == "restart":
++        return _handle_restart(settings)
++    if settings.daemon == "status":
++        return _handle_status(settings)
++    if settings.daemon == "logs":
++        return _handle_logs(settings)
++    if settings.daemon == "stats":
++        return _handle_stats(settings)
++    return 0
++
++
++# ---------------------------------------------------------------------------
++# configuration / watch entries
++# ---------------------------------------------------------------------------
++
++
++def _load_config_json(path: Path) -> dict:
++    if not path.exists():
++        raise DaemonError(f"daemon config not found: {path}")
++    try:
++        data = json.loads(path.read_text())
++    except (json.JSONDecodeError, UnicodeDecodeError) as e:
++        raise DaemonError(f"invalid daemon config structure: {e}") from e
++    if not isinstance(data, dict):
++        raise DaemonError(
++            "invalid daemon config structure: expected a JSON object at the top level"
++        )
++    return data
++
++
++def _validate_config_data(data: dict) -> list[dict]:
++    watch = data.get("watch")
++    if watch is None:
++        raise DaemonError(
++            "invalid daemon config structure: missing 'watch' array"
++        )
++    if not isinstance(watch, list):
++        raise DaemonError(
++            "invalid daemon config structure: 'watch' must be an array"
++        )
++    entries = []
++    for index, item in enumerate(watch):
++        if not isinstance(item, dict):
++            raise DaemonError(
++                f"invalid daemon config structure: entry {index} must be an object"
++            )
++        path = item.get("path")
++        movie_directory = item.get("movie_directory")
++        if not isinstance(path, str) or not path.strip():
++            raise DaemonError(
++                f"invalid daemon config structure: entry {index} is missing a string 'path'"
++            )
++        if not isinstance(movie_directory, str) or not movie_directory.strip():
++            raise DaemonError(
++                f"invalid daemon config structure: entry {index} is missing a string 'movie_directory'"
++            )
++        exclude = item.get("exclude", [])
++        if exclude is None:
++            exclude = []
++        if not isinstance(exclude, list) or not all(isinstance(x, str) for x in exclude):
++            raise DaemonError(
++                f"invalid daemon config structure: entry {index} 'exclude' must be an array of strings"
++            )
++        entries.append(
++            {
++                "path": Path(path),
++                "movie_directory": Path(movie_directory),
++                "exclude": list(exclude),
++            }
++        )
++    return entries
++
++
++def _config_entries(path: Path) -> list[dict]:
++    return _validate_config_data(_load_config_json(path))
++
++
++def _parse_watch_entries(settings: SettingStore) -> list[dict]:
++    entries: list[dict] = []
++    if settings.daemon_config:
++        entries.extend(_config_entries(Path(settings.daemon_config)))
++    movie_directory = settings.movie_directory
++    cli_paths = [*(settings.watch or []), *(str(t) for t in settings.targets)]
++    for raw in cli_paths:
++        raw = str(raw).strip()
++        if not raw:
++            continue
++        if not movie_directory:
++            raise DaemonError(
++                "invalid watch entry: --movie-directory is required for --watch/positional paths"
++            )
++        entries.append(
++            {
++                "path": Path(raw),
++                "movie_directory": Path(movie_directory),
++                "exclude": [],
++            }
++        )
++    return entries
++
++
++# ---------------------------------------------------------------------------
++# state / logs
++# ---------------------------------------------------------------------------
++
++
++def _state_path(settings: SettingStore) -> Path:
++    return Path(settings.daemon_state)
++
++
++def _pid_path(settings: SettingStore) -> Path:
++    return Path(str(_state_path(settings)) + ".pid")
++
++
++def _log_path(settings: SettingStore) -> Path:
++    return Path(str(_state_path(settings)) + ".log")
++
++
++def _ms_now() -> int:
++    return int(time.time() * 1000)
++
++
++def _load_state(path: Path) -> dict:
++    try:
++        if path.is_file():
++            data = json.loads(path.read_text())
++            if isinstance(data, dict):
++                processed = data.get("processed")
++                if isinstance(processed, list):
++                    return {
++                        "processed": [str(x) for x in processed],
++                        "updated_epoch": data.get("updated_epoch", 0),
++                    }
++    except Exception:
++        pass
++    return {"processed": [], "updated_epoch": 0}
++
++
++def _write_state(path: Path, state: dict) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(
++        json.dumps(
++            {
++                "processed": state["processed"],
++                "updated_epoch": state["updated_epoch"],
++            },
++            indent=2,
++            sort_keys=True,
++        )
++    )
++
++
++def _init_state(settings: SettingStore) -> bool:
++    """Creates/initializes the state file. Returns True on success."""
++    path = _state_path(settings)
++    if path.is_dir():
++        return False
++    try:
++        if not path.is_file():
++            _write_state(path, {"processed": [], "updated_epoch": _ms_now()})
++        else:
++            # reinitialize if the existing state is corrupt
++            try:
++                data = json.loads(path.read_text())
++                if not isinstance(data, dict):
++                    raise ValueError("not an object")
++            except Exception:
++                _write_state(path, {"processed": [], "updated_epoch": _ms_now()})
++    except OSError as e:
++        print(f"error: could not initialize state file: {e}")
++        return False
++    return True
++
++
++def _update_state_and_log(settings: SettingStore, moved: list[tuple[Path, Path]]) -> None:
++    path = _state_path(settings)
++    if path.is_dir():
++        return
++    state = _load_state(path)
++    existing = set(state["processed"])
++    for src, _dst in moved:
++        key = str(Path(src).resolve())
++        if key not in existing:
++            state["processed"].append(key)
++            existing.add(key)
++    state["updated_epoch"] = _ms_now()
++    try:
++        _write_state(path, state)
++    except OSError as e:
++        print(f"warning: could not write state: {e}")
++    log_path = _log_path(settings)
++    try:
++        ts = time.strftime("%Y-%m-%d %H:%M:%S")
++        with open(log_path, "a") as fp:
++            fp.write(f"{ts} processed={len(moved)}\n")
++    except OSError:
++        pass
++
++
++# ---------------------------------------------------------------------------
++# processing
++# ---------------------------------------------------------------------------
++
++
++def _is_excluded(path: Path, exclude: list[str]) -> bool:
++    if not exclude:
++        return False
++    name = path.name
++    return any(fnmatch(name, pattern) for pattern in exclude)
++
++
++def _is_stable(path: Path, checks: int, interval_ms: int) -> bool:
++    if checks <= 1:
++        return True
++    try:
++        prev = path.stat().st_size
++    except OSError:
++        return False
++    for _ in range(1, checks):
++        time.sleep(max(0, interval_ms) / 1000.0)
++        try:
++            current = path.stat().st_size
++        except OSError:
++            return False
++        if current != prev:
++            return False
++        prev = current
++    return True
++
++
++def _unique_destination(dst: Path) -> Path | None:
++    if not dst.exists():
++        return dst
++    for index in range(1, 10000):
++        candidate = dst.with_name(f"{dst.stem} ({index}){dst.suffix}")
++        if not candidate.exists():
++            return candidate
++    return None
++
++
++def _notify(webhook: str, moved: list[tuple[Path, Path]]) -> None:
++    """Best-effort webhook notification. Never raises."""
++    try:
++        import requests
++
++        payload = {
++            "count": len(moved),
++            "epoch": _ms_now(),
++            "moved": [{"src": str(src), "dst": str(dst)} for src, dst in moved],
++        }
++        requests.post(webhook, json=payload, timeout=WEBHOOK_TIMEOUT)
++    except Exception:
++        pass
++
++
++def _cycle(settings: SettingStore, dry_run: bool = False) -> list[tuple[Path, Path]]:
++    entries = _parse_watch_entries(settings)
++    budget = settings.batch_size
++    planned: list[tuple[Path, Path]] = []
++    for entry in entries:
++        if budget is not None and len(planned) >= budget:
++            break
++        watch_path = entry["path"]
++        try:
++            if watch_path.is_file():
++                files = [watch_path]
++            else:
++                files = sorted(f for f in watch_path.iterdir() if f.is_file())
++        except OSError:
++            continue  # non-existent or unreadable watch path: skip
++        for file_path in files:
++            if budget is not None and len(planned) >= budget:
++                break
++            if _is_excluded(file_path, entry["exclude"]):
++                continue
++            if file_path.name.endswith(".part"):
++                continue
++            if not _is_stable(
++                file_path, settings.stability_checks, settings.stability_interval_ms
++            ):
++                continue
++            destination = _unique_destination(entry["movie_directory"] / file_path.name)
++            if destination is None:
++                continue
++            planned.append((file_path, destination))
++    for src, dst in planned:
++        print(f"{src} -> {dst}")
++    if dry_run:
++        return planned
++    moved: list[tuple[Path, Path]] = []
++    for src, dst in planned:
++        try:
++            dst.parent.mkdir(parents=True, exist_ok=True)
++            shutil.move(str(src), str(dst))
++        except OSError as e:
++            print(f"error: could not move {src}: {e}")
++            continue
++        moved.append((src, dst))
++    _update_state_and_log(settings, moved)
++    if settings.notify_webhook and moved:
++        _notify(settings.notify_webhook, moved)
++    return moved
++
++
++# ---------------------------------------------------------------------------
++# daemon lifecycle
++# ---------------------------------------------------------------------------
++
++
++def _is_running(settings: SettingStore) -> bool:
++    pid_path = _pid_path(settings)
++    if not pid_path.exists():
++        return False
++    try:
++        pid = int(pid_path.read_text().strip())
++    except Exception:
++        return False
++    if pid <= 0:
++        return False
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    except OSError:
++        return False
++    return True
++
++
++def _wait_for_exit(pid: int, timeout: float) -> None:
++    deadline = time.time() + timeout
++    while time.time() < deadline:
++        try:
++            os.kill(pid, 0)
++        except ProcessLookupError:
++            return
++        except PermissionError:
++            return
++        except OSError:
++            return
++        time.sleep(0.1)
++
++
++def _spawn_worker(settings: SettingStore) -> None:
++    pid_path = _pid_path(settings)
++    worker_argv = [sys.executable, "-m", "mnamer", "--daemon-worker"]
++    worker_argv += ["--daemon-state", str(settings.daemon_state)]
++    if settings.daemon_config:
++        worker_argv += ["--daemon-config", str(settings.daemon_config)]
++    if settings.movie_directory:
++        worker_argv += ["--movie-directory", str(settings.movie_directory)]
++    worker_argv += ["--stability-interval-ms", str(settings.stability_interval_ms)]
++    worker_argv += ["--stability-checks", str(settings.stability_checks)]
++    if settings.batch_size is not None:
++        worker_argv += ["--batch-size", str(settings.batch_size)]
++    if settings.notify_webhook:
++        worker_argv += ["--notify-webhook", settings.notify_webhook]
++    # watch paths are passed positionally; in the daemon flow positional
++    # paths and --watch paths are combined anyway
++    for raw in (*(settings.watch or []), *(str(t) for t in settings.targets)):
++        worker_argv.append(str(raw))
++    proc = subprocess.Popen(
++        worker_argv,
++        stdin=subprocess.DEVNULL,
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++        start_new_session=True,
++    )
++    pid_path.parent.mkdir(parents=True, exist_ok=True)
++    pid_path.write_text(str(proc.pid))
++
++
++def _run_worker(settings: SettingStore) -> None:
++    while True:
++        try:
++            _cycle(settings, dry_run=False)
++        except Exception:
++            pass
++        time.sleep(WORKER_POLL_INTERVAL)
++
++
++def _handle_start(settings: SettingStore) -> int:
++    try:
++        entries = _parse_watch_entries(settings)
++    except DaemonError as e:
++        print(str(e))
++        return 2
++    if not entries:
++        print("error: no watch specified (use --watch or positional paths)")
++        return 2
++    if _state_path(settings).is_dir():
++        print(f"error: state path is a directory: {_state_path(settings)}")
++        return 2
++    if _is_running(settings):
++        print("daemon already running")
++        return 0
++    if not _init_state(settings):
++        return 2
++    try:
++        _spawn_worker(settings)
++    except OSError as e:
++        print(f"error: could not start daemon: {e}")
++        return 2
++    print("daemon started")
++    return 0
++
++
++def _handle_stop(settings: SettingStore) -> int:
++    if _state_path(settings).is_dir():
++        return 0
++    pid_path = _pid_path(settings)
++    if pid_path.exists():
++        try:
++            pid = int(pid_path.read_text().strip())
++        except Exception:
++            pid = None
++        if pid and pid > 0:
++            try:
++                os.kill(pid, signal.SIGTERM)
++            except OSError:
++                pass
++            _wait_for_exit(pid, 5.0)
++        try:
++            pid_path.unlink()
++        except OSError:
++            pass
++    return 0
++
++
++def _handle_restart(settings: SettingStore) -> int:
++    if not _state_path(settings).is_dir() and _is_running(settings):
++        _handle_stop(settings)
++    return _handle_start(settings)
++
++
++def _handle_status(settings: SettingStore) -> int:
++    if _state_path(settings).is_dir():
++        print("not running")
++        return 0
++    print("running" if _is_running(settings) else "not running")
++    return 0
++
++
++def _handle_logs(settings: SettingStore) -> int:
++    if _state_path(settings).is_dir():
++        print("no logs available")
++        return 0
++    log_path = _log_path(settings)
++    try:
++        text = log_path.read_text() if log_path.is_file() else ""
++    except OSError:
++        text = ""
++    if not text.strip():
++        print("no logs available")
++        return 0
++    lines = text.splitlines()
++    if settings.lines is not None:
++        lines = lines[-max(0, settings.lines):] if settings.lines > 0 else []
++    for line in lines:
++        print(line)
++    return 0
++
++
++def _handle_stats(settings: SettingStore) -> int:
++    if _state_path(settings).is_dir():
++        print("processed=0\nlast_epoch=0")
++        return 0
++    state = _load_state(_state_path(settings))
++    print(f"processed={len(set(state['processed']))}")
++    print(f"last_epoch={state['updated_epoch']}")
++    return 0
++
++
++def _handle_validate(settings: SettingStore) -> int:
++    if not settings.daemon_config:
++        print("missing --daemon-config: config path is required for validation")
++        return 2
++    path = Path(settings.daemon_config)
++    try:
++        _config_entries(path)
++    except DaemonError as e:
++        print(str(e))
++        return 2
++    except OSError as e:
++        print(f"daemon config not found: {path} ({e})")
++        return 2
++    print("daemon config is valid")
++    return 0
++
++
++def _handle_run_once(settings: SettingStore, dry_run: bool) -> int:
++    if not dry_run and _state_path(settings).is_dir():
++        print(f"error: state path is a directory: {_state_path(settings)}")
++        return 2
++    try:
++        _cycle(settings, dry_run=dry_run)
++    except DaemonError as e:
++        print(str(e))
++        return 2
++    return 0
+diff --git a/mnamer/setting_store.py b/mnamer/setting_store.py
+index 7b2e60b..261135e 100644
+--- a/mnamer/setting_store.py
++++ b/mnamer/setting_store.py
+@@ -328,6 +328,123 @@ class SettingStore:
+             help="--test: mocks the renaming and moving of files",
+         ).as_dict(),
+     )
++    daemon: str | None = dataclasses.field(
++        default=None,
++        metadata=SettingSpec(
++            choices=["start", "stop", "status", "logs", "stats", "restart"],
++            flags=["--daemon"],
++            group=SettingType.DIRECTIVE,
++            help="--daemon={start,stop,status,logs,stats,restart}: manage the file-watching daemon",
++        ).as_dict(),
++    )
++    daemon_run_once: bool = dataclasses.field(
++        default=False,
++        metadata=SettingSpec(
++            action="store_true",
++            dest="daemon_run_once",
++            flags=["--daemon-run-once", "--daemon_run_once"],
++            group=SettingType.DIRECTIVE,
++            help="--daemon-run-once: run a single daemon cycle synchronously",
++        ).as_dict(),
++    )
++    dry_run: bool = dataclasses.field(
++        default=False,
++        metadata=SettingSpec(
++            action="store_true",
++            dest="dry_run",
++            flags=["--dry-run", "--dry_run"],
++            group=SettingType.DIRECTIVE,
++            help="--dry-run: report files that would be moved without moving them",
++        ).as_dict(),
++    )
++    validate_daemon_config: bool = dataclasses.field(
++        default=False,
++        metadata=SettingSpec(
++            action="store_true",
++            dest="validate_daemon_config",
++            flags=["--validate-daemon-config", "--validate_daemon_config"],
++            group=SettingType.DIRECTIVE,
++            help="--validate-daemon-config: validate the daemon config file",
++        ).as_dict(),
++    )
++    daemon_state: str = dataclasses.field(
++        default="daemon-state.json",
++        metadata=SettingSpec(
++            flags=["--daemon-state", "--daemon_state"],
++            group=SettingType.DIRECTIVE,
++            help="--daemon-state=<PATH>: path to the daemon state file (default daemon-state.json)",
++        ).as_dict(),
++    )
++    daemon_config: str | None = dataclasses.field(
++        default=None,
++        metadata=SettingSpec(
++            flags=["--daemon-config", "--daemon_config"],
++            group=SettingType.DIRECTIVE,
++            help="--daemon-config=<PATH>: path to the daemon config file",
++        ).as_dict(),
++    )
++    daemon_worker: bool = dataclasses.field(
++        default=False,
++        metadata=SettingSpec(
++            action="store_true",
++            dest="daemon_worker",
++            flags=["--daemon-worker", "--daemon_worker"],
++            group=SettingType.DIRECTIVE,
++            help="--daemon-worker: internal: run the daemon worker loop",
++        ).as_dict(),
++    )
++    watch: list[str] | None = dataclasses.field(
++        default=None,
++        metadata=SettingSpec(
++            flags=["--watch", "--watch_dirs"],
++            group=SettingType.DIRECTIVE,
++            help="--watch=<PATHS>: space-separated list of watch directory paths",
++        ).as_dict(),
++    )
++    stability_interval_ms: int = dataclasses.field(
++        default=100,
++        metadata=SettingSpec(
++            flags=["--stability-interval-ms", "--stability_interval_ms"],
++            group=SettingType.DIRECTIVE,
++            help="--stability-interval-ms=<MS>: poll interval between size checks",
++            typevar=int,
++        ).as_dict(),
++    )
++    stability_checks: int = dataclasses.field(
++        default=2,
++        metadata=SettingSpec(
++            flags=["--stability-checks", "--stability_checks"],
++            group=SettingType.DIRECTIVE,
++            help="--stability-checks=<COUNT>: number of size checks to run",
++            typevar=int,
++        ).as_dict(),
++    )
++    batch_size: int | None = dataclasses.field(
++        default=None,
++        metadata=SettingSpec(
++            flags=["--batch-size", "--batch_size"],
++            group=SettingType.DIRECTIVE,
++            help="--batch-size=<N>: cap files moved per cycle (0 = no files)",
++            typevar=int,
++        ).as_dict(),
++    )
++    lines: int | None = dataclasses.field(
++        default=None,
++        metadata=SettingSpec(
++            flags=["--lines"],
++            group=SettingType.DIRECTIVE,
++            help="--lines=<N>: show last N log lines",
++            typevar=int,
++        ).as_dict(),
++    )
++    notify_webhook: str | None = dataclasses.field(
++        default=None,
++        metadata=SettingSpec(
++            flags=["--notify-webhook", "--notify_webhook"],
++            group=SettingType.DIRECTIVE,
++            help="--notify-webhook=<URL>: POST a notification to URL after each cycle",
++        ).as_dict(),
++    )
+ 
+     # config-only attributes ---------------------------------------------------
+ 
+@@ -368,6 +485,12 @@ class SettingStore:
+     def _resolve_path(path: str | Path) -> Path:
+         return Path(path).resolve()
+ 
++    @staticmethod
++    def _split_watch(value: str | list[str]) -> list[str]:
++        if isinstance(value, list):
++            return [item for item in (str(v).strip() for v in value) if item]
++        return [item for item in str(value).split() if item]
++
+     def __setattr__(self, key: str, value: Any):
+         converter_map: dict[str, Callable] = {
+             "episode_api": ProviderType,
+@@ -378,6 +501,9 @@ class SettingStore:
+             "movie_api": ProviderType,
+             "movie_directory": self._resolve_path,
+             "targets": lambda targets: [Path(target) for target in targets],
++            "daemon_state": self._resolve_path,
++            "daemon_config": self._resolve_path,
++            "watch": self._split_watch,
+         }
+         converter: Callable | None = converter_map.get(key)
+         if value is not None and converter:
+@@ -430,8 +556,10 @@ class SettingStore:
+         config = json_loads(str(config_path)) if config_path else {}
+         if not self.config_ignore and not arguments.get("config_ignore"):
+             self.bulk_apply(config)
+-        if arguments:
+-            self.bulk_apply(arguments)
++        # cli arguments take precedence and are always applied, even when
++        # they hold falsy values (e.g. --batch-size 0)
++        for key, value in arguments.items():
++            setattr(self, key, value)
+         return None
+ 
+     def api_for(self, media_type: MediaType | None) -> ProviderType | None:
+diff --git a/tests/local/test_daemon.py b/tests/local/test_daemon.py
+new file mode 100644
+index 0000000..9a98729
+--- /dev/null
++++ b/tests/local/test_daemon.py
+@@ -0,0 +1,242 @@
++"""Tests for the file-watching daemon feature."""
++
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++
++
++def run_cli(cwd, *args):
++    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
++    return subprocess.run(
++        [sys.executable, "-m", "mnamer", *args],
++        cwd=cwd,
++        env=env,
++        capture_output=True,
++        text=True,
++        timeout=60,
++    )
++
++
++def setup_watch(tmp_path, *filenames):
++    watch = tmp_path / "in"
++    watch.mkdir(exist_ok=True)
++    for name in filenames:
++        (watch / name).write_text("x")
++    dest = tmp_path / "out"
++    return watch, dest
++
++
++def test_run_once_moves_files(tmp_path):
++    watch, dest = setup_watch(tmp_path, "a.mkv", "b.mp4", "skip.part")
++    result = run_cli(
++        tmp_path,
++        "--watch", str(watch),
++        "--movie-directory", str(dest),
++        "--stability-checks", "1",
++        "--daemon-state", str(tmp_path / "state.json"),
++        "--daemon-run-once",
++    )
++    assert result.returncode == 0
++    assert (dest / "a.mkv").exists()
++    assert (dest / "b.mp4").exists()
++    assert not (dest / "skip.part").exists()
++    # state file created and non-empty
++    state = json.loads((tmp_path / "state.json").read_text())
++    assert state["processed"]
++    assert state["updated_epoch"]
++    # log file created
++    assert (tmp_path / "state.json.log").exists()
++
++
++def test_run_once_creates_state_each_cycle(tmp_path):
++    import time
++    
++    watch, dest = setup_watch(tmp_path)
++    state = tmp_path / "state.json"
++    args = (
++        "--watch", str(watch),
++        "--movie-directory", str(dest),
++        "--stability-checks", "1",
++        "--daemon-state", str(state),
++        "--daemon-run-once",
++    )
++    first = run_cli(tmp_path, *args)
++    assert first.returncode == 0
++    before = state.read_text()
++    assert before != ""
++    time.sleep(0.01)
++    second = run_cli(tmp_path, *args)
++    assert second.returncode == 0
++    after = state.read_text()
++    assert before != after
++
++
++def test_dry_run_reports_without_moving(tmp_path):
++    watch, dest = setup_watch(tmp_path, "a.mkv")
++    state = tmp_path / "state.json"
++    result = run_cli(
++        tmp_path,
++        "--watch", str(watch),
++        "--movie-directory", str(dest),
++        "--stability-checks", "1",
++        "--daemon-state", str(state),
++        "--daemon-run-once",
++        "--dry-run",
++    )
++    assert result.returncode == 0
++    assert "a.mkv" in result.stdout
++    assert "->" in result.stdout
++    assert not dest.exists() or not list(dest.iterdir())
++    assert not state.exists()
++
++
++def test_batch_size_caps_cycle(tmp_path):
++    watch, dest = setup_watch(tmp_path, "a.mkv", "b.mkv", "c.mkv")
++    result = run_cli(
++        tmp_path,
++        "--watch", str(watch),
++        "--movie-directory", str(dest),
++        "--stability-checks", "1",
++        "--batch-size", "2",
++        "--daemon-state", str(tmp_path / "state.json"),
++        "--daemon-run-once",
++    )
++    assert result.returncode == 0
++    moved = sorted(p.name for p in dest.iterdir())
++    assert moved == ["a.mkv", "b.mkv"]
++
++
++def test_batch_size_zero_moves_nothing(tmp_path):
++    watch, dest = setup_watch(tmp_path, "a.mkv")
++    result = run_cli(
++        tmp_path,
++        "--watch", str(watch),
++        "--movie-directory", str(dest),
++        "--stability-checks", "1",
++        "--batch-size", "0",
++        "--daemon-state", str(tmp_path / "state.json"),
++        "--daemon-run-once",
++    )
++    assert result.returncode == 0
++    assert (watch / "a.mkv").exists()
++
++
++def test_validate_daemon_config(tmp_path):
++    good = tmp_path / "good.json"
++    good.write_text(json.dumps({"watch": [{"path": "in", "movie_directory": "out"}]}))
++    result = run_cli(
++        tmp_path, "--validate-daemon-config", "--daemon-config", str(good)
++    )
++    assert result.returncode == 0
++
++    missing = run_cli(tmp_path, "--validate-daemon-config")
++    assert missing.returncode == 2
++
++    missing_file = run_cli(
++        tmp_path,
++        "--validate-daemon-config",
++        "--daemon-config", str(tmp_path / "nope.json"),
++    )
++    assert missing_file.returncode == 2
++
++    bad = tmp_path / "bad.json"
++    bad.write_text(json.dumps({"watch": [{"path": "in"}]}))
++    result = run_cli(
++        tmp_path, "--validate-daemon-config", "--daemon-config", str(bad)
++    )
++    assert result.returncode == 2
++
++
++def test_validate_empty_watch_is_valid(tmp_path):
++    empty = tmp_path / "empty.json"
++    empty.write_text('{"watch": []}')
++    result = run_cli(
++        tmp_path, "--validate-daemon-config", "--daemon-config", str(empty)
++    )
++    assert result.returncode == 0
++
++
++def test_stats_and_logs(tmp_path):
++    watch, dest = setup_watch(tmp_path, "a.mkv")
++    state = tmp_path / "state.json"
++    result = run_cli(
++        tmp_path,
++        "--watch", str(watch),
++        "--movie-directory", str(dest),
++        "--stability-checks", "1",
++        "--daemon-state", str(state),
++        "--daemon-run-once",
++    )
++    assert result.returncode == 0
++    stats = run_cli(tmp_path, "--daemon", "stats", "--daemon-state", str(state))
++    assert stats.returncode == 0
++    assert "processed=1" in stats.stdout
++    assert "last_epoch=" in stats.stdout
++    logs = run_cli(tmp_path, "--daemon", "logs", "--daemon-state", str(state))
++    assert logs.returncode == 0
++    assert "no logs available" not in logs.stdout
++
++
++def test_logs_no_available(tmp_path):
++    result = run_cli(tmp_path, "--daemon", "logs", "--daemon-state", str(tmp_path / "state.json"))
++    assert result.returncode == 0
++    assert result.stdout.strip() == "no logs available"
++
++
++def test_no_watch_start_exits_2(tmp_path):
++    result = run_cli(
++        tmp_path, "--daemon", "start", "--daemon-state", str(tmp_path / "state.json")
++    )
++    assert result.returncode == 2
++
++
++def test_state_path_is_directory(tmp_path):
++    status = run_cli(tmp_path, "--daemon", "status", "--daemon-state", str(tmp_path))
++    assert status.returncode == 0
++    assert "not running" in status.stdout
++    logs = run_cli(tmp_path, "--daemon", "logs", "--daemon-state", str(tmp_path))
++    assert logs.returncode == 0
++    assert logs.stdout.strip() == "no logs available"
++    stop = run_cli(tmp_path, "--daemon", "stop", "--daemon-state", str(tmp_path))
++    assert stop.returncode == 0
++
++
++def test_exclude_patterns_skip_files(tmp_path):
++    watch, dest = setup_watch(tmp_path, "a.tmp", "b.mkv")
++    config = tmp_path / "config.json"
++    config.write_text(
++        json.dumps(
++            {"watch": [{"path": str(watch), "movie_directory": str(dest), "exclude": ["*.tmp"]}]}
++        )
++    )
++    result = run_cli(
++        tmp_path,
++        "--daemon-config", str(config),
++        "--stability-checks", "1",
++        "--daemon-state", str(tmp_path / "state.json"),
++        "--daemon-run-once",
++    )
++    assert result.returncode == 0
++    assert not (dest / "a.tmp").exists()
++    assert (dest / "b.mkv").exists()
++
++
++def test_unique_name_when_destination_exists(tmp_path):
++    watch, dest = setup_watch(tmp_path, "a.mkv")
++    dest.mkdir()
++    (dest / "a.mkv").write_text("existing")
++    result = run_cli(
++        tmp_path,
++        "--watch", str(watch),
++        "--movie-directory", str(dest),
++        "--stability-checks", "1",
++        "--daemon-state", str(tmp_path / "state.json"),
++        "--daemon-run-once",
++    )
++    assert result.returncode == 0
++    assert (dest / "a.mkv").read_text() == "existing"
++    assert (dest / "a (1).mkv").exists()

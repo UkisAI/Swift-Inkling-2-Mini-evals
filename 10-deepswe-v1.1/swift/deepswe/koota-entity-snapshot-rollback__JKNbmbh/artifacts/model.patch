@@ -1,0 +1,874 @@
+diff --git a/packages/core/src/entity/entity-methods-patch.ts b/packages/core/src/entity/entity-methods-patch.ts
+index bc8cd79..f5cb4f0 100644
+--- a/packages/core/src/entity/entity-methods-patch.ts
++++ b/packages/core/src/entity/entity-methods-patch.ts
+@@ -11,6 +11,8 @@ import { isRelationPair } from '../relation/utils/is-relation';
+ import { addTrait, getTrait, hasTrait, removeTrait, setTrait } from '../trait/trait';
+ import type { ConfigurableTrait, Trait } from '../trait/types';
+ import { destroyEntity, getEntityWorld } from './entity';
++import { snapshotEntity, rollbackEntity } from '../snapshot/snapshot';
++import type { EntitySnapshot, TraitRegistry } from '../snapshot/snapshot';
+ import type { Entity } from './types';
+ import { isEntityAlive } from './utils/entity-index';
+ import { getEntityGeneration, getEntityId } from './utils/pack-entity';
+@@ -83,3 +85,13 @@ Number.prototype.isAlive = function (this: Entity) {
+     const entityIndex = world[$internal].entityIndex;
+     return isEntityAlive(entityIndex, this);
+ };
++
++//@ts-expect-error
++Number.prototype.snapshot = function (this: Entity, registry: TraitRegistry) {
++    return snapshotEntity(getEntityWorld(this), this, registry);
++};
++
++//@ts-expect-error
++Number.prototype.rollback = function (this: Entity, registry: TraitRegistry, snapshot: EntitySnapshot) {
++    return rollbackEntity(getEntityWorld(this), this, registry, snapshot);
++};
+diff --git a/packages/core/src/entity/types.ts b/packages/core/src/entity/types.ts
+index dfcd611..0d6c245 100644
+--- a/packages/core/src/entity/types.ts
++++ b/packages/core/src/entity/types.ts
+@@ -1,4 +1,5 @@
+ import type { Relation, RelationPair } from '../relation/types';
++import type { EntitySnapshot, TraitRegistry } from '../snapshot/snapshot';
+ import type {
+     ConfigurableTrait,
+     ExtractSchema,
+@@ -25,4 +26,6 @@ export type Entity = number & {
+     id: () => number;
+     generation: () => number;
+     isAlive: () => boolean;
++    snapshot: (registry: TraitRegistry) => EntitySnapshot;
++    rollback: (registry: TraitRegistry, snapshot: EntitySnapshot) => void;
+ };
+diff --git a/packages/core/src/index.ts b/packages/core/src/index.ts
+index 1d69149..0e90f22 100644
+--- a/packages/core/src/index.ts
++++ b/packages/core/src/index.ts
+@@ -56,6 +56,8 @@ export type {
+ export type { AoSFactory, Norm, Schema, Store, StoreType } from './storage/types';
+ export type { TraitType } from './trait/types';
+ export { universe } from './universe/universe';
++export { createTraitRegistry, snapshotEntity, snapshotWorld, rollbackEntity, rollbackWorld, diffEntitySnapshots, diffWorldSnapshots } from './snapshot/snapshot';
++export type { EntitySnapshot, WorldSnapshot, TraitRegistry, SnapshotDiff, WorldSnapshotDiff } from './snapshot/snapshot';
+ export type { World, WorldOptions } from './world';
+ export { createWorld } from './world';
+ 
+diff --git a/packages/core/src/snapshot/snapshot.ts b/packages/core/src/snapshot/snapshot.ts
+new file mode 100644
+index 0000000..ac21271
+--- /dev/null
++++ b/packages/core/src/snapshot/snapshot.ts
+@@ -0,0 +1,478 @@
++import { $internal } from '../common';
++import { destroyEntity } from '../entity/entity';
++import { createEntity } from '../entity/entity';
++import type { Entity } from '../entity/types';
++import { createEntityIndex } from '../entity/utils/entity-index';
++import { getEntityId, packEntity } from '../entity/utils/pack-entity';
++import { IsExcluded } from '../query/query';
++import {
++    getRelationData,
++    getRelationTargets,
++    removeRelationTarget,
++    setRelationData,
++} from '../relation/relation';
++import type { Relation } from '../relation/types';
++import { isRelation } from '../relation/utils/is-relation';
++import { addTrait, getTrait, hasTrait, removeTrait, setTrait } from '../trait/trait';
++import type { Trait } from '../trait/types';
++import { shallowEqual } from '../utils/shallow-equal';
++import type { World } from '../world';
++
++export type EntitySnapshot = {
++    id: number;
++    traits: Record<string, object | true>;
++    relations?: Record<string, Array<{ targetId: number; data?: object }>>;
++};
++
++export type WorldSnapshot = {
++    entities: EntitySnapshot[];
++};
++
++export type TraitRegistry = Map<string, Trait | Relation>;
++
++export type SnapshotDiff = {
++    addedTraits: string[];
++    removedTraits: string[];
++    changedTraits: string[];
++};
++
++export type WorldSnapshotDiff = {
++    added: number[];
++    removed: number[];
++    changed: number[];
++};
++
++/**
++ * Creates a registry from `[key, Trait | Relation]` tuples.
++ * Throws an Error on duplicate keys, duplicate traits, or duplicate relations.
++ */
++export function createTraitRegistry(...entries: Array<[string, Trait | Relation]>): TraitRegistry {
++    const registry = new Map<string, Trait | Relation>();
++    const traits = new Set<Trait>();
++    const relations = new Set<Relation>();
++
++    for (const [key, value] of entries) {
++        if (registry.has(key)) throw new Error(`Koota: Duplicate registry key: ${key}`);
++        if (isRelation(value)) {
++            if (relations.has(value)) throw new Error('Koota: Duplicate relation in registry');
++            relations.add(value);
++        } else {
++            if (traits.has(value)) throw new Error('Koota: Duplicate trait in registry');
++            traits.add(value);
++        }
++        registry.set(key, value);
++    }
++
++    return registry;
++}
++
++/**
++ * Captures the current state of an entity into a snapshot.
++ * Throws an Error for destroyed entities or unregistered traits/relations.
++ */
++export function snapshotEntity(
++    world: World,
++    entity: Entity,
++    registry: TraitRegistry
++): EntitySnapshot {
++    const ctx = world[$internal];
++    if (!world.has(entity)) throw new Error('Koota: Cannot snapshot a destroyed entity.');
++
++    const traitKeys = new Map<Trait, string>();
++    const relationKeys = new Map<Relation, string>();
++    for (const [key, value] of registry) {
++        if (isRelation(value)) relationKeys.set(value, key);
++        else traitKeys.set(value, key);
++    }
++
++    // The entity may only contain traits/relations present in the registry.
++    const entityTraits = ctx.entityTraits.get(entity);
++    if (entityTraits) {
++        for (const trait of entityTraits) {
++            const relation = trait[$internal].relation;
++            if (relation) {
++                if (!relationKeys.has(relation))
++                    throw new Error('Koota: Unregistered relation on entity.');
++            } else if (!traitKeys.has(trait)) {
++                throw new Error('Koota: Unregistered trait on entity.');
++            }
++        }
++    }
++
++    const traits: Record<string, object | true> = {};
++    for (const [key, value] of registry) {
++        if (isRelation(value)) continue;
++        const trait = value as Trait;
++        if (!hasTrait(world, entity, trait)) continue;
++        if (trait[$internal].type === 'tag') traits[key] = true;
++        else traits[key] = structuredClone(getTrait(world, entity, trait));
++    }
++
++    let relations: EntitySnapshot['relations'];
++    for (const [key, value] of registry) {
++        if (!isRelation(value)) continue;
++        const relation = value as Relation;
++        const targets = getRelationTargets(world, relation, entity);
++        if (targets.length === 0) continue;
++        const hasStore = relation[$internal].trait[$internal].type !== 'tag';
++        const list: Array<{ targetId: number; data?: object }> = [];
++        for (const target of targets) {
++            const entry: { targetId: number; data?: object } = { targetId: getEntityId(target) };
++            if (hasStore) {
++                const data = getRelationData(world, entity, relation, target);
++                if (data !== undefined) entry.data = structuredClone(data) as object;
++            }
++            list.push(entry);
++        }
++        (relations ??= {})[key] = list;
++    }
++
++    const snapshot: EntitySnapshot = { id: getEntityId(entity), traits };
++    if (relations && Object.keys(relations).length > 0) snapshot.relations = relations;
++    return snapshot;
++}
++
++/**
++ * Captures the state of all entities (excluding the internal world entity).
++ */
++export function snapshotWorld(world: World, registry: TraitRegistry): WorldSnapshot {
++    const ctx = world[$internal];
++    const worldEntity = ctx.worldEntity;
++    const entities = world.entities
++        .filter((entity) => entity !== worldEntity)
++        .map((entity) => snapshotEntity(world, entity, registry));
++    return { entities };
++}
++
++function findKeyFor(registry: TraitRegistry, value: Trait | Relation): string | undefined {
++    for (const [key, entry] of registry) {
++        if (entry === value) return key;
++    }
++    return undefined;
++}
++
++/**
++ * Restores an entity to the state captured in a snapshot.
++ * Removes traits/relations the entity currently has that are not in the snapshot,
++ * then adds/updates traits and relations to exactly match the snapshot.
++ * Throws an Error for destroyed entities, unknown registry keys, or relation
++ * targets that do not exist in the world.
++ */
++export function rollbackEntity(
++    world: World,
++    entity: Entity,
++    registry: TraitRegistry,
++    snapshot: EntitySnapshot
++): void {
++    const ctx = world[$internal];
++    if (!world.has(entity)) throw new Error('Koota: Cannot rollback a destroyed entity.');
++
++    const snapshotTraits = snapshot.traits ?? {};
++    const snapshotRelations = snapshot.relations ?? {};
++
++    // Validate registry keys.
++    for (const key of Object.keys(snapshotTraits)) {
++        if (!registry.has(key)) throw new Error(`Koota: Unknown registry key: ${key}`);
++    }
++    for (const key of Object.keys(snapshotRelations)) {
++        if (!registry.has(key)) throw new Error(`Koota: Unknown registry key: ${key}`);
++    }
++
++    // Validate relation targets exist.
++    const aliveById = new Map<number, Entity>();
++    for (const aliveEntity of world.entities) aliveById.set(getEntityId(aliveEntity), aliveEntity);
++    for (const targets of Object.values(snapshotRelations)) {
++        for (const t of targets) {
++            if (!aliveById.has(t.targetId)) throw new Error('Koota: Relation target does not exist.');
++        }
++    }
++
++    const snapshotTraitKeys = new Set(Object.keys(snapshotTraits));
++    const snapshotRelationKeys = new Set(Object.keys(snapshotRelations));
++
++    // Remove traits/relations not in the snapshot.
++    const entityTraits = ctx.entityTraits.get(entity);
++    if (entityTraits) {
++        const toRemove: Trait[] = [];
++        for (const trait of entityTraits) {
++            const relation = trait[$internal].relation;
++            if (relation) {
++                const key = findKeyFor(registry, relation);
++                if (!key || !snapshotRelationKeys.has(key)) toRemove.push(trait);
++            } else {
++                const key = findKeyFor(registry, trait);
++                if (!key || !snapshotTraitKeys.has(key)) toRemove.push(trait);
++            }
++        }
++        for (const trait of toRemove) removeTrait(world, entity, trait);
++    }
++
++    // Add/update traits.
++    for (const [key, value] of registry) {
++        if (isRelation(value)) continue;
++        if (!Object.hasOwn(snapshotTraits, key)) continue;
++        const trait = value as Trait;
++        const snapshotValue = snapshotTraits[key];
++        if (snapshotValue === true) {
++            if (!hasTrait(world, entity, trait)) addTrait(world, entity, trait);
++            continue;
++        }
++        const data = structuredClone(snapshotValue) as Record<string, unknown>;
++        if (!hasTrait(world, entity, trait)) addTrait(world, entity, [trait, data]);
++        else setTrait(world, entity, trait, data, false);
++    }
++
++    // Add/update relations.
++    for (const [key, targets] of Object.entries(snapshotRelations)) {
++        const relation = registry.get(key) as Relation;
++        const relationTrait = relation[$internal].trait;
++        const desired = new Map<number, object | undefined>();
++        for (const t of targets) desired.set(t.targetId, t.data);
++
++        // Current targets, keyed by id.
++        const currentTargets = getRelationTargets(world, relation, entity);
++        const currentById = new Map<number, Entity>();
++        for (const t of currentTargets) currentById.set(getEntityId(t), t);
++
++        if (relation[$internal].exclusive) {
++            const desiredEntry = targets[0];
++            const current = currentTargets[0];
++            const currentId = current !== undefined ? getEntityId(current) : undefined;
++            if (desiredEntry) {
++                if (current !== undefined && currentId === desiredEntry.targetId) {
++                    // Same target — update data only.
++                    if (desiredEntry.data !== undefined)
++                        setRelationData(world, entity, relation, current, structuredClone(desiredEntry.data) as Record<string, unknown>);
++                } else {
++                    // Replace target.
++                    if (current !== undefined) removeTrait(world, entity, relationTrait);
++                    const targetEntity = aliveById.get(desiredEntry.targetId)!;
++                    addTrait(
++                        world,
++                        entity,
++                        relation(targetEntity, desiredEntry.data === undefined ? undefined : structuredClone(desiredEntry.data) as Record<string, unknown>)
++                    );
++                }
++            } else {
++                if (current !== undefined) removeTrait(world, entity, relationTrait);
++            }
++            continue;
++        }
++
++        // Non-exclusive.
++        // Remove current targets not in the snapshot.
++        for (const [id, targetEntity] of currentById) {
++            if (!desired.has(id)) removeRelationTarget(world, relation, entity, targetEntity);
++        }
++        // Add/update desired targets.
++        for (const [id, data] of desired) {
++            const targetEntity = aliveById.get(id)!;
++            const current = getRelationTargets(world, relation, entity).find(
++                (t) => getEntityId(t) === id
++            );
++            if (current) {
++                if (data !== undefined) setRelationData(world, entity, relation, current, structuredClone(data) as Record<string, unknown>);
++            } else {
++                addTrait(world, entity, relation(targetEntity, data === undefined ? undefined : structuredClone(data) as Record<string, unknown>));
++            }
++        }
++    }
++}
++
++function createEntityWithId(world: World, id: number): Entity {
++    const ctx = world[$internal];
++    const index = ctx.entityIndex;
++    const entity = packEntity(index.worldId, 0, id);
++    index.dense[index.aliveCount] = entity;
++    index.sparse[id] = index.aliveCount;
++    index.aliveCount++;
++    index.maxId = Math.max(index.maxId, id + 1);
++    ctx.entityTraits.set(entity, new Set());
++    for (const query of ctx.notQueries) {
++        const match = query.check(world, entity);
++        if (match) query.add(entity);
++        query.resetTrackingBitmasks(getEntityId(entity));
++    }
++    return entity;
++}
++
++/**
++ * Fully replaces world state with the checkpoint, recreating entities with the
++ * same ids as in the checkpoint.
++ * Throws an Error for unknown registry keys or dangling relation targets.
++ */
++export function rollbackWorld(
++    world: World,
++    registry: TraitRegistry,
++    checkpoint: WorldSnapshot
++): void {
++    const ctx = world[$internal];
++    if (!checkpoint || !Array.isArray(checkpoint.entities))
++        throw new Error('Koota: Invalid checkpoint.');
++
++    // Validate registry keys.
++    const checkpointIds = new Set<number>();
++    for (const e of checkpoint.entities) {
++        for (const key of Object.keys(e.traits ?? {})) {
++            if (!registry.has(key)) throw new Error(`Koota: Unknown registry key: ${key}`);
++        }
++        for (const key of Object.keys(e.relations ?? {})) {
++            if (!registry.has(key)) throw new Error(`Koota: Unknown registry key: ${key}`);
++        }
++        checkpointIds.add(e.id);
++    }
++
++    // Validate dangling relation targets.
++    const worldEntityId = getEntityId(ctx.worldEntity);
++    const validTargets = new Set(checkpointIds);
++    validTargets.add(worldEntityId);
++    for (const e of checkpoint.entities) {
++        for (const targets of Object.values(e.relations ?? {})) {
++            for (const t of targets) {
++                if (!validTargets.has(t.targetId))
++                    throw new Error('Koota: Dangling relation target.');
++            }
++        }
++    }
++
++    // Destroy all entities (including the world entity).
++    for (const entity of world.entities) {
++        if (world.has(entity)) destroyEntity(world, entity);
++    }
++
++    // Fresh entity index so checkpoint ids can be recreated.
++    const worldId = ctx.entityIndex.worldId;
++    ctx.entityIndex = createEntityIndex(worldId);
++    ctx.entityTraits.clear();
++
++    // Recreate the world entity.
++    const newWorldEntity = createEntity(world, IsExcluded);
++    ctx.worldEntity = newWorldEntity;
++
++    // Recreate checkpoint entities with the same ids.
++    const sorted = [...checkpoint.entities].sort((a, b) => a.id - b.id);
++    const entityById = new Map<number, Entity>();
++    for (const e of sorted) {
++        entityById.set(e.id, createEntityWithId(world, e.id));
++    }
++
++    for (const e of sorted) {
++        const entity = entityById.get(e.id)!;
++
++        for (const [key, value] of Object.entries(e.traits ?? {})) {
++            const trait = registry.get(key) as Trait;
++            if (value === true) addTrait(world, entity, trait);
++            else addTrait(world, entity, [trait, structuredClone(value) as Record<string, unknown>]);
++        }
++
++        for (const [key, targets] of Object.entries(e.relations ?? {})) {
++            const relation = registry.get(key) as Relation;
++            for (const t of targets) {
++                const targetEntity =
++                    t.targetId === getEntityId(newWorldEntity)
++                        ? newWorldEntity
++                        : entityById.get(t.targetId)!;
++                addTrait(
++                    world,
++                    entity,
++                    relation(
++                        targetEntity,
++                        t.data === undefined ? undefined : structuredClone(t.data) as Record<string, unknown>
++                    )
++                );
++            }
++        }
++    }
++}
++
++function entitySnapshotsEqual(a: EntitySnapshot, b: EntitySnapshot): boolean {
++    const aTraits = a.traits ?? {};
++    const bTraits = b.traits ?? {};
++    const aTraitKeys = Object.keys(aTraits);
++    const bTraitKeys = Object.keys(bTraits);
++    if (aTraitKeys.length !== bTraitKeys.length) return false;
++    for (const key of aTraitKeys) {
++        if (!Object.hasOwn(bTraits, key) || !shallowEqual(aTraits[key], bTraits[key])) return false;
++    }
++
++    const aRelations = a.relations ?? {};
++    const bRelations = b.relations ?? {};
++    const aRelationKeys = Object.keys(aRelations);
++    const bRelationKeys = Object.keys(bRelations);
++    if (aRelationKeys.length !== bRelationKeys.length) return false;
++    for (const key of aRelationKeys) {
++        if (!Object.hasOwn(bRelations, key)) return false;
++        if (!relationTargetsEqual(aRelations[key] ?? [], bRelations[key] ?? [])) return false;
++    }
++    return true;
++}
++
++function relationTargetsEqual(
++    a: Array<{ targetId: number; data?: object }>,
++    b: Array<{ targetId: number; data?: object }>
++): boolean {
++    const aById = new Map(a.map((t) => [t.targetId, t.data]));
++    const bById = new Map(b.map((t) => [t.targetId, t.data]));
++    if (aById.size !== bById.size) return false;
++    for (const [id, data] of aById) {
++        if (!bById.has(id) || !shallowEqual(data, bById.get(id))) return false;
++    }
++    return true;
++}
++
++/**
++ * Returns added/removed/changed trait keys between two entity snapshots.
++ * Data comparison uses shallow equality. Throws an Error if either argument is null/undefined.
++ */
++export function diffEntitySnapshots(a: EntitySnapshot, b: EntitySnapshot): SnapshotDiff {
++    if (a == null || b == null) throw new Error('Koota: Snapshot arguments must not be null/undefined.');
++    const aTraits = a.traits ?? {};
++    const bTraits = b.traits ?? {};
++
++    const added: string[] = [];
++    const removed: string[] = [];
++    const changed: string[] = [];
++
++    for (const key of new Set([...Object.keys(aTraits), ...Object.keys(bTraits)])) {
++        const inA = Object.hasOwn(aTraits, key);
++        const inB = Object.hasOwn(bTraits, key);
++        if (inA && !inB) removed.push(key);
++        else if (!inA && inB) added.push(key);
++        else if (!shallowEqual(aTraits[key], bTraits[key])) changed.push(key);
++    }
++
++    added.sort();
++    removed.sort();
++    changed.sort();
++    return { addedTraits: added, removedTraits: removed, changedTraits: changed };
++}
++
++/**
++ * Returns added/removed/changed entity ids between two world snapshots.
++ * Throws an Error if either argument lacks an `entities` array or is null/undefined.
++ */
++export function diffWorldSnapshots(before: WorldSnapshot, after: WorldSnapshot): WorldSnapshotDiff {
++    if (!before || !after || !Array.isArray(before.entities) || !Array.isArray(after.entities))
++        throw new Error('Koota: Snapshot arguments must have an entities array.');
++
++    const beforeById = new Map(before.entities.map((e) => [e.id, e]));
++    const afterById = new Map(after.entities.map((e) => [e.id, e]));
++
++    const added: number[] = [];
++    const removed: number[] = [];
++    const changed: number[] = [];
++
++    for (const [id, afterEntity] of afterById) {
++        const beforeEntity = beforeById.get(id);
++        if (!beforeEntity) added.push(id);
++        else if (!entitySnapshotsEqual(beforeEntity, afterEntity)) changed.push(id);
++    }
++    for (const id of beforeById.keys()) {
++        if (!afterById.has(id)) removed.push(id);
++    }
++
++    added.sort((a, b) => a - b);
++    removed.sort((a, b) => a - b);
++    changed.sort((a, b) => a - b);
++    return { added, removed, changed };
++}
+diff --git a/packages/core/src/world/types.ts b/packages/core/src/world/types.ts
+index a2d76d0..e6c35bb 100644
+--- a/packages/core/src/world/types.ts
++++ b/packages/core/src/world/types.ts
+@@ -1,4 +1,5 @@
+ import { ActionInstance } from '../actions/types';
++import type { WorldSnapshot, TraitRegistry } from '../snapshot/snapshot';
+ import type { $internal } from '../common';
+ import type { Entity } from '../entity/types';
+ import type { createEntityIndex } from '../entity/utils/entity-index';
+@@ -62,6 +63,8 @@ export type World = {
+     set<T extends Trait>(trait: T, value: TraitValue<ExtractSchema<T>> | SetTraitCallback<T>): void;
+     destroy(): void;
+     reset(): void;
++    snapshot(registry: TraitRegistry): WorldSnapshot;
++    rollback(registry: TraitRegistry, checkpoint: WorldSnapshot): void;
+     query<T extends QueryParameter[]>(key: Query<T>): QueryResult<T>;
+     query<T extends QueryParameter[]>(...parameters: T): QueryResult<T>;
+     queryFirst<T extends QueryParameter[]>(key: Query<T>): Entity | undefined;
+diff --git a/packages/core/src/world/world.ts b/packages/core/src/world/world.ts
+index 28d01ad..caf1259 100644
+--- a/packages/core/src/world/world.ts
++++ b/packages/core/src/world/world.ts
+@@ -21,6 +21,8 @@ import type {
+     TraitRecord,
+     TraitValue,
+ } from '../trait/types';
++import { rollbackWorld, snapshotWorld } from '../snapshot/snapshot';
++import type { WorldSnapshot, TraitRegistry } from '../snapshot/snapshot';
+ import { universe } from '../universe/universe';
+ import type { World, WorldInternal, WorldOptions } from './types';
+ import { allocateWorldId, releaseWorldId } from './utils/world-index';
+@@ -141,6 +143,14 @@ export function createWorld(
+             universe.worlds[id] = null;
+         },
+ 
++        snapshot(registry: TraitRegistry): WorldSnapshot {
++            return snapshotWorld(world, registry);
++        },
++
++        rollback(registry: TraitRegistry, checkpoint: WorldSnapshot): void {
++            rollbackWorld(world, registry, checkpoint);
++        },
++
+         reset() {
+             lazyTraits = undefined;
+             const ctx = world[$internal];
+diff --git a/packages/core/tests/snapshot.test.ts b/packages/core/tests/snapshot.test.ts
+new file mode 100644
+index 0000000..bb20c1a
+--- /dev/null
++++ b/packages/core/tests/snapshot.test.ts
+@@ -0,0 +1,280 @@
++import { beforeEach, describe, expect, it } from 'vitest';
++import type { EntitySnapshot } from '../src';
++import {
++    createWorld,
++    relation,
++    trait,
++    createTraitRegistry,
++    snapshotEntity,
++    snapshotWorld,
++    rollbackEntity,
++    rollbackWorld,
++    diffEntitySnapshots,
++    diffWorldSnapshots,
++} from '../src';
++
++const Pos = trait({ x: 0, y: 0 });
++const Tag = trait();
++const WithStore = relation({ store: { weight: 0 } });
++const Plain = relation();
++
++const registry = createTraitRegistry(
++    ['pos', Pos],
++    ['tag', Tag],
++    ['withStore', WithStore],
++    ['plain', Plain]
++);
++
++describe('createTraitRegistry', () => {
++    it('throws on duplicate keys', () => {
++        expect(() => createTraitRegistry(['a', Pos], ['a', Tag])).toThrow(Error);
++    });
++    it('throws on duplicate traits', () => {
++        expect(() => createTraitRegistry(['a', Pos], ['b', Pos])).toThrow(Error);
++    });
++    it('throws on duplicate relations', () => {
++        expect(() => createTraitRegistry(['a', WithStore], ['b', WithStore])).toThrow(Error);
++    });
++});
++
++describe('snapshot/rollback', () => {
++    const world = createWorld();
++
++    beforeEach(() => {
++        world.reset();
++    });
++
++    it('snapshots and rolls back an entity', () => {
++        const target = world.spawn();
++        const a = world.spawn(Pos({ x: 1, y: 2 }), Tag, WithStore(target, { weight: 5 }));
++        const b = world.spawn(Pos({ x: 3, y: 4 }));
++
++        const snap = snapshotWorld(world, registry);
++        expect(snap.entities.length).toBe(3);
++
++        const snapA = snap.entities.find((e) => e.id === a.id())!;
++        expect(snapA.traits['pos']).toEqual({ x: 1, y: 2 });
++        expect(snapA.traits['tag']).toBe(true);
++        expect(snapA.relations!['withStore'][0]).toEqual({ targetId: target.id(), data: { weight: 5 } });
++        expect(snapA.relations).not.toHaveProperty('plain');
++        expect(snap.entities.find((e) => e.id === b.id())!.relations).toBeUndefined();
++
++        // snapshot data is a copy
++        const snapACopy = snapshotEntity(world, a, registry);
++        (snapACopy.traits['pos'] as any).x = 999;
++        (snapACopy.relations!['withStore'][0].data as any).weight = 999;
++        expect(a.get(Pos)!.x).toBe(1);
++        expect(a.get(WithStore(target))!.weight).toBe(5);
++
++        // rollback
++        a.set(Pos, { x: 99, y: 99 });
++        a.remove(Tag);
++        a.remove(WithStore(target));
++        rollbackEntity(world, a, registry, snapA);
++        expect(a.get(Pos)).toEqual({ x: 1, y: 2 });
++        expect(a.has(Tag)).toBe(true);
++        expect(a.targetsFor(WithStore)).toContain(target);
++        expect(a.get(WithStore(target))!.weight).toBe(5);
++    });
++
++    it('throws for destroyed entities', () => {
++        const a = world.spawn(Pos({ x: 1, y: 2 }));
++        a.destroy();
++        expect(() => snapshotEntity(world, a, registry)).toThrow(Error);
++        expect(() => rollbackEntity(world, a, registry, { id: a.id(), traits: {} })).toThrow(Error);
++    });
++
++    it('throws for unregistered traits/relations', () => {
++        const Unregistered = trait({ x: 0 });
++        const a = world.spawn(Unregistered({ x: 1 }));
++        expect(() => snapshotEntity(world, a, registry)).toThrow(Error);
++        a.destroy();
++    });
++
++    it('throws for unknown registry keys on rollback', () => {
++        const a = world.spawn();
++        expect(() => rollbackEntity(world, a, registry, { id: a.id(), traits: { nope: true } })).toThrow(Error);
++        expect(() =>
++            rollbackEntity(world, a, registry, { id: a.id(), traits: {}, relations: { nope: [{ targetId: 1 }] } })
++        ).toThrow(Error);
++    });
++
++    it('throws for dangling relation targets', () => {
++        const a = world.spawn();
++        expect(() =>
++            rollbackEntity(world, a, registry, { id: a.id(), traits: {}, relations: { withStore: [{ targetId: 99999 }] } })
++        ).toThrow(Error);
++    });
++
++    it('rollbackWorld recreates entities with same ids', () => {
++        const target = world.spawn();
++        const a = world.spawn(Pos({ x: 1, y: 2 }), Tag, WithStore(target, { weight: 5 }));
++        const b = world.spawn(Pos({ x: 3, y: 4 }));
++        const checkpoint = snapshotWorld(world, registry);
++
++        world.spawn(Pos({ x: 100, y: 100 }), Tag);
++        rollbackWorld(world, registry, checkpoint);
++
++        const worldEntity = world.entities[0]!;
++        const newA = world.entities.find((e) => e.id() === a.id());
++        const newB = world.entities.find((e) => e.id() === b.id());
++        expect(newA).toBeDefined();
++        expect(newA!.get(Pos)).toEqual({ x: 1, y: 2 });
++        expect(newA!.has(Tag)).toBe(true);
++        expect(newA!.targetsFor(WithStore)).toContain(world.entities.find((e) => e.id() === target.id()));
++        expect(newB).toBeDefined();
++        expect(newB!.get(Pos)).toEqual({ x: 3, y: 4 });
++        expect(world.entities.length).toBe(4); // world entity + target + a + b
++        expect(worldEntity).toBe(world.entities[0]);
++    });
++
++    it('rollbackWorld throws for unknown keys and dangling targets', () => {
++        expect(() => rollbackWorld(world, registry, { entities: [{ id: 1, traits: { nope: true } }] })).toThrow(Error);
++        expect(() =>
++            rollbackWorld(world, registry, { entities: [{ id: 1, traits: {}, relations: { withStore: [{ targetId: 4242 }] } }] })
++        ).toThrow(Error);
++    });
++
++    it('world.snapshot/rollback and entity.snapshot/rollback convenience methods', () => {
++        const target = world.spawn();
++        const a = world.spawn(Pos({ x: 1, y: 2 }), WithStore(target, { weight: 5 }));
++        const snap = world.snapshot(registry);
++        expect(snap.entities.length).toBe(2);
++        expect(a.snapshot(registry).id).toBe(a.id());
++
++        const snapA = a.snapshot(registry);
++        a.set(Pos, { x: 9, y: 9 });
++        a.rollback(registry, snapA);
++        expect(a.get(Pos)).toEqual({ x: 1, y: 2 });
++
++        const checkpoint = world.snapshot(registry);
++        world.spawn(Pos({ x: 100, y: 100 }));
++        world.rollback(registry, checkpoint);
++        expect(world.entities.length).toBe(3);
++    });
++
++    it('diffWorldSnapshots compares order-insensitively', () => {
++        const target = world.spawn();
++        const a = world.spawn(Pos({ x: 1, y: 2 }), WithStore(target, { weight: 5 }));
++        const b = world.spawn(Pos({ x: 3, y: 4 }));
++        const before = snapshotWorld(world, registry);
++
++        // simulate: relation target order changed, trait key order changed
++        const after = {
++            entities: before.entities.map((e) => ({ ...e, relations: e.relations ? { ...e.relations } : e.relations })),
++        };
++        const aAfter = after.entities.find((e) => e.id === a.id())!;
++        aAfter.relations!['withStore'] = [...aAfter.relations!['withStore']].reverse();
++        expect(diffWorldSnapshots(before, after)).toEqual({ added: [], removed: [], changed: [] });
++
++        // relations: {} is equivalent to no relations key
++        const noRelationsKey = snapshotWorld(world, registry);
++        for (const e of noRelationsKey.entities) delete e.relations;
++        const emptyRelations = snapshotWorld(world, registry);
++        for (const e of emptyRelations.entities) e.relations = {};
++        expect(diffWorldSnapshots(noRelationsKey, emptyRelations)).toEqual({ added: [], removed: [], changed: [] });
++
++        const changed = snapshotWorld(world, registry);
++        changed.entities.find((e) => e.id === a.id())!.traits['pos'] = { x: 10, y: 2 };
++        expect(diffWorldSnapshots(before, changed)).toEqual({ added: [], removed: [], changed: [a.id()] });
++
++        const removed = snapshotWorld(world, registry);
++        removed.entities = removed.entities.filter((e) => e.id !== b.id());
++        expect(diffWorldSnapshots(before, removed)).toEqual({ added: [], removed: [b.id()], changed: [] });
++
++        expect(() => diffWorldSnapshots(null as any, before)).toThrow(Error);
++        expect(() => diffWorldSnapshots({ entities: [] } as any, { nope: 1 } as any)).toThrow(Error);
++    });
++
++    it('diffEntitySnapshots', () => {
++        const a: EntitySnapshot = { id: 1, traits: { pos: { x: 1, y: 2 }, tag: true } };
++        const b: EntitySnapshot = { id: 1, traits: { pos: { x: 1, y: 2 }, tag: true, extra: true } };
++        expect(diffEntitySnapshots(a, b)).toEqual({ addedTraits: ['extra'], removedTraits: [], changedTraits: [] });
++
++        const c: EntitySnapshot = { id: 1, traits: { pos: { x: 9, y: 2 } } };
++        expect(diffEntitySnapshots(a, c)).toEqual({ addedTraits: [], removedTraits: ['tag'], changedTraits: ['pos'] });
++
++        expect(() => diffEntitySnapshots(null as any, b)).toThrow(Error);
++        expect(() => diffEntitySnapshots(a, undefined as any)).toThrow(Error);
++    });
++
++describe('edge cases', () => {
++    const AoSPos = trait(() => ({ x: 0, y: 0 }));
++    const Excl = relation({ exclusive: true, store: { weight: 0 } });
++    const NonExcl = relation({ store: { weight: 0 } });
++    const edgeRegistry = createTraitRegistry(['pos', AoSPos], ['excl', Excl], ['nonexcl', NonExcl]);
++    const world = createWorld();
++    beforeEach(() => world.reset());
++
++    it('AoS trait snapshot/rollback', () => {
++        const a = world.spawn(AoSPos({ x: 1, y: 2 }));
++        const snap = snapshotEntity(world, a, edgeRegistry);
++        expect(snap.traits['pos']).toEqual({ x: 1, y: 2 });
++        expect(snap.traits['pos']).not.toBe(a.get(AoSPos));
++        a.set(AoSPos, { x: 99, y: 99 });
++        rollbackEntity(world, a, edgeRegistry, snap);
++        expect(a.get(AoSPos)).toEqual({ x: 1, y: 2 });
++    });
++
++    it('exclusive relation rollback', () => {
++        const t1 = world.spawn();
++        const t2 = world.spawn();
++        const a = world.spawn(Excl(t1, { weight: 5 }));
++        const snap = snapshotEntity(world, a, edgeRegistry);
++        a.add(Excl(t2, { weight: 9 }));
++        expect(a.targetFor(Excl)).toBe(t2);
++        rollbackEntity(world, a, edgeRegistry, snap);
++        expect(a.targetFor(Excl)).toBe(t1);
++        expect(a.get(Excl(t1))!.weight).toBe(5);
++    });
++
++    it('non-exclusive rollback removes undesired targets and updates data', () => {
++        const t1 = world.spawn();
++        const t2 = world.spawn();
++        const t3 = world.spawn();
++        const a = world.spawn(NonExcl(t1, { weight: 1 }), NonExcl(t2, { weight: 2 }));
++        const snap = snapshotEntity(world, a, edgeRegistry);
++        a.add(NonExcl(t3, { weight: 3 }));
++        a.set(NonExcl(t1), { weight: 99 });
++        rollbackEntity(world, a, edgeRegistry, snap);
++        const targets = a.targetsFor(NonExcl);
++        expect(targets).toHaveLength(2);
++        expect(targets).toContain(t1);
++        expect(targets).toContain(t2);
++        expect(a.get(NonExcl(t1))!.weight).toBe(1);
++        expect(a.get(NonExcl(t2))!.weight).toBe(2);
++    });
++
++    it('rollbackWorld recreates relations pointing to the world entity', () => {
++        const worldEntity = world.entities[0]!;
++        const a = world.spawn(NonExcl(worldEntity, { weight: 7 }));
++        const snap = snapshotWorld(world, edgeRegistry);
++        rollbackWorld(world, edgeRegistry, snap);
++        const newA = world.entities.find((e) => e.id() === a.id());
++        expect(newA).toBeDefined();
++        expect(newA!.targetsFor(NonExcl)).toContain(world.entities[0]);
++        expect(newA!.get(NonExcl(world.entities[0]!))!.weight).toBe(7);
++    });
++
++    it('rollbackWorld recreates exclusive relations', () => {
++        const t = world.spawn();
++        const a = world.spawn(Excl(t, { weight: 5 }));
++        const snap = snapshotWorld(world, edgeRegistry);
++        rollbackWorld(world, edgeRegistry, snap);
++        const newA = world.entities.find((e) => e.id() === a.id());
++        expect(newA!.targetFor(Excl)!.id()).toBe(t.id());
++        expect(newA!.get(Excl(world.entities.find((e) => e.id() === t.id())!))!.weight).toBe(5);
++    });
++
++    it('diffWorldSnapshots sorts arrays ascending', () => {
++        const a = world.spawn(AoSPos({ x: 1, y: 2 }));
++        const b = world.spawn(AoSPos({ x: 3, y: 4 }));
++        const snap = snapshotWorld(world, edgeRegistry);
++        const changed = JSON.parse(JSON.stringify(snap));
++        changed.entities[0].traits['pos'] = { x: 9, y: 4 }; // b
++        changed.entities[1].traits['pos'] = { x: 9, y: 4 }; // a
++        const diff = diffWorldSnapshots(snap, changed);
++        expect(diff.changed).toEqual([a.id(), b.id()].sort((x, y) => x - y));
++    });
++});
++});

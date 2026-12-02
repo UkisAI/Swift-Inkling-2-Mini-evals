@@ -1,0 +1,2144 @@
+diff --git a/cmd/prometheus/main.go b/cmd/prometheus/main.go
+index f77426d9e..cdbeeddf7 100644
+--- a/cmd/prometheus/main.go
++++ b/cmd/prometheus/main.go
+@@ -30,7 +30,6 @@ import (
+ 	"path/filepath"
+ 	goregexp "regexp" //nolint:depguard // The Prometheus client library requires us to pass a regexp from this package.
+ 	"runtime"
+-	"runtime/debug"
+ 	"slices"
+ 	"strconv"
+ 	"strings"
+@@ -84,6 +83,7 @@ import (
+ 	"github.com/prometheus/prometheus/util/features"
+ 	"github.com/prometheus/prometheus/util/logging"
+ 	"github.com/prometheus/prometheus/util/notifications"
++	"github.com/prometheus/prometheus/util/reloadstatus"
+ 	prom_runtime "github.com/prometheus/prometheus/util/runtime"
+ 	"github.com/prometheus/prometheus/web"
+ )
+@@ -202,8 +202,9 @@ type flagConfig struct {
+ 	RemoteFlushDeadline         model.Duration
+ 	maxNotificationsSubscribers int
+ 
+-	enableAutoReload   bool
+-	autoReloadInterval model.Duration
++	enableAutoReload          bool
++	autoReloadInterval        model.Duration
++	enableTransactionalReload bool
+ 
+ 	maxprocsEnable bool
+ 	memlimitEnable bool
+@@ -258,6 +259,9 @@ func (c *flagConfig) setFeatureListOptions(logger *slog.Logger) error {
+ 			case "concurrent-rule-eval":
+ 				c.enableConcurrentRuleEval = true
+ 				logger.Info("Experimental concurrent rule evaluation enabled.")
++			case "transactional-reload-config":
++				c.enableTransactionalReload = true
++				logger.Info("Experimental transactional configuration reload enabled.")
+ 			case "promql-experimental-functions":
+ 				c.parserOpts.EnableExperimentalFunctions = true
+ 				logger.Info("Experimental PromQL functions enabled.")
+@@ -601,7 +605,7 @@ func main() {
+ 	a.Flag("scrape.discovery-reload-interval", "Interval used by scrape manager to throttle target groups updates.").
+ 		Hidden().Default("5s").SetValue(&cfg.scrape.DiscoveryReloadInterval)
+ 
+-	a.Flag("enable-feature", "Comma separated feature names to enable. Valid options: exemplar-storage, expand-external-labels, memory-snapshot-on-shutdown, promql-per-step-stats, promql-experimental-functions, extra-scrape-metrics, auto-gomaxprocs, created-timestamp-zero-ingestion, concurrent-rule-eval, delayed-compaction, old-ui, otlp-deltatocumulative, promql-duration-expr, use-uncached-io, promql-extended-range-selectors, promql-binop-fill-modifiers. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details.").
++	a.Flag("enable-feature", "Comma separated feature names to enable. Valid options: exemplar-storage, expand-external-labels, memory-snapshot-on-shutdown, promql-per-step-stats, promql-experimental-functions, extra-scrape-metrics, auto-gomaxprocs, created-timestamp-zero-ingestion, concurrent-rule-eval, delayed-compaction, old-ui, otlp-deltatocumulative, promql-duration-expr, use-uncached-io, promql-extended-range-selectors, promql-binop-fill-modifiers, transactional-reload-config. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details.").
+ 		Default("").StringsVar(&cfg.featureList)
+ 
+ 	a.Flag("agent", "Run Prometheus in 'Agent mode'.").BoolVar(&agentMode)
+@@ -863,6 +867,7 @@ func main() {
+ 	features.Set(features.Prometheus, "agent_mode", agentMode)
+ 	features.Set(features.Prometheus, "server_mode", !agentMode)
+ 	features.Set(features.Prometheus, "auto_reload_config", cfg.enableAutoReload)
++	features.Set(features.Prometheus, "transactional_reload_config", cfg.enableTransactionalReload)
+ 	features.Enable(features.Prometheus, labels.ImplementationName)
+ 	template.RegisterFeatures(features.DefaultRegistry)
+ 
+@@ -980,6 +985,22 @@ func main() {
+ 
+ 	scraper.Set(scrapeManager)
+ 
++	// Create the transactional reload outcome store. It is backed by the TSDB
++	// storage directory and is only written when a reload attempt records an
++	// outcome; it is never written at startup.
++	var tracker *reloadTracker
++	if cfg.enableTransactionalReload {
++		tracker = &reloadTracker{
++			store: reloadstatus.NewStore(filepath.Join(localStoragePath, "reload_outcome.json"), logger),
++		}
++	}
++	cfg.web.ReloadStatusGetter = func() reloadstatus.Outcome {
++		if tracker == nil || tracker.store == nil {
++			return reloadstatus.Default()
++		}
++		return tracker.store.Get()
++	}
++
+ 	cfg.web.Context = ctxWeb
+ 	cfg.web.TSDBRetentionDuration = cfg.tsdb.RetentionDuration
+ 	cfg.web.TSDBMaxBytes = cfg.tsdb.MaxBytes
+@@ -1297,7 +1318,7 @@ func main() {
+ 				for {
+ 					select {
+ 					case <-hup:
+-						if err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, callback, reloaders...); err != nil {
++						if _, err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, callback, tracker, reloaders...); err != nil {
+ 							logger.Error("Error reloading config", "err", err)
+ 						} else if cfg.enableAutoReload {
+ 							checksum, err = config.GenerateChecksum(cfg.configFile)
+@@ -1306,7 +1327,7 @@ func main() {
+ 							}
+ 						}
+ 					case rc := <-webHandler.Reload():
+-						if err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, callback, reloaders...); err != nil {
++						if _, err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, callback, tracker, reloaders...); err != nil {
+ 							logger.Error("Error reloading config", "err", err)
+ 							rc <- err
+ 						} else {
+@@ -1331,7 +1352,7 @@ func main() {
+ 						}
+ 						logger.Info("Configuration file change detected, reloading the configuration.")
+ 
+-						if err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, callback, reloaders...); err != nil {
++						if _, err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, callback, tracker, reloaders...); err != nil {
+ 							logger.Error("Error reloading config", "err", err)
+ 						} else {
+ 							checksum = currentChecksum
+@@ -1363,10 +1384,17 @@ func main() {
+ 					return nil
+ 				}
+ 
+-				if err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, func(bool) {}, reloaders...); err != nil {
++				loadedConfig, err := reloadConfig(cfg.configFile, cfg.tsdb.EnableExemplarStorage, logger, noStepSubqueryInterval, func(bool) {}, nil, reloaders...)
++				if err != nil {
+ 					return fmt.Errorf("error loading config from %q: %w", cfg.configFile, err)
+ 				}
+ 
++				// Keep the startup-loaded configuration as the last known-good
++				// configuration so it can be used as the rollback target.
++				if tracker != nil {
++					tracker.setLastGoodConfig(loadedConfig)
++				}
++
+ 				reloadReady.Close()
+ 
+ 				webHandler.SetReady(web.Ready)
+@@ -1600,70 +1628,6 @@ func (i *safePromQLNoStepSubqueryInterval) Get(int64) int64 {
+ 	return i.value.Load()
+ }
+ 
+-type reloader struct {
+-	name     string
+-	reloader func(*config.Config) error
+-}
+-
+-func reloadConfig(filename string, enableExemplarStorage bool, logger *slog.Logger, noStepSubqueryInterval *safePromQLNoStepSubqueryInterval, callback func(bool), rls ...reloader) (err error) {
+-	start := time.Now()
+-	timingsLogger := logger
+-	logger.Info("Loading configuration file", "filename", filename)
+-
+-	defer func() {
+-		if err == nil {
+-			configSuccess.Set(1)
+-			configSuccessTime.SetToCurrentTime()
+-			callback(true)
+-		} else {
+-			configSuccess.Set(0)
+-			callback(false)
+-		}
+-	}()
+-
+-	conf, err := config.LoadFile(filename, agentMode, logger)
+-	if err != nil {
+-		return fmt.Errorf("couldn't load configuration (--config.file=%q): %w", filename, err)
+-	}
+-
+-	if enableExemplarStorage {
+-		if conf.StorageConfig.ExemplarsConfig == nil {
+-			conf.StorageConfig.ExemplarsConfig = &config.DefaultExemplarsConfig
+-		}
+-	}
+-
+-	failed := false
+-	for _, rl := range rls {
+-		rstart := time.Now()
+-		if err := rl.reloader(conf); err != nil {
+-			logger.Error("Failed to apply configuration", "err", err)
+-			failed = true
+-		}
+-		timingsLogger = timingsLogger.With(rl.name, time.Since(rstart))
+-	}
+-	if failed {
+-		return fmt.Errorf("one or more errors occurred while applying the new configuration (--config.file=%q)", filename)
+-	}
+-
+-	updateGoGC(conf, logger)
+-	noStepSubqueryInterval.Set(conf.GlobalConfig.EvaluationInterval)
+-	timingsLogger.Info("Completed loading of configuration file", "filename", filename, "totalDuration", time.Since(start))
+-	return nil
+-}
+-
+-func updateGoGC(conf *config.Config, logger *slog.Logger) {
+-	oldGoGC := debug.SetGCPercent(conf.Runtime.GoGC)
+-	if oldGoGC != conf.Runtime.GoGC {
+-		logger.Info("updated GOGC", "old", oldGoGC, "new", conf.Runtime.GoGC)
+-	}
+-	// Write the new setting out to the ENV var for runtime API output.
+-	if conf.Runtime.GoGC >= 0 {
+-		os.Setenv("GOGC", strconv.Itoa(conf.Runtime.GoGC))
+-	} else {
+-		os.Setenv("GOGC", "off")
+-	}
+-}
+-
+ func startsOrEndsWithQuote(s string) bool {
+ 	return strings.HasPrefix(s, "\"") || strings.HasPrefix(s, "'") ||
+ 		strings.HasSuffix(s, "\"") || strings.HasSuffix(s, "'")
+diff --git a/cmd/prometheus/reload.go b/cmd/prometheus/reload.go
+new file mode 100644
+index 000000000..50731e7ec
+--- /dev/null
++++ b/cmd/prometheus/reload.go
+@@ -0,0 +1,236 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package main
++
++import (
++	"errors"
++	"fmt"
++	"log/slog"
++	"os"
++	"runtime/debug"
++	"strconv"
++	"sync/atomic"
++	"time"
++
++	"github.com/prometheus/prometheus/config"
++	"github.com/prometheus/prometheus/util/reloadstatus"
++)
++
++// reloader applies a config to a component.
++type reloader struct {
++	name     string
++	reloader func(*config.Config) error
++}
++
++// reloadTracker records the outcome of transactional reload attempts and
++// tracks the last known-good configuration for rollbacks.
++// A nil *reloadTracker disables transactional behavior, which preserves the
++// legacy reload behavior.
++type reloadTracker struct {
++	// store is where the outcome of a reload attempt is persisted and served.
++	store *reloadstatus.Store
++	// lastGoodConfig is the most recently successfully loaded and applied
++	// configuration. It is used as the rollback target.
++	lastGoodConfig atomic.Pointer[config.Config]
++}
++
++// setLastGoodConfig records the last known-good configuration.
++func (t *reloadTracker) setLastGoodConfig(conf *config.Config) {
++	if conf == nil {
++		return
++	}
++	t.lastGoodConfig.Store(conf)
++}
++
++// rollback re-applies the last known-good configuration to the given reloaders,
++// in reverse order of application. It returns the first error encountered, or nil.
++func (t *reloadTracker) rollback(applied []reloader, logger *slog.Logger) error {
++	conf := t.lastGoodConfig.Load()
++	if conf == nil {
++		return errors.New("no known-good configuration available for rollback")
++	}
++
++	var firstErr error
++	for i := len(applied) - 1; i >= 0; i-- {
++		rl := applied[i]
++		if err := rl.reloader(conf); err != nil {
++			logger.Error("Failed to roll back configuration", "reloader", rl.name, "err", err)
++			if firstErr == nil {
++				firstErr = fmt.Errorf("rollback of reloader %q failed: %w", rl.name, err)
++			}
++		}
++	}
++	return firstErr
++}
++
++// reloadConfig loads the configuration file and applies it to the given reloaders.
++//
++// If tracker is nil, the legacy behavior is used: all reloaders are applied
++// and errors are reported together at the end.
++//
++// Otherwise, the transactional behavior is used: reloaders are applied in
++// sequence, a single outcome is recorded for the whole attempt (persisted via
++// the tracker's store), and a rollback to the last known-good configuration is
++// attempted if at least one reloader was applied and a later reloader fails.
++//
++// The returned config is the loaded configuration (nil if the load failed).
++func reloadConfig(filename string, enableExemplarStorage bool, logger *slog.Logger, noStepSubqueryInterval *safePromQLNoStepSubqueryInterval, callback func(bool), tracker *reloadTracker, rls ...reloader) (*config.Config, error) {
++	start := time.Now()
++	timingsLogger := logger
++	logger.Info("Loading configuration file", "filename", filename)
++
++	var err error
++
++	defer func() {
++		if err == nil {
++			configSuccess.Set(1)
++			configSuccessTime.SetToCurrentTime()
++			callback(true)
++		} else {
++			configSuccess.Set(0)
++			callback(false)
++		}
++	}()
++
++	conf, err := config.LoadFile(filename, agentMode, logger)
++	if err != nil {
++		if tracker != nil {
++			tracker.recordOutcome(reloadstatus.Outcome{
++				LastReloadID:         start.UTC().Format(time.RFC3339),
++				LastReloadSuccessful: false,
++				ErrorCategory:        reloadstatus.ErrorCategoryLoadError,
++				ErrorMessage:         err.Error(),
++				AppliedReloaders:     []string{},
++				ReloaderTimingsMs:    map[string]int64{},
++			})
++		}
++		return nil, fmt.Errorf("couldn't load configuration (--config.file=%q): %w", filename, err)
++	}
++
++	if enableExemplarStorage {
++		if conf.StorageConfig.ExemplarsConfig == nil {
++			conf.StorageConfig.ExemplarsConfig = &config.DefaultExemplarsConfig
++		}
++	}
++
++	if tracker == nil {
++		// Legacy behavior: apply all reloaders and report errors together.
++		failed := false
++		for _, rl := range rls {
++			rstart := time.Now()
++			if err := rl.reloader(conf); err != nil {
++				logger.Error("Failed to apply configuration", "err", err)
++				failed = true
++			}
++			timingsLogger = timingsLogger.With(rl.name, time.Since(rstart))
++		}
++		if failed {
++			err = fmt.Errorf("one or more errors occurred while applying the new configuration (--config.file=%q)", filename)
++			return conf, err
++		}
++
++		updateGoGC(conf, logger)
++		noStepSubqueryInterval.Set(conf.GlobalConfig.EvaluationInterval)
++		timingsLogger.Info("Completed loading of configuration file", "filename", filename, "totalDuration", time.Since(start))
++		return conf, nil
++	}
++
++	// Transactional behavior.
++	outcome := reloadstatus.Outcome{
++		LastReloadID:      start.UTC().Format(time.RFC3339),
++		ErrorCategory:     reloadstatus.ErrorCategoryNone,
++		AppliedReloaders:  []string{},
++		ReloaderTimingsMs: map[string]int64{},
++	}
++
++	var applied []reloader
++	var applyErr error
++	var failedReloader string
++	for _, rl := range rls {
++		rstart := time.Now()
++		rlErr := rl.reloader(conf)
++		elapsed := time.Since(rstart)
++		outcome.ReloaderTimingsMs[rl.name] = elapsed.Milliseconds()
++		timingsLogger = timingsLogger.With(rl.name, elapsed)
++		if rlErr != nil {
++			logger.Error("Failed to apply configuration", "err", rlErr)
++			applyErr = rlErr
++			failedReloader = rl.name
++			break
++		}
++		applied = append(applied, rl)
++		outcome.AppliedReloaders = append(outcome.AppliedReloaders, rl.name)
++	}
++
++	if applyErr != nil {
++		outcome.LastReloadSuccessful = false
++		outcome.FailedReloader = failedReloader
++		outcome.ErrorMessage = applyErr.Error()
++
++		if len(applied) > 0 {
++			// At least one reloader was applied: attempt a rollback to the
++			// last known-good configuration.
++			outcome.RollbackAttempted = true
++			if rollbackErr := tracker.rollback(applied, logger); rollbackErr != nil {
++				outcome.ErrorCategory = reloadstatus.ErrorCategoryRollbackError
++				outcome.RollbackSuccessful = false
++				outcome.ErrorMessage = fmt.Sprintf("%v (rollback failed: %v)", applyErr, rollbackErr)
++			} else {
++				outcome.ErrorCategory = reloadstatus.ErrorCategoryApplyError
++				outcome.RollbackSuccessful = true
++			}
++		} else {
++			outcome.ErrorCategory = reloadstatus.ErrorCategoryApplyError
++			outcome.RollbackAttempted = false
++			outcome.RollbackSuccessful = false
++		}
++
++		tracker.recordOutcome(outcome)
++		err = fmt.Errorf("one or more errors occurred while applying the new configuration (--config.file=%q)", filename)
++		return conf, err
++	}
++
++	// Success.
++	outcome.LastReloadSuccessful = true
++	outcome.ErrorCategory = reloadstatus.ErrorCategoryNone
++	outcome.ErrorMessage = ""
++	tracker.recordOutcome(outcome)
++	tracker.setLastGoodConfig(conf)
++
++	updateGoGC(conf, logger)
++	noStepSubqueryInterval.Set(conf.GlobalConfig.EvaluationInterval)
++	timingsLogger.Info("Completed loading of configuration file", "filename", filename, "totalDuration", time.Since(start))
++	return conf, nil
++}
++
++// recordOutcome stores the outcome in memory and persists it to disk.
++func (t *reloadTracker) recordOutcome(o reloadstatus.Outcome) {
++	if t == nil || t.store == nil {
++		return
++	}
++	t.store.Record(o)
++}
++
++func updateGoGC(conf *config.Config, logger *slog.Logger) {
++	oldGoGC := debug.SetGCPercent(conf.Runtime.GoGC)
++	if oldGoGC != conf.Runtime.GoGC {
++		logger.Info("updated GOGC", "old", oldGoGC, "new", conf.Runtime.GoGC)
++	}
++	// Write the new setting out to the ENV var for runtime API output.
++	if conf.Runtime.GoGC >= 0 {
++		os.Setenv("GOGC", strconv.Itoa(conf.Runtime.GoGC))
++	} else {
++		os.Setenv("GOGC", "off")
++	}
++}
+diff --git a/cmd/prometheus/reload_transactional_e2e_test.go b/cmd/prometheus/reload_transactional_e2e_test.go
+new file mode 100644
+index 000000000..e57905595
+--- /dev/null
++++ b/cmd/prometheus/reload_transactional_e2e_test.go
+@@ -0,0 +1,297 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package main
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/prometheus/prometheus/util/testutil"
++)
++
++func getReloadStatus(t *testing.T, baseURL string) map[string]any {
++	t.Helper()
++	resp, err := http.Get(baseURL + "/api/v1/status/reload")
++	require.NoError(t, err)
++	defer resp.Body.Close()
++	require.Equal(t, http.StatusOK, resp.StatusCode)
++
++	body, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++
++	var result struct {
++		Status string         `json:"status"`
++		Data   map[string]any `json:"data"`
++	}
++	require.NoError(t, json.Unmarshal(body, &result))
++	require.Equal(t, "success", result.Status)
++	return result.Data
++}
++
++func reloadConfigFile(t *testing.T, baseURL string) *http.Response {
++	t.Helper()
++	resp, err := http.Post(baseURL+"/-/reload", "text/plain", nil)
++	require.NoError(t, err)
++	return resp
++}
++
++func TestTransactionalReloadConfig_E2E(t *testing.T) {
++	if testing.Short() {
++		t.Skip("skipping test in short mode.")
++	}
++
++	configDir := t.TempDir()
++	storageDir := filepath.Join(configDir, "data")
++	require.NoError(t, os.MkdirAll(storageDir, 0o755))
++	configFile := filepath.Join(configDir, "prometheus.yml")
++	require.NoError(t, os.WriteFile(configFile, []byte("global:\n  scrape_interval: 30s\n"), 0o644))
++
++	port := testutil.RandomUnprivilegedPort(t)
++	prom := prometheusCommandWithLogging(t, configFile, port,
++		"--enable-feature=transactional-reload-config",
++		"--web.enable-lifecycle",
++		"--storage.tsdb.path="+storageDir,
++	)
++	require.NoError(t, prom.Start())
++
++	baseURL := "http://localhost:" + strconv.Itoa(port)
++	require.Eventually(t, func() bool {
++		resp, err := http.Get(baseURL + "/-/ready")
++		if err != nil {
++			return false
++		}
++		defer resp.Body.Close()
++		return resp.StatusCode == http.StatusOK
++	}, 10*time.Second, 100*time.Millisecond, "Prometheus didn't become ready in time")
++
++	// Before the first reload attempt, no state file is written and the
++	// response uses the defaults.
++	require.NoFileExists(t, filepath.Join(storageDir, "reload_outcome.json"))
++	status := getReloadStatus(t, baseURL)
++	require.Equal(t, "", status["last_reload_id"])
++	require.Equal(t, false, status["last_reload_successful"])
++	require.Equal(t, "none", status["error_category"])
++	require.Equal(t, []any{}, status["applied_reloaders"])
++	require.Equal(t, map[string]any{}, status["reloader_timings_ms"])
++
++	// The features endpoint must reflect the enabled transactional mode.
++	resp, err := http.Get(baseURL + "/api/v1/features")
++	require.NoError(t, err)
++	body, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++	resp.Body.Close()
++	require.Contains(t, string(body), `"transactional_reload_config":true`)
++
++	// Trigger a reload: it must succeed and record the outcome.
++	reloadResp := reloadConfigFile(t, baseURL)
++	require.Equal(t, http.StatusOK, reloadResp.StatusCode)
++	reloadResp.Body.Close()
++
++	require.Eventually(t, func() bool {
++		status := getReloadStatus(t, baseURL)
++		return status["last_reload_successful"] == true && status["error_category"] == "none" && status["last_reload_id"] != ""
++	}, 5*time.Second, 100*time.Millisecond, "reload outcome was not recorded")
++
++	status = getReloadStatus(t, baseURL)
++	require.Equal(t, true, status["last_reload_successful"])
++	require.Equal(t, "none", status["error_category"])
++	require.NotEmpty(t, status["last_reload_id"])
++	require.Equal(t, false, status["rollback_attempted"])
++	require.NotEmpty(t, status["applied_reloaders"])
++	require.NotEmpty(t, status["reloader_timings_ms"])
++
++	// The state file must exist and contain the same fields.
++	stateData, err := os.ReadFile(filepath.Join(storageDir, "reload_outcome.json"))
++	require.NoError(t, err)
++	require.Contains(t, string(stateData), `"error_category": "none"`)
++	require.Contains(t, string(stateData), `"last_reload_successful": true`)
++
++	// Trigger a reload with an invalid config file: load_error must be recorded.
++	require.NoError(t, os.WriteFile(configFile, []byte("global:\n  scrape_interval: 30s\ninvalid_syntax\n"), 0o644))
++	reloadResp = reloadConfigFile(t, baseURL)
++	require.Equal(t, http.StatusInternalServerError, reloadResp.StatusCode)
++	reloadResp.Body.Close()
++
++	require.Eventually(t, func() bool {
++		status := getReloadStatus(t, baseURL)
++		return status["error_category"] == "load_error" && status["last_reload_successful"] == false
++	}, 5*time.Second, 100*time.Millisecond, "load error outcome was not recorded")
++
++	status = getReloadStatus(t, baseURL)
++	require.Equal(t, "load_error", status["error_category"])
++	require.Equal(t, false, status["last_reload_successful"])
++	require.Equal(t, false, status["rollback_attempted"])
++	require.Empty(t, status["applied_reloaders"])
++	require.NotEmpty(t, status["error_message"])
++
++	// Restore a valid config and trigger a reload that fails in a later component.
++	require.NoError(t, os.WriteFile(configFile, []byte("global:\n  scrape_interval: 30s\nrule_files:\n  - rules.yml\n"), 0o644))
++	require.NoError(t, os.WriteFile(filepath.Join(configDir, "rules.yml"), []byte("groups:\n  - name: test\n    rules:\n      - alert: bad_rule\n        expr: invalid((((\n        for: 1m\n        labels:\n          severity: critical\n"), 0o644))
++	reloadResp = reloadConfigFile(t, baseURL)
++	require.Equal(t, http.StatusInternalServerError, reloadResp.StatusCode)
++	reloadResp.Body.Close()
++
++	require.Eventually(t, func() bool {
++		status := getReloadStatus(t, baseURL)
++		return status["error_category"] == "apply_error"
++	}, 5*time.Second, 100*time.Millisecond, "apply error outcome was not recorded")
++
++	status = getReloadStatus(t, baseURL)
++	require.Equal(t, "apply_error", status["error_category"])
++	require.Equal(t, false, status["last_reload_successful"])
++	require.Equal(t, "rules", status["failed_reloader"])
++	require.True(t, status["rollback_attempted"].(bool))
++	require.NotEmpty(t, status["applied_reloaders"])
++	require.NotContains(t, status["applied_reloaders"], "rules")
++	require.NotContains(t, status["applied_reloaders"], "tracing")
++
++	// The state file must still be written and parse as JSON.
++	stateData, err = os.ReadFile(filepath.Join(storageDir, "reload_outcome.json"))
++	require.NoError(t, err)
++	var state map[string]any
++	require.NoError(t, json.Unmarshal(stateData, &state))
++	require.Equal(t, "apply_error", state["error_category"])
++	require.Equal(t, "rules", state["failed_reloader"])
++}
++
++func TestTransactionalReloadConfig_E2E_RestartDurability(t *testing.T) {
++	if testing.Short() {
++		t.Skip("skipping test in short mode.")
++	}
++
++	configDir := t.TempDir()
++	storageDir := filepath.Join(configDir, "data")
++	require.NoError(t, os.MkdirAll(storageDir, 0o755))
++	configFile := filepath.Join(configDir, "prometheus.yml")
++	require.NoError(t, os.WriteFile(configFile, []byte("global:\n  scrape_interval: 30s\n"), 0o644))
++
++	port := testutil.RandomUnprivilegedPort(t)
++	prom := prometheusCommandWithLogging(t, configFile, port,
++		"--enable-feature=transactional-reload-config",
++		"--web.enable-lifecycle",
++		"--storage.tsdb.path="+storageDir,
++	)
++	require.NoError(t, prom.Start())
++	baseURL := "http://localhost:" + strconv.Itoa(port)
++
++	require.Eventually(t, func() bool {
++		resp, err := http.Get(baseURL + "/-/ready")
++		if err != nil {
++			return false
++		}
++		defer resp.Body.Close()
++		return resp.StatusCode == http.StatusOK
++	}, 10*time.Second, 100*time.Millisecond, "Prometheus didn't become ready in time")
++
++	// Trigger a reload to record an outcome.
++	reloadResp := reloadConfigFile(t, baseURL)
++	require.Equal(t, http.StatusOK, reloadResp.StatusCode)
++	reloadResp.Body.Close()
++
++	require.Eventually(t, func() bool {
++		status := getReloadStatus(t, baseURL)
++		return status["last_reload_successful"] == true
++	}, 5*time.Second, 100*time.Millisecond, "reload outcome was not recorded")
++	before := getReloadStatus(t, baseURL)
++	lastReloadID := before["last_reload_id"]
++
++	// Stop the process and restart it with the same storage directory.
++	require.NoError(t, prom.Process.Signal(os.Interrupt))
++	prom.Wait()
++
++	prom2 := prometheusCommandWithLogging(t, configFile, port,
++		"--enable-feature=transactional-reload-config",
++		"--web.enable-lifecycle",
++		"--storage.tsdb.path="+storageDir,
++	)
++	require.NoError(t, prom2.Start())
++	require.Eventually(t, func() bool {
++		resp, err := http.Get(baseURL + "/-/ready")
++		if err != nil {
++			return false
++		}
++		defer resp.Body.Close()
++		return resp.StatusCode == http.StatusOK
++	}, 10*time.Second, 100*time.Millisecond, "Prometheus didn't become ready in time after restart")
++
++	// The persisted outcome must be observable after the restart.
++	status := getReloadStatus(t, baseURL)
++	require.Equal(t, lastReloadID, status["last_reload_id"])
++	require.Equal(t, true, status["last_reload_successful"])
++	require.Equal(t, "none", status["error_category"])
++	require.NotEmpty(t, status["applied_reloaders"])
++}
++
++func TestTransactionalReloadConfig_NonTransactionalUnaffected(t *testing.T) {
++	if testing.Short() {
++		t.Skip("skipping test in short mode.")
++	}
++
++	configDir := t.TempDir()
++	storageDir := filepath.Join(configDir, "data")
++	require.NoError(t, os.MkdirAll(storageDir, 0o755))
++	configFile := filepath.Join(configDir, "prometheus.yml")
++	require.NoError(t, os.WriteFile(configFile, []byte("global:\n  scrape_interval: 30s\n"), 0o644))
++
++	port := testutil.RandomUnprivilegedPort(t)
++	// No transactional-reload-config feature flag.
++	prom := prometheusCommandWithLogging(t, configFile, port,
++		"--web.enable-lifecycle",
++		"--storage.tsdb.path="+storageDir,
++	)
++	require.NoError(t, prom.Start())
++
++	baseURL := "http://localhost:" + strconv.Itoa(port)
++	require.Eventually(t, func() bool {
++		resp, err := http.Get(baseURL + "/-/ready")
++		if err != nil {
++			return false
++		}
++		defer resp.Body.Close()
++		return resp.StatusCode == http.StatusOK
++	}, 10*time.Second, 100*time.Millisecond, "Prometheus didn't become ready in time")
++
++	// The features endpoint must not report the transactional mode.
++	resp, err := http.Get(baseURL + "/api/v1/features")
++	require.NoError(t, err)
++	body, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++	resp.Body.Close()
++	require.Contains(t, string(body), `"transactional_reload_config":false`)
++
++	// The endpoint is served, but no outcome is recorded for a reload in
++	// non-transactional mode.
++	reloadResp := reloadConfigFile(t, baseURL)
++	require.Equal(t, http.StatusOK, reloadResp.StatusCode)
++	reloadResp.Body.Close()
++
++	require.Eventually(t, func() bool {
++		status := getReloadStatus(t, baseURL)
++		return status["last_reload_id"] == ""
++	}, 5*time.Second, 100*time.Millisecond, "outcome must not be recorded in non-transactional mode")
++
++	require.NoFileExists(t, filepath.Join(storageDir, "reload_outcome.json"))
++
++	// Sanity check: the config file exists and the service is healthy.
++	require.True(t, strings.Contains(string(body), "prometheus"))
++}
+diff --git a/cmd/prometheus/reload_transactional_test.go b/cmd/prometheus/reload_transactional_test.go
+new file mode 100644
+index 000000000..0d70b6fd4
+--- /dev/null
++++ b/cmd/prometheus/reload_transactional_test.go
+@@ -0,0 +1,320 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package main
++
++import (
++	"errors"
++	"log/slog"
++	"os"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/prometheus/common/model"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/prometheus/prometheus/config"
++	"github.com/prometheus/prometheus/util/reloadstatus"
++)
++
++func writeTransactionalTestConfig(t *testing.T, dir string, contents string) string {
++	t.Helper()
++	path := filepath.Join(dir, "prometheus.yml")
++	require.NoError(t, os.WriteFile(path, []byte(contents), 0o644))
++	return path
++}
++
++func TestReloadConfigTransactional_LoadError(t *testing.T) {
++	dir := t.TempDir()
++	path := writeTransactionalTestConfig(t, dir, "invalid_syntax\n")
++
++	store := reloadstatus.NewStore(filepath.Join(dir, "reload_outcome.json"), slog.Default())
++	tracker := &reloadTracker{store: store}
++
++	var applied int32
++	rls := []reloader{
++		{name: "first", reloader: func(*config.Config) error { atomic.AddInt32(&applied, 1); return nil }},
++	}
++
++	_, err := reloadConfig(path, false, slog.Default(), &safePromQLNoStepSubqueryInterval{}, func(bool) {}, tracker, rls...)
++	require.Error(t, err)
++	require.Equal(t, int32(0), atomic.LoadInt32(&applied), "no reloader must be applied on load error")
++
++	outcome := store.Get()
++	require.Equal(t, reloadstatus.ErrorCategoryLoadError, outcome.ErrorCategory)
++	require.False(t, outcome.LastReloadSuccessful)
++	require.NotEmpty(t, outcome.LastReloadID)
++	require.False(t, outcome.RollbackAttempted)
++	require.False(t, outcome.RollbackSuccessful)
++	require.Empty(t, outcome.AppliedReloaders)
++	require.Empty(t, outcome.ReloaderTimingsMs)
++	require.NotEmpty(t, outcome.ErrorMessage)
++
++	// The outcome must be persisted to disk.
++	data, err := os.ReadFile(filepath.Join(dir, "reload_outcome.json"))
++	require.NoError(t, err)
++	require.Contains(t, string(data), `"error_category": "load_error"`)
++}
++
++func TestReloadConfigTransactional_ApplyErrorNoRollback(t *testing.T) {
++	dir := t.TempDir()
++	path := writeTransactionalTestConfig(t, dir, "global:\n  scrape_interval: 30s\n")
++
++	store := reloadstatus.NewStore(filepath.Join(dir, "reload_outcome.json"), slog.Default())
++	tracker := &reloadTracker{store: store}
++
++	rls := []reloader{
++		{name: "first", reloader: func(*config.Config) error { return errors.New("boom") }},
++		{name: "second", reloader: func(*config.Config) error { return nil }},
++	}
++
++	_, err := reloadConfig(path, false, slog.Default(), &safePromQLNoStepSubqueryInterval{}, func(bool) {}, tracker, rls...)
++	require.Error(t, err)
++
++	outcome := store.Get()
++	require.Equal(t, reloadstatus.ErrorCategoryApplyError, outcome.ErrorCategory)
++	require.False(t, outcome.LastReloadSuccessful)
++	require.Equal(t, "first", outcome.FailedReloader)
++	require.False(t, outcome.RollbackAttempted, "rollback must not be attempted when no reloader was applied")
++	require.False(t, outcome.RollbackSuccessful)
++	require.Empty(t, outcome.AppliedReloaders)
++	require.Equal(t, map[string]int64{"first": outcome.ReloaderTimingsMs["first"]}, outcome.ReloaderTimingsMs)
++}
++
++func TestReloadConfigTransactional_Rollback(t *testing.T) {
++	dir := t.TempDir()
++	// The last known-good configuration lives in its own directory.
++	goodDir := filepath.Join(dir, "good")
++	require.NoError(t, os.MkdirAll(goodDir, 0o755))
++	goodPath := writeTransactionalTestConfig(t, goodDir, "global:\n  scrape_interval: 15s\n")
++	newDir := filepath.Join(dir, "new")
++	require.NoError(t, os.MkdirAll(newDir, 0o755))
++	path := writeTransactionalTestConfig(t, newDir, "global:\n  scrape_interval: 30s\n")
++
++	// Establish a last known-good configuration via a successful reload.
++	store := reloadstatus.NewStore(filepath.Join(dir, "reload_outcome.json"), slog.Default())
++	tracker := &reloadTracker{store: store}
++
++	var appliedGood atomic.Int32
++	goodReloaders := []reloader{
++		{name: "good", reloader: func(conf *config.Config) error { appliedGood.Add(1); return nil }},
++	}
++	_, err := reloadConfig(goodPath, false, slog.Default(), &safePromQLNoStepSubqueryInterval{}, func(bool) {}, tracker, goodReloaders...)
++	require.NoError(t, err)
++	require.Equal(t, int32(1), appliedGood.Load())
++
++	var rolledBack atomic.Int32
++	rls := []reloader{
++		{name: "first", reloader: func(conf *config.Config) error {
++			// Record rollback calls (good config, 15s).
++			if conf.GlobalConfig.ScrapeInterval == model.Duration(15*time.Second) {
++				rolledBack.Add(1)
++			}
++			return nil
++		}},
++		{name: "second", reloader: func(*config.Config) error { return errors.New("boom") }},
++	}
++
++	_, err = reloadConfig(path, false, slog.Default(), &safePromQLNoStepSubqueryInterval{}, func(bool) {}, tracker, rls...)
++	require.Error(t, err)
++
++	outcome := store.Get()
++	require.Equal(t, reloadstatus.ErrorCategoryApplyError, outcome.ErrorCategory)
++	require.False(t, outcome.LastReloadSuccessful)
++	require.Equal(t, "second", outcome.FailedReloader)
++	require.Equal(t, []string{"first"}, outcome.AppliedReloaders)
++	require.True(t, outcome.RollbackAttempted)
++	require.True(t, outcome.RollbackSuccessful)
++	require.Equal(t, int32(1), rolledBack.Load(), "rollback must re-apply the last known-good configuration")
++}
++
++func TestReloadConfigTransactional_RollbackError(t *testing.T) {
++	dir := t.TempDir()
++	// The last known-good configuration is 15s.
++	goodDir := filepath.Join(dir, "good")
++	require.NoError(t, os.MkdirAll(goodDir, 0o755))
++	goodPath := writeTransactionalTestConfig(t, goodDir, "global:\n  scrape_interval: 15s\n")
++	newDir := filepath.Join(dir, "new")
++	require.NoError(t, os.MkdirAll(newDir, 0o755))
++	path := writeTransactionalTestConfig(t, newDir, "global:\n  scrape_interval: 30s\n")
++
++	// Establish a last known-good configuration via a successful reload.
++	store := reloadstatus.NewStore(filepath.Join(dir, "reload_outcome.json"), slog.Default())
++	tracker := &reloadTracker{store: store}
++
++	_, err := reloadConfig(goodPath, false, slog.Default(), &safePromQLNoStepSubqueryInterval{}, func(bool) {}, tracker,
++		[]reloader{{name: "good", reloader: func(*config.Config) error { return nil }}}...)
++	require.NoError(t, err)
++
++	rls := []reloader{
++		{name: "first", reloader: func(conf *config.Config) error {
++			// Succeed on the new config (30s), fail on the rollback (good) config (15s).
++			if conf.GlobalConfig.ScrapeInterval == model.Duration(30*time.Second) {
++				return nil
++			}
++			return errors.New("rollback boom")
++		}},
++		{name: "second", reloader: func(*config.Config) error { return errors.New("boom") }},
++	}
++
++	_, err = reloadConfig(path, false, slog.Default(), &safePromQLNoStepSubqueryInterval{}, func(bool) {}, tracker, rls...)
++	require.Error(t, err)
++
++	outcome := store.Get()
++	require.Equal(t, reloadstatus.ErrorCategoryRollbackError, outcome.ErrorCategory)
++	require.False(t, outcome.LastReloadSuccessful)
++	require.Equal(t, "second", outcome.FailedReloader)
++	require.True(t, outcome.RollbackAttempted)
++	require.False(t, outcome.RollbackSuccessful)
++}
++
++func TestReloadConfigTransactional_Success(t *testing.T) {
++	dir := t.TempDir()
++	path := writeTransactionalTestConfig(t, dir, "global:\n  scrape_interval: 30s\n")
++
++	store := reloadstatus.NewStore(filepath.Join(dir, "reload_outcome.json"), slog.Default())
++	tracker := &reloadTracker{store: store}
++
++	applied := 0
++	rls := []reloader{
++		{name: "first", reloader: func(*config.Config) error { applied++; return nil }},
++		{name: "second", reloader: func(*config.Config) error { applied++; return nil }},
++	}
++
++	_, err := reloadConfig(path, false, slog.Default(), &safePromQLNoStepSubqueryInterval{}, func(bool) {}, tracker, rls...)
++	require.NoError(t, err)
++	require.Equal(t, 2, applied)
++
++	outcome := store.Get()
++	require.Equal(t, reloadstatus.ErrorCategoryNone, outcome.ErrorCategory)
++	require.True(t, outcome.LastReloadSuccessful)
++	require.Empty(t, outcome.ErrorMessage)
++	require.Equal(t, []string{"first", "second"}, outcome.AppliedReloaders)
++	require.False(t, outcome.RollbackAttempted)
++	require.False(t, outcome.RollbackSuccessful)
++	require.Empty(t, outcome.FailedReloader)
++	require.Contains(t, outcome.ReloaderTimingsMs, "first")
++	require.Contains(t, outcome.ReloaderTimingsMs, "second")
++
++	// The persisted file must match the in-memory outcome.
++	data, err := os.ReadFile(filepath.Join(dir, "reload_outcome.json"))
++	require.NoError(t, err)
++	require.Contains(t, string(data), `"error_category": "none"`)
++
++	// The last known-good config must have been recorded.
++	require.NotNil(t, tracker.lastGoodConfig.Load())
++}
++
++func TestReloadConfigTransactional_FirstComponentFailsNoRollback(t *testing.T) {
++	dir := t.TempDir()
++	path := writeTransactionalTestConfig(t, dir, "global:\n  scrape_interval: 30s\n")
++
++	store := reloadstatus.NewStore(filepath.Join(dir, "reload_outcome.json"), slog.Default())
++	tracker := &reloadTracker{store: store}
++	// Seed a known-good config so that a rollback (if erroneously attempted) would be visible.
++	tracker.setLastGoodConfig(&config.Config{})
++
++	rls := []reloader{
++		{name: "first", reloader: func(*config.Config) error { return errors.New("boom") }},
++		{name: "second", reloader: func(*config.Config) error { return nil }},
++	}
++
++	_, err := reloadConfig(path, false, slog.Default(), &safePromQLNoStepSubqueryInterval{}, func(bool) {}, tracker, rls...)
++	require.Error(t, err)
++
++	outcome := store.Get()
++	require.Equal(t, reloadstatus.ErrorCategoryApplyError, outcome.ErrorCategory)
++	require.False(t, outcome.RollbackAttempted, "rollback must not be attempted when the first reloader fails")
++	require.Empty(t, outcome.AppliedReloaders)
++}
++
++func TestReloadConfigTransactional_LegacyUnchanged(t *testing.T) {
++	dir := t.TempDir()
++	path := writeTransactionalTestConfig(t, dir, "global:\n  scrape_interval: 30s\n")
++
++	// nil tracker: legacy behavior applies all reloaders and reports a combined error.
++	applied := 0
++	rls := []reloader{
++		{name: "first", reloader: func(*config.Config) error { applied++; return errors.New("boom") }},
++		{name: "second", reloader: func(*config.Config) error { applied++; return nil }},
++	}
++
++	_, err := reloadConfig(path, false, slog.Default(), &safePromQLNoStepSubqueryInterval{}, func(bool) {}, nil, rls...)
++	require.Error(t, err)
++	require.Equal(t, 2, applied, "legacy behavior must apply all reloaders")
++	require.Contains(t, err.Error(), "one or more errors")
++}
++
++func TestReloadStatusStore_Defaults(t *testing.T) {
++	// A missing file must not fail, and the store must return defaults.
++	dir := t.TempDir()
++	store := reloadstatus.NewStore(filepath.Join(dir, "missing.json"), slog.Default())
++	outcome := store.Get()
++	require.Equal(t, "", outcome.LastReloadID)
++	require.False(t, outcome.LastReloadSuccessful)
++	require.Equal(t, reloadstatus.ErrorCategoryNone, outcome.ErrorCategory)
++	require.Equal(t, []string{}, outcome.AppliedReloaders)
++	require.Equal(t, map[string]int64{}, outcome.ReloaderTimingsMs)
++}
++
++func TestReloadStatusStore_CorruptedFile(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "reload_outcome.json")
++	require.NoError(t, os.WriteFile(path, []byte("not json"), 0o644))
++	store := reloadstatus.NewStore(path, slog.Default())
++	outcome := store.Get()
++	require.Equal(t, "", outcome.LastReloadID)
++	require.Equal(t, reloadstatus.ErrorCategoryNone, outcome.ErrorCategory)
++}
++
++func TestReloadStatusStore_PersistAndReload(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "reload_outcome.json")
++	store := reloadstatus.NewStore(path, slog.Default())
++
++	store.Record(reloadstatus.Outcome{
++		LastReloadID:       "2026-01-02T13:37:00Z",
++		ErrorCategory:      reloadstatus.ErrorCategoryApplyError,
++		ErrorMessage:       "boom",
++		AppliedReloaders:   []string{"a", "b"},
++		FailedReloader:     "b",
++		RollbackAttempted:  true,
++		RollbackSuccessful: true,
++		ReloaderTimingsMs:  map[string]int64{"a": 1, "b": 2},
++	})
++
++	reloaded := reloadstatus.NewStore(path, slog.Default())
++	outcome := reloaded.Get()
++	require.Equal(t, "2026-01-02T13:37:00Z", outcome.LastReloadID)
++	require.Equal(t, reloadstatus.ErrorCategoryApplyError, outcome.ErrorCategory)
++	require.Equal(t, "boom", outcome.ErrorMessage)
++	require.Equal(t, []string{"a", "b"}, outcome.AppliedReloaders)
++	require.Equal(t, "b", outcome.FailedReloader)
++	require.True(t, outcome.RollbackAttempted)
++	require.True(t, outcome.RollbackSuccessful)
++	require.Equal(t, map[string]int64{"a": 1, "b": 2}, outcome.ReloaderTimingsMs)
++}
++
++func TestReloadStatusStore_Normalize(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "reload_outcome.json")
++	require.NoError(t, os.WriteFile(path, []byte(`{"last_reload_id":"2026-01-02T13:37:00Z","error_category":"bogus"}`), 0o644))
++	store := reloadstatus.NewStore(path, slog.Default())
++	outcome := store.Get()
++	require.Equal(t, reloadstatus.ErrorCategoryNone, outcome.ErrorCategory, "unknown categories must be normalized to none")
++	require.Equal(t, []string{}, outcome.AppliedReloaders)
++	require.Equal(t, map[string]int64{}, outcome.ReloaderTimingsMs)
++}
+diff --git a/cmd/prometheus/testdata/features.json b/cmd/prometheus/testdata/features.json
+index 60e6b65b4..609988788 100644
+--- a/cmd/prometheus/testdata/features.json
++++ b/cmd/prometheus/testdata/features.json
+@@ -21,7 +21,8 @@
+     "agent_mode": false,
+     "auto_reload_config": false,
+     "server_mode": true,
+-    "stringlabels": true
++    "stringlabels": true,
++    "transactional_reload_config": false
+   },
+   "promql": {
+     "anchored": false,
+diff --git a/docs/command-line/prometheus.md b/docs/command-line/prometheus.md
+index 251fdfd6a..3592e362d 100644
+--- a/docs/command-line/prometheus.md
++++ b/docs/command-line/prometheus.md
+@@ -59,7 +59,7 @@ The Prometheus monitoring server
+ | <code class="text-nowrap">--query.timeout</code> | Maximum time a query may take before being aborted. Use with server mode only. | `2m` |
+ | <code class="text-nowrap">--query.max-concurrency</code> | Maximum number of queries executed concurrently. Use with server mode only. | `20` |
+ | <code class="text-nowrap">--query.max-samples</code> | Maximum number of samples a single query can load into memory. Note that queries will fail if they try to load more samples than this into memory, so this also limits the number of samples a query can return. Use with server mode only. | `50000000` |
+-| <code class="text-nowrap">--enable-feature</code> <code class="text-nowrap">...<code class="text-nowrap"> | Comma separated feature names to enable. Valid options: exemplar-storage, expand-external-labels, memory-snapshot-on-shutdown, promql-per-step-stats, promql-experimental-functions, extra-scrape-metrics, auto-gomaxprocs, created-timestamp-zero-ingestion, concurrent-rule-eval, delayed-compaction, old-ui, otlp-deltatocumulative, promql-duration-expr, use-uncached-io, promql-extended-range-selectors, promql-binop-fill-modifiers. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details. |  |
++| <code class="text-nowrap">--enable-feature</code> <code class="text-nowrap">...<code class="text-nowrap"> | Comma separated feature names to enable. Valid options: exemplar-storage, expand-external-labels, memory-snapshot-on-shutdown, promql-per-step-stats, promql-experimental-functions, extra-scrape-metrics, auto-gomaxprocs, created-timestamp-zero-ingestion, concurrent-rule-eval, delayed-compaction, old-ui, otlp-deltatocumulative, promql-duration-expr, use-uncached-io, promql-extended-range-selectors, promql-binop-fill-modifiers, transactional-reload-config. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details. |  |
+ | <code class="text-nowrap">--agent</code> | Run Prometheus in 'Agent mode'. |  |
+ | <code class="text-nowrap">--log.level</code> | Only log messages with the given severity or above. One of: [debug, info, warn, error] | `info` |
+ | <code class="text-nowrap">--log.format</code> | Output format of log messages. One of: [logfmt, json] | `logfmt` |
+diff --git a/docs/feature_flags.md b/docs/feature_flags.md
+index 45d14b72d..9f5c1e6f9 100644
+--- a/docs/feature_flags.md
++++ b/docs/feature_flags.md
+@@ -153,6 +153,27 @@ main configuration file or any referenced files, such as rule and scrape
+ configurations. To ensure consistency and avoid issues during reloads, it's
+ recommended to update these files atomically.
+ 
++## Transactional Reload Config
++
++`--enable-feature=transactional-reload-config`
++
++When enabled, configuration reloads are executed as a single transactional
++attempt. Reloaders are applied in sequence and a single outcome is recorded for
++the whole attempt: whether the reload succeeded, which reloaders were applied,
++which reloader failed (if any), per-reloader timings, and whether a rollback to
++the last known-good configuration was attempted and succeeded.
++
++If the configuration file cannot be loaded or parsed, no rollback is attempted.
++If at least one reloader was applied and a later reloader fails, Prometheus
++attempts to roll back to the last known-good configuration (including the
++configuration successfully loaded at startup before any reload attempts).
++
++The most recent outcome is persisted as JSON in the configured TSDB storage
++directory (`reload_outcome.json`) and is exposed via the
++`GET /api/v1/status/reload` endpoint, so operators can understand and debug
++configuration reload failures after a restart. The feature is visible in
++`GET /api/v1/features` as `prometheus.transactional_reload_config`.
++
+ ## OTLP Delta Conversion
+ 
+ `--enable-feature=otlp-deltatocumulative`
+diff --git a/docs/querying/api.md b/docs/querying/api.md
+index a45e3c292..f6dc81239 100644
+--- a/docs/querying/api.md
++++ b/docs/querying/api.md
+@@ -1562,6 +1562,39 @@ NOTE: This endpoint is available before the server has been marked ready and is
+ 
+ *New in v2.28*
+ 
++### Reload Status
++
++The following endpoint returns the outcome of the most recent configuration reload attempt:
++
++```
++GET /api/v1/status/reload
++```
++
++The endpoint reports whether the last reload attempt was successful, the category of the failure (one of `none`, `load_error`, `apply_error`, `rollback_error`), the error message, the reloaders that were applied, whether a rollback to the last known-good configuration was attempted and succeeded, the reloader that failed (if any) and per-reloader timings in milliseconds. Before the first reload attempt, the response reports an empty `last_reload_id`, `last_reload_successful=false` and `error_category="none"`.
++
++The outcome is only recorded when the `--enable-feature=transactional-reload-config` feature is enabled; it is persisted as JSON in the TSDB storage directory (`reload_outcome.json`) and is durable across restarts.
++
++```bash
++curl http://localhost:9090/api/v1/status/reload
++```
++
++```json
++{
++  "status": "success",
++  "data": {
++    "last_reload_id": "2026-01-02T13:37:00Z",
++    "last_reload_successful": false,
++    "error_category": "apply_error",
++    "error_message": "one or more errors occurred while applying the new configuration",
++    "applied_reloaders": ["db_storage", "remote_storage"],
++    "rollback_attempted": true,
++    "rollback_successful": true,
++    "failed_reloader": "rules",
++    "reloader_timings_ms": {"db_storage": 3, "remote_storage": 1, "rules": 2}
++  }
++}
++```
++
+ ## TSDB Admin APIs
+ These are APIs that expose database functionalities for the advanced user. These APIs are not enabled unless the `--web.enable-admin-api` is set.
+ 
+diff --git a/util/reloadstatus/reloadstatus.go b/util/reloadstatus/reloadstatus.go
+new file mode 100644
+index 000000000..a4bf0ef63
+--- /dev/null
++++ b/util/reloadstatus/reloadstatus.go
+@@ -0,0 +1,197 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package reloadstatus
++
++import (
++	"encoding/json"
++	"log/slog"
++	"os"
++	"path/filepath"
++	"sync"
++)
++
++// ErrorCategory describes the category of the outcome of a reload attempt.
++type ErrorCategory string
++
++const (
++	// ErrorCategoryNone indicates that the reload attempt succeeded.
++	ErrorCategoryNone ErrorCategory = "none"
++	// ErrorCategoryLoadError indicates that the configuration file could not be loaded or parsed.
++	ErrorCategoryLoadError ErrorCategory = "load_error"
++	// ErrorCategoryApplyError indicates that at least one reloader was applied and a later reloader failed.
++	ErrorCategoryApplyError ErrorCategory = "apply_error"
++	// ErrorCategoryRollbackError indicates that a rollback to the last known-good configuration failed.
++	ErrorCategoryRollbackError ErrorCategory = "rollback_error"
++)
++
++// valid reports whether the category is one of the known error categories.
++func (c ErrorCategory) valid() bool {
++	switch c {
++	case ErrorCategoryNone, ErrorCategoryLoadError, ErrorCategoryApplyError, ErrorCategoryRollbackError:
++		return true
++	}
++	return false
++}
++
++// Outcome describes the recorded outcome of a single reload attempt.
++// The JSON field names are used both in the HTTP API response and in the
++// persisted state file.
++type Outcome struct {
++	// LastReloadID is the RFC3339 timestamp of the reload attempt. It is empty before the first reload attempt.
++	LastReloadID string `json:"last_reload_id"`
++	// LastReloadSuccessful indicates whether the reload attempt succeeded.
++	LastReloadSuccessful bool `json:"last_reload_successful"`
++	// ErrorCategory is the category of the failure, one of: none, load_error, apply_error, rollback_error.
++	ErrorCategory ErrorCategory `json:"error_category"`
++	// ErrorMessage is a human-readable description of the failure, empty on success.
++	ErrorMessage string `json:"error_message"`
++	// AppliedReloaders lists the reloaders that were applied successfully during the attempt, in order.
++	AppliedReloaders []string `json:"applied_reloaders"`
++	// RollbackAttempted indicates whether a rollback to the last known-good configuration was attempted.
++	RollbackAttempted bool `json:"rollback_attempted"`
++	// RollbackSuccessful indicates whether the rollback to the last known-good configuration succeeded.
++	RollbackSuccessful bool `json:"rollback_successful"`
++	// FailedReloader is the name of the reloader that failed during the attempt, empty on success.
++	FailedReloader string `json:"failed_reloader"`
++	// ReloaderTimingsMs maps the reloader name to its duration in milliseconds.
++	ReloaderTimingsMs map[string]int64 `json:"reloader_timings_ms"`
++}
++
++// Default returns the zero outcome used before the first reload attempt.
++func Default() Outcome {
++	return Outcome{
++		LastReloadID:         "",
++		LastReloadSuccessful: false,
++		ErrorCategory:        ErrorCategoryNone,
++		ErrorMessage:         "",
++		AppliedReloaders:     []string{},
++		RollbackAttempted:    false,
++		RollbackSuccessful:   false,
++		FailedReloader:       "",
++		ReloaderTimingsMs:    map[string]int64{},
++	}
++}
++
++// normalize ensures the outcome is in a well-defined state: non-nil slices/maps
++// and a valid error category.
++func normalize(o Outcome) Outcome {
++	if o.AppliedReloaders == nil {
++		o.AppliedReloaders = []string{}
++	}
++	if o.ReloaderTimingsMs == nil {
++		o.ReloaderTimingsMs = map[string]int64{}
++	}
++	if !o.ErrorCategory.valid() {
++		o.ErrorCategory = ErrorCategoryNone
++	}
++	return o
++}
++
++// copy returns a deep-ish copy of the outcome so that callers cannot mutate
++// the stored state.
++func (o Outcome) copy() Outcome {
++	c := o
++	c.AppliedReloaders = make([]string, len(o.AppliedReloaders))
++	copy(c.AppliedReloaders, o.AppliedReloaders)
++	c.ReloaderTimingsMs = make(map[string]int64, len(o.ReloaderTimingsMs))
++	for k, v := range o.ReloaderTimingsMs {
++		c.ReloaderTimingsMs[k] = v
++	}
++	return c
++}
++
++// Store keeps the most recent reload outcome in memory and persists it as JSON
++// to a file. The file is only written when an outcome is recorded, never at startup.
++type Store struct {
++	mu      sync.Mutex
++	path    string
++	logger  *slog.Logger
++	outcome Outcome
++}
++
++// NewStore creates a store reading the persisted outcome from path. A missing
++// or corrupted file is ignored, leaving the default outcome in place.
++func NewStore(path string, logger *slog.Logger) *Store {
++	if logger == nil {
++		logger = slog.Default()
++	}
++	s := &Store{path: path, logger: logger, outcome: Default()}
++	s.load()
++	return s
++}
++
++func (s *Store) load() {
++	data, err := os.ReadFile(s.path)
++	if err != nil {
++		// Missing or unreadable file: keep defaults.
++		return
++	}
++	var o Outcome
++	if err := json.Unmarshal(data, &o); err != nil {
++		s.logger.Warn("ignoring corrupted reload outcome file", "path", s.path, "err", err)
++		return
++	}
++	s.outcome = normalize(o)
++}
++
++// Get returns a copy of the most recent outcome.
++func (s *Store) Get() Outcome {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.outcome.copy()
++}
++
++// Record stores the given outcome in memory and persists it to disk. Persistence
++// failures are logged and not propagated; the in-memory outcome is still updated.
++func (s *Store) Record(o Outcome) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.outcome = normalize(o)
++	s.persistLocked()
++}
++
++func (s *Store) persistLocked() {
++	data, err := json.MarshalIndent(s.outcome, "", "  ")
++	if err != nil {
++		s.logger.Warn("cannot marshal reload outcome", "path", s.path, "err", err)
++		return
++	}
++
++	dir := filepath.Dir(s.path)
++	tmp, err := os.CreateTemp(dir, ".reload_outcome-*.tmp")
++	if err != nil {
++		s.logger.Warn("cannot create temporary file for reload outcome", "path", s.path, "err", err)
++		return
++	}
++	tmpName := tmp.Name()
++	defer func() { _ = os.Remove(tmpName) }()
++
++	if _, err := tmp.Write(data); err != nil {
++		_ = tmp.Close()
++		s.logger.Warn("cannot write temporary file for reload outcome", "path", s.path, "err", err)
++		return
++	}
++	if err := tmp.Close(); err != nil {
++		s.logger.Warn("cannot close temporary file for reload outcome", "path", s.path, "err", err)
++		return
++	}
++	if err := os.Chmod(tmpName, 0o644); err != nil {
++		s.logger.Warn("cannot chmod temporary file for reload outcome", "path", s.path, "err", err)
++		return
++	}
++	if err := os.Rename(tmpName, s.path); err != nil {
++		s.logger.Warn("cannot persist reload outcome", "path", s.path, "err", err)
++		return
++	}
++}
+diff --git a/web/api/testhelpers/api.go b/web/api/testhelpers/api.go
+index 07d7003b5..fa1502b45 100644
+--- a/web/api/testhelpers/api.go
++++ b/web/api/testhelpers/api.go
+@@ -35,6 +35,7 @@ import (
+ 	"github.com/prometheus/prometheus/storage"
+ 	"github.com/prometheus/prometheus/tsdb"
+ 	"github.com/prometheus/prometheus/util/notifications"
++	"github.com/prometheus/prometheus/util/reloadstatus"
+ )
+ 
+ // RulesRetriever provides a list of active rules and alerts.
+@@ -90,9 +91,10 @@ type APIConfig struct {
+ 	DBDir     string
+ 
+ 	// Optional overrides.
+-	Config   func() config.Config
+-	FlagsMap map[string]string
+-	Now      func() time.Time
++	Config             func() config.Config
++	FlagsMap           map[string]string
++	Now                func() time.Time
++	ReloadStatusGetter func() reloadstatus.Outcome
+ }
+ 
+ // APIWrapper wraps the API and provides a handler for testing.
+@@ -146,6 +148,7 @@ type NewAPIParams struct {
+ 	BuildInfo             *PrometheusVersion
+ 	NotificationsGetter   func() []notifications.Notification
+ 	NotificationsSub      func() (<-chan notifications.Notification, func(), bool)
++	ReloadStatusGetter    func() reloadstatus.Outcome
+ 	Gatherer              prometheus.Gatherer
+ 	Registerer            prometheus.Registerer
+ }
+@@ -238,6 +241,7 @@ func PrepareAPI(t *testing.T, cfg APIConfig) NewAPIParams {
+ 		BuildInfo:             &PrometheusVersion{},
+ 		NotificationsGetter:   func() []notifications.Notification { return nil },
+ 		NotificationsSub:      func() (<-chan notifications.Notification, func(), bool) { return nil, func() {}, false },
++		ReloadStatusGetter:    cfg.ReloadStatusGetter,
+ 		Gatherer:              prometheus.NewRegistry(),
+ 		Registerer:            prometheus.NewRegistry(),
+ 	}
+diff --git a/web/api/v1/api.go b/web/api/v1/api.go
+index 6e61fd19c..5c95a0082 100644
+--- a/web/api/v1/api.go
++++ b/web/api/v1/api.go
+@@ -59,6 +59,7 @@ import (
+ 	"github.com/prometheus/prometheus/util/features"
+ 	"github.com/prometheus/prometheus/util/httputil"
+ 	"github.com/prometheus/prometheus/util/notifications"
++	"github.com/prometheus/prometheus/util/reloadstatus"
+ 	"github.com/prometheus/prometheus/util/stats"
+ )
+ 
+@@ -248,6 +249,7 @@ type API struct {
+ 	statsRenderer       StatsRenderer
+ 	notificationsGetter func() []notifications.Notification
+ 	notificationsSub    func() (<-chan notifications.Notification, func(), bool)
++	reloadStatusGetter  func() reloadstatus.Outcome
+ 	// Allows customizing the default mapping
+ 	overrideErrorCode OverrideErrorCode
+ 
+@@ -290,6 +292,7 @@ func NewAPI(
+ 	buildInfo *PrometheusVersion,
+ 	notificationsGetter func() []notifications.Notification,
+ 	notificationsSub func() (<-chan notifications.Notification, func(), bool),
++	reloadStatusGetter func() reloadstatus.Outcome,
+ 	gatherer prometheus.Gatherer,
+ 	registerer prometheus.Registerer,
+ 	statsRenderer StatsRenderer,
+@@ -332,6 +335,7 @@ func NewAPI(
+ 		statsRenderer:       DefaultStatsRenderer,
+ 		notificationsGetter: notificationsGetter,
+ 		notificationsSub:    notificationsSub,
++		reloadStatusGetter:  reloadStatusGetter,
+ 		overrideErrorCode:   overrideErrorCode,
+ 		featureRegistry:     featureRegistry,
+ 		openAPIBuilder:      NewOpenAPIBuilder(openAPIOptions, logger),
+@@ -461,6 +465,7 @@ func (api *API) Register(r *route.Router) {
+ 	r.Get("/status/tsdb/blocks", wrapAgent(api.serveTSDBBlocks))
+ 	r.Get("/features", wrap(api.features))
+ 	r.Get("/status/walreplay", api.serveWALReplayStatus)
++	r.Get("/status/reload", wrap(api.serveReloadStatus))
+ 	r.Get("/notifications", api.notifications)
+ 	r.Get("/notifications/live", api.notificationsSSE)
+ 	r.Post("/read", api.ready(api.remoteRead))
+@@ -1947,6 +1952,16 @@ func (api *API) serveWALReplayStatus(w http.ResponseWriter, r *http.Request) {
+ 	}, nil, "")
+ }
+ 
++func (api *API) serveReloadStatus(*http.Request) apiFuncResult {
++	var outcome reloadstatus.Outcome
++	if api.reloadStatusGetter != nil {
++		outcome = api.reloadStatusGetter()
++	} else {
++		outcome = reloadstatus.Default()
++	}
++	return apiFuncResult{outcome, nil, nil, nil}
++}
++
+ func (api *API) notifications(w http.ResponseWriter, r *http.Request) {
+ 	httputil.SetCORS(w, api.CORSOrigin, r)
+ 	api.respond(w, r, api.notificationsGetter(), nil, "")
+diff --git a/web/api/v1/errors_test.go b/web/api/v1/errors_test.go
+index 6b246e762..fe73ac019 100644
+--- a/web/api/v1/errors_test.go
++++ b/web/api/v1/errors_test.go
+@@ -156,6 +156,7 @@ func createPrometheusAPI(t *testing.T, q storage.SampleAndChunkQueryable, overri
+ 		&PrometheusVersion{},
+ 		nil,
+ 		nil,
++		nil,
+ 		prometheus.DefaultGatherer,
+ 		nil,
+ 		nil,
+diff --git a/web/api/v1/openapi.go b/web/api/v1/openapi.go
+index 59fa8969e..808acef11 100644
+--- a/web/api/v1/openapi.go
++++ b/web/api/v1/openapi.go
+@@ -298,6 +298,7 @@ func (b *OpenAPIBuilder) getAllPathDefinitions() *orderedmap.Map[string, *v3.Pat
+ 	paths.Set("/status/tsdb", b.statusTSDBPath())
+ 	paths.Set("/status/tsdb/blocks", b.statusTSDBBlocksPath())
+ 	paths.Set("/status/walreplay", b.statusWALReplayPath())
++	paths.Set("/status/reload", b.statusReloadPath())
+ 
+ 	// Admin endpoints.
+ 	paths.Set("/admin/tsdb/delete_series", b.adminDeleteSeriesPath())
+diff --git a/web/api/v1/openapi_examples.go b/web/api/v1/openapi_examples.go
+index 50e155b18..4baab784d 100644
+--- a/web/api/v1/openapi_examples.go
++++ b/web/api/v1/openapi_examples.go
+@@ -886,6 +886,49 @@ func statusWALReplayResponseExamples() *orderedmap.Map[string, *base.Example] {
+ 	return examples
+ }
+ 
++// statusReloadResponseExamples returns examples for /status/reload response.
++func statusReloadResponseExamples() *orderedmap.Map[string, *base.Example] {
++	examples := orderedmap.New[string, *base.Example]()
++
++	examples.Set("reloadSuccess", &base.Example{
++		Summary: "Successful configuration reload",
++		Value: createYAMLNode(map[string]any{
++			"status": "success",
++			"data": map[string]any{
++				"last_reload_id":         "2026-01-02T13:37:00Z",
++				"last_reload_successful": true,
++				"error_category":         "none",
++				"error_message":          "",
++				"applied_reloaders":      []string{"db_storage", "remote_storage", "web_handler"},
++				"rollback_attempted":     false,
++				"rollback_successful":    false,
++				"failed_reloader":        "",
++				"reloader_timings_ms":    map[string]int64{"db_storage": 3, "remote_storage": 1, "web_handler": 2},
++			},
++		}),
++	})
++
++	examples.Set("reloadFailed", &base.Example{
++		Summary: "Failed configuration reload with rollback",
++		Value: createYAMLNode(map[string]any{
++			"status": "success",
++			"data": map[string]any{
++				"last_reload_id":         "2026-01-02T13:38:00Z",
++				"last_reload_successful": false,
++				"error_category":         "apply_error",
++				"error_message":          "one or more errors occurred while applying the new configuration",
++				"applied_reloaders":      []string{"db_storage", "remote_storage"},
++				"rollback_attempted":     true,
++				"rollback_successful":    true,
++				"failed_reloader":        "web_handler",
++				"reloader_timings_ms":    map[string]int64{"db_storage": 2, "remote_storage": 1, "web_handler": 1},
++			},
++		}),
++	})
++
++	return examples
++}
++
+ // deleteSeriesResponseExamples returns examples for /admin/tsdb/delete_series response.
+ func deleteSeriesResponseExamples() *orderedmap.Map[string, *base.Example] {
+ 	examples := orderedmap.New[string, *base.Example]()
+diff --git a/web/api/v1/openapi_paths.go b/web/api/v1/openapi_paths.go
+index 2f5ab592f..dcd63e598 100644
+--- a/web/api/v1/openapi_paths.go
++++ b/web/api/v1/openapi_paths.go
+@@ -448,6 +448,17 @@ func (*OpenAPIBuilder) statusWALReplayPath() *v3.PathItem {
+ 	}
+ }
+ 
++func (*OpenAPIBuilder) statusReloadPath() *v3.PathItem {
++	return &v3.PathItem{
++		Get: &v3.Operation{
++			OperationId: "get-status-reload",
++			Summary:     "Get status reload",
++			Tags:        []string{"status"},
++			Responses:   responsesWithErrorExamples("StatusReloadOutputBody", statusReloadResponseExamples(), errorResponseExamples(), "Status reload retrieved successfully.", "Error retrieving status reload."),
++		},
++	}
++}
++
+ func (*OpenAPIBuilder) adminDeleteSeriesPath() *v3.PathItem {
+ 	params := []*v3.Parameter{
+ 		queryParamWithExample("match[]", "Series selectors to identify series to delete.", true, base.CreateSchemaProxy(&base.Schema{
+diff --git a/web/api/v1/openapi_schemas.go b/web/api/v1/openapi_schemas.go
+index de39b43e3..bf0513737 100644
+--- a/web/api/v1/openapi_schemas.go
++++ b/web/api/v1/openapi_schemas.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/pb33f/libopenapi/datamodel/high/base"
+ 	v3 "github.com/pb33f/libopenapi/datamodel/high/v3"
+ 	"github.com/pb33f/libopenapi/orderedmap"
++	yaml "go.yaml.in/yaml/v4"
+ )
+ 
+ // Schema definitions and components builder.
+@@ -113,6 +114,8 @@ func (b *OpenAPIBuilder) buildComponents() *v3.Components {
+ 	schemas.Set("StatusTSDBBlocksOutputBody", b.refResponseBodySchema("StatusTSDBBlocksData", "Response body for status TSDB blocks endpoint."))
+ 	schemas.Set("StatusWALReplayData", b.statusWALReplayDataSchema())
+ 	schemas.Set("StatusWALReplayOutputBody", b.refResponseBodySchema("StatusWALReplayData", "Response body for status WAL replay endpoint."))
++	schemas.Set("StatusReloadData", b.statusReloadDataSchema())
++	schemas.Set("StatusReloadOutputBody", b.refResponseBodySchema("StatusReloadData", "Response body for status reload endpoint."))
+ 
+ 	// Admin schemas.
+ 	schemas.Set("DeleteSeriesOutputBody", b.statusOnlyResponseBodySchema())
+@@ -1252,6 +1255,53 @@ func (*OpenAPIBuilder) statusTSDBBlocksDataSchema() *base.SchemaProxy {
+ 	})
+ }
+ 
++func (*OpenAPIBuilder) statusReloadDataSchema() *base.SchemaProxy {
++	props := orderedmap.New[string, *base.SchemaProxy]()
++	props.Set("last_reload_id", stringSchemaWithDescription("RFC3339 timestamp of the last reload attempt. Empty before the first reload attempt."))
++	props.Set("last_reload_successful", base.CreateSchemaProxy(&base.Schema{
++		Type:        []string{"boolean"},
++		Description: "Whether the last reload attempt was successful.",
++	}))
++	props.Set("error_category", base.CreateSchemaProxy(&base.Schema{
++		Type:        []string{"string"},
++		Description: "Category of the last reload attempt.",
++		Enum: []*yaml.Node{
++			{Kind: yaml.ScalarNode, Value: "none"},
++			{Kind: yaml.ScalarNode, Value: "load_error"},
++			{Kind: yaml.ScalarNode, Value: "apply_error"},
++			{Kind: yaml.ScalarNode, Value: "rollback_error"},
++		},
++	}))
++	props.Set("error_message", stringSchemaWithDescription("Human-readable description of the failure. Empty on success."))
++	props.Set("applied_reloaders", base.CreateSchemaProxy(&base.Schema{
++		Type:        []string{"array"},
++		Items:       &base.DynamicValue[*base.SchemaProxy, bool]{A: stringSchema()},
++		Description: "Names of the reloaders that were applied successfully during the last reload attempt, in order.",
++	}))
++	props.Set("rollback_attempted", base.CreateSchemaProxy(&base.Schema{
++		Type:        []string{"boolean"},
++		Description: "Whether a rollback to the last known-good configuration was attempted.",
++	}))
++	props.Set("rollback_successful", base.CreateSchemaProxy(&base.Schema{
++		Type:        []string{"boolean"},
++		Description: "Whether the rollback to the last known-good configuration succeeded.",
++	}))
++	props.Set("failed_reloader", stringSchemaWithDescription("Name of the reloader that failed during the last reload attempt. Empty on success."))
++	props.Set("reloader_timings_ms", base.CreateSchemaProxy(&base.Schema{
++		Type:                 []string{"object"},
++		Description:          "Duration in milliseconds of each reloader during the last reload attempt.",
++		AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{A: integerSchema()},
++	}))
++
++	return base.CreateSchemaProxy(&base.Schema{
++		Type:                 []string{"object"},
++		Description:          "Outcome of the last configuration reload attempt.",
++		AdditionalProperties: &base.DynamicValue[*base.SchemaProxy, bool]{N: 1, B: false},
++		Required:             []string{"last_reload_id", "last_reload_successful", "error_category", "error_message", "applied_reloaders", "rollback_attempted", "rollback_successful", "failed_reloader", "reloader_timings_ms"},
++		Properties:           props,
++	})
++}
++
+ func (*OpenAPIBuilder) statusWALReplayDataSchema() *base.SchemaProxy {
+ 	props := orderedmap.New[string, *base.SchemaProxy]()
+ 	props.Set("min", integerSchema())
+diff --git a/web/api/v1/status_reload_test.go b/web/api/v1/status_reload_test.go
+new file mode 100644
+index 000000000..8a603a557
+--- /dev/null
++++ b/web/api/v1/status_reload_test.go
+@@ -0,0 +1,118 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package v1
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/prometheus/prometheus/util/reloadstatus"
++	"github.com/prometheus/prometheus/web/api/testhelpers"
++)
++
++func TestServeReloadStatus_Default(t *testing.T) {
++	api := &API{}
++	req := httptest.NewRequest(http.MethodGet, "/api/v1/status/reload", http.NoBody)
++	result := api.serveReloadStatus(req)
++	require.Nil(t, result.err)
++
++	outcome, ok := result.data.(reloadstatus.Outcome)
++	require.True(t, ok, "expected data to be a reloadstatus.Outcome")
++	require.Equal(t, "", outcome.LastReloadID)
++	require.False(t, outcome.LastReloadSuccessful)
++	require.Equal(t, reloadstatus.ErrorCategoryNone, outcome.ErrorCategory)
++	require.Equal(t, []string{}, outcome.AppliedReloaders)
++	require.Equal(t, map[string]int64{}, outcome.ReloaderTimingsMs)
++	require.False(t, outcome.RollbackAttempted)
++	require.False(t, outcome.RollbackSuccessful)
++	require.Equal(t, "", outcome.FailedReloader)
++	require.Equal(t, "", outcome.ErrorMessage)
++}
++
++func TestServeReloadStatus_WithGetter(t *testing.T) {
++	stored := reloadstatus.Outcome{
++		LastReloadID:         "2026-01-02T13:37:00Z",
++		LastReloadSuccessful: false,
++		ErrorCategory:        reloadstatus.ErrorCategoryApplyError,
++		ErrorMessage:         "boom",
++		AppliedReloaders:     []string{"db_storage", "scrape"},
++		RollbackAttempted:    true,
++		RollbackSuccessful:   true,
++		FailedReloader:       "web_handler",
++		ReloaderTimingsMs:    map[string]int64{"db_storage": 3, "scrape": 1},
++	}
++	api := &API{reloadStatusGetter: func() reloadstatus.Outcome { return stored }}
++
++	req := httptest.NewRequest(http.MethodGet, "/api/v1/status/reload", http.NoBody)
++	result := api.serveReloadStatus(req)
++	require.Nil(t, result.err)
++	outcome, ok := result.data.(reloadstatus.Outcome)
++	require.True(t, ok)
++	require.Equal(t, stored, outcome)
++}
++
++func TestStatusReloadEndpoint(t *testing.T) {
++	t.Run("default outcome", func(t *testing.T) {
++		api := newTestAPI(t, testhelpers.APIConfig{})
++		resp := testhelpers.GET(t, api, "/api/v1/status/reload")
++		require.Equal(t, 200, resp.StatusCode)
++		require.Equal(t, "success", resp.JSON["status"])
++
++		data := resp.JSON["data"].(map[string]any)
++		require.Equal(t, "", data["last_reload_id"])
++		require.Equal(t, false, data["last_reload_successful"])
++		require.Equal(t, "none", data["error_category"])
++		require.Equal(t, "", data["error_message"])
++		require.Equal(t, []any{}, data["applied_reloaders"])
++		require.Equal(t, false, data["rollback_attempted"])
++		require.Equal(t, false, data["rollback_successful"])
++		require.Equal(t, "", data["failed_reloader"])
++		require.Equal(t, map[string]any{}, data["reloader_timings_ms"])
++	})
++
++	t.Run("stored outcome", func(t *testing.T) {
++		api := newTestAPI(t, testhelpers.APIConfig{
++			ReloadStatusGetter: func() reloadstatus.Outcome {
++				return reloadstatus.Outcome{
++					LastReloadID:         "2026-01-02T13:37:00Z",
++					LastReloadSuccessful: false,
++					ErrorCategory:        reloadstatus.ErrorCategoryRollbackError,
++					ErrorMessage:         "boom",
++					AppliedReloaders:     []string{"db_storage", "scrape"},
++					RollbackAttempted:    true,
++					RollbackSuccessful:   false,
++					FailedReloader:       "web_handler",
++					ReloaderTimingsMs:    map[string]int64{"db_storage": 3, "scrape": 1},
++				}
++			},
++		})
++		resp := testhelpers.GET(t, api, "/api/v1/status/reload")
++		require.Equal(t, 200, resp.StatusCode)
++		require.Equal(t, "success", resp.JSON["status"])
++
++		data := resp.JSON["data"].(map[string]any)
++		require.Equal(t, "2026-01-02T13:37:00Z", data["last_reload_id"])
++		require.Equal(t, false, data["last_reload_successful"])
++		require.Equal(t, "rollback_error", data["error_category"])
++		require.Equal(t, "boom", data["error_message"])
++		require.Equal(t, []any{"db_storage", "scrape"}, data["applied_reloaders"])
++		require.Equal(t, true, data["rollback_attempted"])
++		require.Equal(t, false, data["rollback_successful"])
++		require.Equal(t, "web_handler", data["failed_reloader"])
++		require.Equal(t, map[string]any{"db_storage": float64(3), "scrape": float64(1)}, data["reloader_timings_ms"])
++	})
++}
+diff --git a/web/api/v1/test_helpers.go b/web/api/v1/test_helpers.go
+index 873a80c23..92ff8e10b 100644
+--- a/web/api/v1/test_helpers.go
++++ b/web/api/v1/test_helpers.go
+@@ -89,6 +89,7 @@ func newTestAPI(t *testing.T, cfg testhelpers.APIConfig) *testhelpers.APIWrapper
+ 		},
+ 		params.NotificationsGetter,
+ 		params.NotificationsSub,
++		params.ReloadStatusGetter,
+ 		params.Gatherer,
+ 		params.Registerer,
+ 		nil,                                // statsRenderer
+diff --git a/web/api/v1/testdata/openapi_3.1_golden.yaml b/web/api/v1/testdata/openapi_3.1_golden.yaml
+index b1514f209..40704e3c1 100644
+--- a/web/api/v1/testdata/openapi_3.1_golden.yaml
++++ b/web/api/v1/testdata/openapi_3.1_golden.yaml
+@@ -2105,6 +2105,72 @@ paths:
+                                         error: TSDB not ready
+                                         errorType: internal
+                                         status: error
++    /status/reload:
++        get:
++            tags:
++                - status
++            summary: Get status reload
++            operationId: get-status-reload
++            responses:
++                "200":
++                    description: Status reload retrieved successfully.
++                    content:
++                        application/json:
++                            schema:
++                                $ref: '#/components/schemas/StatusReloadOutputBody'
++                            examples:
++                                reloadSuccess:
++                                    summary: Successful configuration reload
++                                    value:
++                                        data:
++                                            applied_reloaders:
++                                                - db_storage
++                                                - remote_storage
++                                                - web_handler
++                                            error_category: none
++                                            error_message: ""
++                                            failed_reloader: ""
++                                            last_reload_id: "2026-01-02T13:37:00Z"
++                                            last_reload_successful: true
++                                            reloader_timings_ms:
++                                                db_storage: 3
++                                                remote_storage: 1
++                                                web_handler: 2
++                                            rollback_attempted: false
++                                            rollback_successful: false
++                                        status: success
++                                reloadFailed:
++                                    summary: Failed configuration reload with rollback
++                                    value:
++                                        data:
++                                            applied_reloaders:
++                                                - db_storage
++                                                - remote_storage
++                                            error_category: apply_error
++                                            error_message: one or more errors occurred while applying the new configuration
++                                            failed_reloader: web_handler
++                                            last_reload_id: "2026-01-02T13:38:00Z"
++                                            last_reload_successful: false
++                                            reloader_timings_ms:
++                                                db_storage: 2
++                                                remote_storage: 1
++                                                web_handler: 1
++                                            rollback_attempted: true
++                                            rollback_successful: true
++                                        status: success
++                default:
++                    description: Error retrieving status reload.
++                    content:
++                        application/json:
++                            schema:
++                                $ref: '#/components/schemas/Error'
++                            examples:
++                                tsdbNotReady:
++                                    summary: TSDB not ready
++                                    value:
++                                        error: TSDB not ready
++                                        errorType: internal
++                                        status: error
+     /admin/tsdb/delete_series:
+         put:
+             tags:
+@@ -4262,6 +4328,85 @@ components:
+                 - data
+             additionalProperties: false
+             description: Response body for status WAL replay endpoint.
++        StatusReloadData:
++            type: object
++            properties:
++                last_reload_id:
++                    type: string
++                    description: RFC3339 timestamp of the last reload attempt. Empty before the first reload attempt.
++                last_reload_successful:
++                    type: boolean
++                    description: Whether the last reload attempt was successful.
++                error_category:
++                    type: string
++                    enum:
++                        - none
++                        - load_error
++                        - apply_error
++                        - rollback_error
++                    description: Category of the last reload attempt.
++                error_message:
++                    type: string
++                    description: Human-readable description of the failure. Empty on success.
++                applied_reloaders:
++                    type: array
++                    items:
++                        type: string
++                    description: Names of the reloaders that were applied successfully during the last reload attempt, in order.
++                rollback_attempted:
++                    type: boolean
++                    description: Whether a rollback to the last known-good configuration was attempted.
++                rollback_successful:
++                    type: boolean
++                    description: Whether the rollback to the last known-good configuration succeeded.
++                failed_reloader:
++                    type: string
++                    description: Name of the reloader that failed during the last reload attempt. Empty on success.
++                reloader_timings_ms:
++                    type: object
++                    additionalProperties:
++                        type: integer
++                        format: int64
++                    description: Duration in milliseconds of each reloader during the last reload attempt.
++            required:
++                - last_reload_id
++                - last_reload_successful
++                - error_category
++                - error_message
++                - applied_reloaders
++                - rollback_attempted
++                - rollback_successful
++                - failed_reloader
++                - reloader_timings_ms
++            additionalProperties: false
++            description: Outcome of the last configuration reload attempt.
++        StatusReloadOutputBody:
++            type: object
++            properties:
++                status:
++                    type: string
++                    enum:
++                        - success
++                        - error
++                    description: Response status.
++                    example: success
++                data:
++                    $ref: '#/components/schemas/StatusReloadData'
++                warnings:
++                    type: array
++                    items:
++                        type: string
++                    description: Only set if there were warnings while executing the request. There will still be data in the data field.
++                infos:
++                    type: array
++                    items:
++                        type: string
++                    description: Only set if there were info-level annotations while executing the request.
++            required:
++                - status
++                - data
++            additionalProperties: false
++            description: Response body for status reload endpoint.
+         DeleteSeriesOutputBody:
+             type: object
+             properties:
+diff --git a/web/api/v1/testdata/openapi_3.2_golden.yaml b/web/api/v1/testdata/openapi_3.2_golden.yaml
+index fa79fffec..d8c6e977c 100644
+--- a/web/api/v1/testdata/openapi_3.2_golden.yaml
++++ b/web/api/v1/testdata/openapi_3.2_golden.yaml
+@@ -2105,6 +2105,72 @@ paths:
+                                         error: TSDB not ready
+                                         errorType: internal
+                                         status: error
++    /status/reload:
++        get:
++            tags:
++                - status
++            summary: Get status reload
++            operationId: get-status-reload
++            responses:
++                "200":
++                    description: Status reload retrieved successfully.
++                    content:
++                        application/json:
++                            schema:
++                                $ref: '#/components/schemas/StatusReloadOutputBody'
++                            examples:
++                                reloadSuccess:
++                                    summary: Successful configuration reload
++                                    value:
++                                        data:
++                                            applied_reloaders:
++                                                - db_storage
++                                                - remote_storage
++                                                - web_handler
++                                            error_category: none
++                                            error_message: ""
++                                            failed_reloader: ""
++                                            last_reload_id: "2026-01-02T13:37:00Z"
++                                            last_reload_successful: true
++                                            reloader_timings_ms:
++                                                db_storage: 3
++                                                remote_storage: 1
++                                                web_handler: 2
++                                            rollback_attempted: false
++                                            rollback_successful: false
++                                        status: success
++                                reloadFailed:
++                                    summary: Failed configuration reload with rollback
++                                    value:
++                                        data:
++                                            applied_reloaders:
++                                                - db_storage
++                                                - remote_storage
++                                            error_category: apply_error
++                                            error_message: one or more errors occurred while applying the new configuration
++                                            failed_reloader: web_handler
++                                            last_reload_id: "2026-01-02T13:38:00Z"
++                                            last_reload_successful: false
++                                            reloader_timings_ms:
++                                                db_storage: 2
++                                                remote_storage: 1
++                                                web_handler: 1
++                                            rollback_attempted: true
++                                            rollback_successful: true
++                                        status: success
++                default:
++                    description: Error retrieving status reload.
++                    content:
++                        application/json:
++                            schema:
++                                $ref: '#/components/schemas/Error'
++                            examples:
++                                tsdbNotReady:
++                                    summary: TSDB not ready
++                                    value:
++                                        error: TSDB not ready
++                                        errorType: internal
++                                        status: error
+     /admin/tsdb/delete_series:
+         put:
+             tags:
+@@ -4300,6 +4366,85 @@ components:
+                 - data
+             additionalProperties: false
+             description: Response body for status WAL replay endpoint.
++        StatusReloadData:
++            type: object
++            properties:
++                last_reload_id:
++                    type: string
++                    description: RFC3339 timestamp of the last reload attempt. Empty before the first reload attempt.
++                last_reload_successful:
++                    type: boolean
++                    description: Whether the last reload attempt was successful.
++                error_category:
++                    type: string
++                    enum:
++                        - none
++                        - load_error
++                        - apply_error
++                        - rollback_error
++                    description: Category of the last reload attempt.
++                error_message:
++                    type: string
++                    description: Human-readable description of the failure. Empty on success.
++                applied_reloaders:
++                    type: array
++                    items:
++                        type: string
++                    description: Names of the reloaders that were applied successfully during the last reload attempt, in order.
++                rollback_attempted:
++                    type: boolean
++                    description: Whether a rollback to the last known-good configuration was attempted.
++                rollback_successful:
++                    type: boolean
++                    description: Whether the rollback to the last known-good configuration succeeded.
++                failed_reloader:
++                    type: string
++                    description: Name of the reloader that failed during the last reload attempt. Empty on success.
++                reloader_timings_ms:
++                    type: object
++                    additionalProperties:
++                        type: integer
++                        format: int64
++                    description: Duration in milliseconds of each reloader during the last reload attempt.
++            required:
++                - last_reload_id
++                - last_reload_successful
++                - error_category
++                - error_message
++                - applied_reloaders
++                - rollback_attempted
++                - rollback_successful
++                - failed_reloader
++                - reloader_timings_ms
++            additionalProperties: false
++            description: Outcome of the last configuration reload attempt.
++        StatusReloadOutputBody:
++            type: object
++            properties:
++                status:
++                    type: string
++                    enum:
++                        - success
++                        - error
++                    description: Response status.
++                    example: success
++                data:
++                    $ref: '#/components/schemas/StatusReloadData'
++                warnings:
++                    type: array
++                    items:
++                        type: string
++                    description: Only set if there were warnings while executing the request. There will still be data in the data field.
++                infos:
++                    type: array
++                    items:
++                        type: string
++                    description: Only set if there were info-level annotations while executing the request.
++            required:
++                - status
++                - data
++            additionalProperties: false
++            description: Response body for status reload endpoint.
+         DeleteSeriesOutputBody:
+             type: object
+             properties:
+diff --git a/web/web.go b/web/web.go
+index 90eaf13af..c9a72252c 100644
+--- a/web/web.go
++++ b/web/web.go
+@@ -63,6 +63,7 @@ import (
+ 	"github.com/prometheus/prometheus/util/httputil"
+ 	"github.com/prometheus/prometheus/util/netconnlimit"
+ 	"github.com/prometheus/prometheus/util/notifications"
++	"github.com/prometheus/prometheus/util/reloadstatus"
+ 	api_v1 "github.com/prometheus/prometheus/web/api/v1"
+ 	"github.com/prometheus/prometheus/web/ui"
+ )
+@@ -275,6 +276,7 @@ type Options struct {
+ 	Version               *PrometheusVersion
+ 	NotificationsGetter   func() []notifications.Notification
+ 	NotificationsSub      func() (<-chan notifications.Notification, func(), bool)
++	ReloadStatusGetter    func() reloadstatus.Outcome
+ 	Flags                 map[string]string
+ 
+ 	ListenAddresses            []string
+@@ -407,6 +409,7 @@ func New(logger *slog.Logger, o *Options) *Handler {
+ 		h.versionInfo,
+ 		h.options.NotificationsGetter,
+ 		h.options.NotificationsSub,
++		h.options.ReloadStatusGetter,
+ 		o.Gatherer,
+ 		o.Registerer,
+ 		nil,

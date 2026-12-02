@@ -1,0 +1,632 @@
+diff --git a/pwnlib/tubes/buffer.py b/pwnlib/tubes/buffer.py
+index e22f3bcd..3950e8f7 100644
+--- a/pwnlib/tubes/buffer.py
++++ b/pwnlib/tubes/buffer.py
+@@ -33,6 +33,46 @@ class Buffer(object):
+         self.data = [] # Buffer
+         self.size = 0  # Length
+         self.buffer_fill_size = buffer_fill_size
++        self._high_water = None
++        self._low_water = None
++
++    def set_watermarks(self, high = None, low = None):
++        """
++        Sets the high and low water marks used to control buffer growth.
++
++        Arguments:
++            high (int): High water mark (None leaves it unchanged)
++            low (int): Low water mark (None leaves it unchanged)
++
++        Raises:
++            ValueError: If low is greater than high
++        """
++        new_high = self._high_water if high is None else high
++        new_low  = self._low_water if low is None else low
++        if new_high is not None and new_low is not None and new_low > new_high:
++            raise ValueError('low water mark must not exceed high water mark')
++        self._high_water = new_high
++        self._low_water = new_low
++
++    @property
++    def high_water(self):
++        """High water mark, or None if unset."""
++        return self._high_water
++
++    @property
++    def low_water(self):
++        """Low water mark, or None if unset."""
++        return self._low_water
++
++    @property
++    def over_high_water(self):
++        """True when size >= high water mark; False if unset."""
++        return self._high_water is not None and self.size >= self._high_water
++
++    @property
++    def under_low_water(self):
++        """True when size <= low water mark; False if unset."""
++        return self._low_water is not None and self.size <= self._low_water
+ 
+     def __len__(self):
+         """
+diff --git a/pwnlib/tubes/mux.py b/pwnlib/tubes/mux.py
+new file mode 100644
+index 00000000..f9d27cce
+--- /dev/null
++++ b/pwnlib/tubes/mux.py
+@@ -0,0 +1,556 @@
++"""
++Tube multiplexer: multiple independent bidirectional logical channels
++over a single underlying tube.
++"""
++import struct
++import threading
++import time
++
++from pwnlib.tubes.tube import tube
++from pwnlib.util import packing
++
++# Frame types
++_OPEN = 1
++_ACK = 2
++_DATA = 3
++_CHANNEL_CLOSE = 4
++_SEND_CLOSE = 5
++_RECV_CLOSE = 6
++_PAUSE = 7
++_RESUME = 8
++_MUX_CLOSE = 9
++
++_HEADER = struct.Struct('>I')
++_TID = struct.Struct('>H')
++
++
++def _pack_frame(ftype, channel_id, payload):
++    body = bytes([ftype]) + _TID.pack(channel_id) + payload
++    return _HEADER.pack(len(body)) + body
++
++
++class TubeMultiplexer(object):
++    """
++    Multiplexes multiple independent bidirectional logical channels over a
++    single underlying tube.
++
++    Arguments:
++        underlying (tube): The tube to multiplex over
++        max_channels (int): Maximum number of concurrent channels [1, 65535]
++        high_water_mark (int): Receive buffer high water mark
++        low_water_mark (int): Receive buffer low water mark
++    """
++
++    def __init__(self, underlying, max_channels=256, high_water_mark=1048576, low_water_mark=262144):
++        if not isinstance(underlying, tube):
++            raise TypeError('underlying must be a tube instance')
++        if not isinstance(max_channels, int):
++            raise TypeError('max_channels must be an integer')
++        if not 1 <= max_channels <= 65535:
++            raise ValueError('max_channels must be in [1, 65535]')
++        if low_water_mark > high_water_mark:
++            raise ValueError('low_water_mark must not exceed high_water_mark')
++
++        self.underlying = underlying
++        self.max_channels = max_channels
++        self._high_water_mark = high_water_mark
++        self._low_water_mark = low_water_mark
++
++        self.channels = {}
++        self._lock = threading.Lock()
++        self._send_lock = threading.Lock()
++        self._closed = False
++        self._accept_cond = threading.Condition(threading.Lock())
++        self._pending = []
++        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
++        self._reader_thread.start()
++
++    @property
++    def high_water_mark(self):
++        return self._high_water_mark
++
++    @property
++    def low_water_mark(self):
++        return self._low_water_mark
++
++    # -- helpers -----------------------------------------------------------
++
++    def _send_frame(self, ftype, channel_id, payload):
++        frame = _pack_frame(ftype, channel_id, payload)
++        with self._send_lock:
++            if self._closed:
++                raise EOFError('multiplexer closed')
++            self.underlying.send_raw(frame)
++
++    def _channels_get(self, channel_id):
++        with self._lock:
++            return self.channels.get(channel_id)
++
++    # -- channel lifecycle --------------------------------------------------
++
++    def open_channel(self, channel_id=None, timeout=None):
++        """
++        Opens a channel and waits for remote acknowledgement.
++
++        Arguments:
++            channel_id (int): Channel ID to use; if None, a unique ID is allocated
++            timeout (float): Seconds to wait for acknowledgement; None waits forever
++
++        Raises:
++            TypeError: If channel_id is not an integer
++            ValueError: If channel_id is out of range, duplicate, or capacity is exceeded
++            TimeoutError: If the remote does not acknowledge in time
++            EOFError: If the multiplexer is closed
++        """
++        with self._lock:
++            if self._closed:
++                raise EOFError('multiplexer closed')
++            if channel_id is None:
++                channel_id = self._allocate_id()
++            else:
++                if not isinstance(channel_id, int):
++                    raise TypeError('channel_id must be an integer')
++                if not 1 <= channel_id <= 65535:
++                    raise ValueError('channel_id must be in [1, 65535]')
++                if channel_id in self.channels:
++                    raise ValueError('channel_id %s is already in use' % channel_id)
++                if len(self.channels) >= self.max_channels:
++                    raise ValueError('channel capacity exceeded')
++            ch = MuxChannel(self, channel_id)
++            self.channels[channel_id] = ch
++
++        self._send_frame(_OPEN, channel_id, b'')
++
++        deadline = None if timeout is None else time.time() + timeout
++        with ch._ack_cond:
++            while not ch._acked:
++                if self._closed:
++                    self._cleanup_open(ch)
++                    raise EOFError('multiplexer closed')
++                remaining = None if deadline is None else deadline - time.time()
++                if remaining is not None and remaining <= 0:
++                    self._cleanup_open(ch)
++                    raise TimeoutError('channel open timed out')
++                ch._ack_cond.wait(remaining)
++        return ch
++
++    def _cleanup_open(self, ch):
++        with self._lock:
++            self.channels.pop(ch.channel_id, None)
++        try:
++            self._send_frame(_CHANNEL_CLOSE, ch.channel_id, b'')
++        except Exception:
++            pass
++        ch._close_local()
++
++    def _allocate_id(self):
++        for cid in range(1, 65536):
++            if cid not in self.channels:
++                break
++        else:
++            raise ValueError('channel capacity exceeded')
++        if len(self.channels) >= self.max_channels:
++            raise ValueError('channel capacity exceeded')
++        return cid
++
++    def accept_channel(self, timeout=None):
++        """
++        Waits for the remote end to open a channel and acknowledges it.
++
++        Arguments:
++            timeout (float): Seconds to wait; None waits forever
++
++        Returns:
++            MuxChannel if one was opened, None on timeout
++
++        Raises:
++            EOFError: If the multiplexer is closed
++        """
++        deadline = None if timeout is None else time.time() + timeout
++        with self._accept_cond:
++            while True:
++                if self._closed:
++                    raise EOFError('multiplexer closed')
++                if self._pending:
++                    ch = self._pending.pop(0)
++                    self._send_frame(_ACK, ch.channel_id, b'')
++                    return ch
++                remaining = None if deadline is None else deadline - time.time()
++                if remaining is not None and remaining <= 0:
++                    return None
++                self._accept_cond.wait(remaining)
++
++    def close(self):
++        """
++        Signals EOF to all channels, closes the underlying tube.
++        Idempotent.
++        """
++        with self._lock:
++            if self._closed:
++                return
++            try:
++                frame = _pack_frame(_MUX_CLOSE, 0, b'')
++                with self._send_lock:
++                    self.underlying.send_raw(frame)
++            except Exception:
++                pass
++            self._closed = True
++            pending = list(self._pending)
++            self._pending = []
++            chs = list(self.channels.values())
++        for ch in chs:
++            ch._close_local()
++        for ch in pending:
++            ch._close_local()
++        with self._accept_cond:
++            self._accept_cond.notify_all()
++        try:
++            self.underlying.close()
++        except Exception:
++            pass
++
++    # -- reader --------------------------------------------------------------
++
++    def _reader_loop(self):
++        try:
++            while True:
++                header = self._read_exact(4)
++                if header is None:
++                    break
++                (length,) = _HEADER.unpack(header)
++                payload = self._read_exact(length)
++                if payload is None:
++                    break
++                self._dispatch(payload)
++        except Exception:
++            pass
++        finally:
++            self._handle_death()
++
++    def _read_exact(self, n):
++        data = b''
++        while len(data) < n:
++            chunk = self.underlying.recv_raw(n - len(data))
++            if chunk is None or chunk == b'':
++                time.sleep(0.001)
++                continue
++            data += chunk
++        return data
++
++    def _dispatch(self, payload):
++        if len(payload) < 3:
++            return
++        ftype = payload[0]
++        channel_id = _TID.unpack(payload[1:3])[0]
++        body = payload[3:]
++
++        if ftype == _ACK:
++            ch = self._channels_get(channel_id)
++            if ch is not None:
++                ch._handle_ack()
++        elif ftype == _OPEN:
++            self._handle_open(channel_id)
++        elif ftype == _DATA:
++            ch = self._channels_get(channel_id)
++            if ch is not None:
++                ch._handle_data(body)
++        elif ftype == _CHANNEL_CLOSE:
++            ch = self._channels_get(channel_id)
++            if ch is not None:
++                ch._handle_close()
++        elif ftype == _SEND_CLOSE:
++            ch = self._channels_get(channel_id)
++            if ch is not None:
++                ch._handle_send_close()
++        elif ftype == _RECV_CLOSE:
++            ch = self._channels_get(channel_id)
++            if ch is not None:
++                ch._handle_recv_close()
++        elif ftype == _PAUSE:
++            ch = self._channels_get(channel_id)
++            if ch is not None:
++                ch._handle_pause()
++        elif ftype == _RESUME:
++            ch = self._channels_get(channel_id)
++            if ch is not None:
++                ch._handle_resume()
++        elif ftype == _MUX_CLOSE:
++            self._handle_mux_close()
++
++    def _handle_open(self, channel_id):
++        with self._lock:
++            if self._closed:
++                return
++            if channel_id in self.channels:
++                return
++            if len(self.channels) >= self.max_channels:
++                return
++            ch = MuxChannel(self, channel_id)
++            self.channels[channel_id] = ch
++            with self._accept_cond:
++                self._pending.append(ch)
++                self._accept_cond.notify_all()
++
++    def _handle_mux_close(self):
++        self.close()
++
++    def _handle_death(self):
++        with self._lock:
++            self._closed = True
++            pending = list(self._pending)
++            self._pending = []
++            chs = list(self.channels.values())
++        for ch in chs:
++            ch._close_local()
++        for ch in pending:
++            ch._close_local()
++        with self._accept_cond:
++            self._accept_cond.notify_all()
++
++
++class MuxChannel(tube):
++    """
++    One bidirectional logical channel over a TubeMultiplexer.
++    """
++
++    def __init__(self, mux, channel_id, timeout=tube.default):
++        super(MuxChannel, self).__init__(timeout=timeout)
++        self._mux = mux
++        self._channel_id = channel_id
++        self._state_lock = threading.Lock()
++        self._closed = False
++        self._send_closed = False
++        self._recv_closed = False
++        self._recv_cond = threading.Condition(threading.Lock())
++        self._flow_cond = threading.Condition(threading.Lock())
++        self._paused = False
++        self._pause_sent = False
++        self._acked = False
++        self._ack_cond = threading.Condition(threading.Lock())
++        self._bytes_sent = 0
++        self._bytes_received = 0
++        self._frames_sent = 0
++        self._frames_received = 0
++        self.buffer.set_watermarks(high=mux.high_water_mark, low=mux.low_water_mark)
++
++    # -- properties ---------------------------------------------------------
++
++    @property
++    def channel_id(self):
++        return self._channel_id
++
++    @property
++    def stats(self):
++        return {
++            'bytes_sent': self._bytes_sent,
++            'bytes_received': self._bytes_received,
++            'frames_sent': self._frames_sent,
++            'frames_received': self._frames_received,
++        }
++
++    # -- io -----------------------------------------------------------------
++
++    def recv(self, numb=None, timeout=tube.default):
++        if timeout is tube.default:
++            timeout = self.timeout
++        if timeout is None:
++            deadline = None
++        else:
++            deadline = time.time() + float(timeout)
++
++        numb = self.buffer.get_fill_size(numb)
++        data = None
++        resume = False
++        while True:
++            with self._state_lock:
++                if len(self.buffer):
++                    data = self.buffer.get(numb)
++                    if self._pause_sent and self.buffer.under_low_water:
++                        self._pause_sent = False
++                        resume = True
++                    break
++                if self._closed or self._recv_closed:
++                    raise EOFError('channel closed')
++            remaining = None if deadline is None else deadline - time.time()
++            if remaining is not None and remaining <= 0:
++                return b''
++            with self._recv_cond:
++                self._recv_cond.wait(remaining)
++        if resume:
++            try:
++                self._send_frame(_RESUME, b'')
++            except Exception:
++                pass
++        return data
++
++    def send(self, data):
++        data = packing._need_bytes(data)
++        with self._state_lock:
++            if self._closed or self._send_closed:
++                raise EOFError('channel closed')
++        self._wait_flow()
++        with self._state_lock:
++            if self._closed or self._send_closed:
++                raise EOFError('channel closed')
++            self._bytes_sent += len(data)
++            self._frames_sent += 1
++        self._send_frame(_DATA, data)
++
++    def _wait_flow(self):
++        with self._flow_cond:
++            if not self._paused:
++                return
++            deadline = time.time() + float(self.timeout)
++            while self._paused:
++                with self._state_lock:
++                    if self._closed or self._send_closed:
++                        raise EOFError('channel closed')
++                remaining = deadline - time.time()
++                if remaining <= 0:
++                    raise TimeoutError('flow control timeout')
++                self._flow_cond.wait(remaining)
++
++    def _send_frame(self, ftype, payload):
++        self._mux._send_frame(ftype, self._channel_id, payload)
++
++    def _handle_ack(self):
++        with self._ack_cond:
++            self._acked = True
++            self._ack_cond.notify_all()
++
++    def _handle_data(self, body):
++        with self._state_lock:
++            if self._closed or self._recv_closed:
++                return
++            self.buffer.add(body)
++            self._bytes_received += len(body)
++            self._frames_received += 1
++        with self._recv_cond:
++            self._recv_cond.notify_all()
++        self._check_watermarks()
++
++    def _check_watermarks(self):
++        with self._state_lock:
++            over = self.buffer.over_high_water
++            pause_sent = self._pause_sent
++        if over and not pause_sent:
++            self._pause_sent = True
++            try:
++                self._send_frame(_PAUSE, b'')
++            except Exception:
++                pass
++
++    def _handle_close(self):
++        self._close_local()
++
++    def _close_local(self):
++        with self._state_lock:
++            if self._closed:
++                return
++            self._closed = True
++            self._send_closed = True
++            self._recv_closed = True
++        self._unregister()
++        with self._recv_cond:
++            self._recv_cond.notify_all()
++        with self._flow_cond:
++            self._flow_cond.notify_all()
++        with self._ack_cond:
++            self._ack_cond.notify_all()
++
++    def _unregister(self):
++        with self._mux._lock:
++            self._mux.channels.pop(self._channel_id, None)
++
++    def _handle_send_close(self):
++        with self._state_lock:
++            self._recv_closed = True
++        with self._recv_cond:
++            self._recv_cond.notify_all()
++
++    def _handle_recv_close(self):
++        with self._state_lock:
++            self._send_closed = True
++        with self._flow_cond:
++            self._flow_cond.notify_all()
++
++    def _handle_pause(self):
++        with self._flow_cond:
++            self._paused = True
++            self._flow_cond.notify_all()
++
++    def _handle_resume(self):
++        with self._flow_cond:
++            self._paused = False
++            self._flow_cond.notify_all()
++
++    # -- tube interface -----------------------------------------------------
++
++    def close(self):
++        with self._state_lock:
++            if self._closed:
++                return
++            self._closed = True
++            self._send_closed = True
++            self._recv_closed = True
++        try:
++            self._send_frame(_CHANNEL_CLOSE, b'')
++        except Exception:
++            pass
++        self._unregister()
++        with self._recv_cond:
++            self._recv_cond.notify_all()
++        with self._flow_cond:
++            self._flow_cond.notify_all()
++        with self._ack_cond:
++            self._ack_cond.notify_all()
++
++    def shutdown_raw(self, direction):
++        if direction == 'send':
++            with self._state_lock:
++                if self._send_closed:
++                    return
++                self._send_closed = True
++            try:
++                self._send_frame(_SEND_CLOSE, b'')
++            except Exception:
++                pass
++            with self._flow_cond:
++                self._flow_cond.notify_all()
++        elif direction == 'recv':
++            with self._state_lock:
++                if self._recv_closed:
++                    return
++                self._recv_closed = True
++            try:
++                self._send_frame(_RECV_CLOSE, b'')
++            except Exception:
++                pass
++            with self._recv_cond:
++                self._recv_cond.notify_all()
++
++    def can_recv_raw(self, timeout):
++        with self._state_lock:
++            return bool(self.buffer)
++
++    def connected_raw(self, direction):
++        with self._state_lock:
++            if self._closed:
++                return False
++            if direction == 'recv':
++                return not self._recv_closed
++            if direction == 'send':
++                return not self._send_closed
++            return True
++
++    def recv_raw(self, numb):
++        raise EOFError('Not implemented')
++
++    def send_raw(self, data):
++        raise EOFError('Not implemented')
++
++    def settimeout_raw(self, timeout):
++        pass
++
++    def timeout_change(self):
++        pass
+diff --git a/pwnlib/tubes/tube.py b/pwnlib/tubes/tube.py
+index 084e9cb1..c2cbcf4b 100644
+--- a/pwnlib/tubes/tube.py
++++ b/pwnlib/tubes/tube.py
+@@ -1631,6 +1631,14 @@ class tube(Timeout, Logger):
+         # raise NotImplementedError()
+         # But this causes issues with the unit tests.
+ 
++    def mux(self, **kwargs):
++        """mux(**kwargs)
++
++        Returns a :class:`pwnlib.tubes.mux.TubeMultiplexer` wrapping this tube.
++        """
++        from pwnlib.tubes.mux import TubeMultiplexer
++        return TubeMultiplexer(self, **kwargs)
++
+     def fileno(self):
+         """fileno() -> int
+ 

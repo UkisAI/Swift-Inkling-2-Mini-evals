@@ -1,0 +1,320 @@
+diff --git a/httpx/__init__.py b/httpx/__init__.py
+index 6322504..0255056 100644
+--- a/httpx/__init__.py
++++ b/httpx/__init__.py
+@@ -62,6 +62,7 @@ __all__ = [
+     "LocalProtocolError",
+     "main",
+     "MockTransport",
++    "MultipartPart",
+     "NetRCAuth",
+     "NetworkError",
+     "options",
+diff --git a/httpx/_models.py b/httpx/_models.py
+index 2cc8632..88def0e 100644
+--- a/httpx/_models.py
++++ b/httpx/_models.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import codecs
++import dataclasses
+ import datetime
+ import email.message
+ import json as jsonlib
+@@ -30,7 +31,11 @@ from ._exceptions import (
+     StreamConsumed,
+     request_context,
+ )
+-from ._multipart import get_multipart_boundary_from_content_type
++from ._multipart import (
++    get_multipart_boundary_from_content_type,
++    parse_multipart_body,
++    parse_multipart_boundary,
++)
+ from ._status_codes import codes
+ from ._types import (
+     AsyncByteStream,
+@@ -48,7 +53,7 @@ from ._types import (
+ from ._urls import URL
+ from ._utils import to_bytes_or_str, to_str
+ 
+-__all__ = ["Cookies", "Headers", "Request", "Response"]
++__all__ = ["Cookies", "Headers", "MultipartPart", "Request", "Response"]
+ 
+ SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
+ 
+@@ -379,6 +384,16 @@ class Headers(typing.MutableMapping[str, str]):
+         return f"{class_name}({as_list!r}{encoding_str})"
+ 
+ 
++@dataclasses.dataclass
++class MultipartPart:
++    """
++    A single part of a multipart response body.
++    """
++
++    headers: Headers
++    content: bytes
++
++
+ class Request:
+     def __init__(
+         self,
+@@ -958,6 +973,27 @@ class Response:
+ 
+         self.close()
+ 
++    def iter_multipart(self) -> typing.Iterator[MultipartPart]:
++        """
++        Parse a multipart response body into a series of parts.
++
++        Yields `httpx.MultipartPart` instances, each with `headers` and
++        `content` attributes.
++
++        If the response body is streaming, this consumes the raw stream and
++        closes the response; a second call raises `httpx.StreamConsumed`.
++        If the body is already in memory, this is repeatable.
++        """
++        boundary = parse_multipart_boundary(self.headers.get("Content-Type"))
++        return self._iter_multipart_impl(boundary)
++
++    def _iter_multipart_impl(
++        self, boundary: bytes
++    ) -> typing.Iterator[MultipartPart]:
++        data = b"".join(self.iter_bytes())
++        for raw_headers, content in parse_multipart_body(data, boundary):
++            yield MultipartPart(Headers(raw_headers), content)
++
+     def close(self) -> None:
+         """
+         Close the response and release the connection.
+@@ -1062,6 +1098,20 @@ class Response:
+ 
+         await self.aclose()
+ 
++    def aiter_multipart(self) -> typing.AsyncIterator[MultipartPart]:
++        """
++        Async variant of `iter_multipart`.
++        """
++        boundary = parse_multipart_boundary(self.headers.get("Content-Type"))
++        return self._aiter_multipart_impl(boundary)
++
++    async def _aiter_multipart_impl(
++        self, boundary: bytes
++    ) -> typing.AsyncIterator[MultipartPart]:
++        data = b"".join([chunk async for chunk in self.aiter_bytes()])
++        for raw_headers, content in parse_multipart_body(data, boundary):
++            yield MultipartPart(Headers(raw_headers), content)
++
+     async def aclose(self) -> None:
+         """
+         Close the response and release the connection.
+diff --git a/httpx/_multipart.py b/httpx/_multipart.py
+index b4761af..56c7a03 100644
+--- a/httpx/_multipart.py
++++ b/httpx/_multipart.py
+@@ -7,6 +7,7 @@ import re
+ import typing
+ from pathlib import Path
+ 
++from ._exceptions import DecodingError
+ from ._types import (
+     AsyncByteStream,
+     FileContent,
+@@ -298,3 +299,195 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
+     async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+         for chunk in self.iter_chunks():
+             yield chunk
++
++
++def parse_multipart_boundary(content_type: str | bytes | None) -> bytes:
++    """
++    Parse the `boundary` parameter from a multipart `Content-Type` header value.
++
++    Returns the boundary as ASCII bytes. Raises `httpx.DecodingError` if the
++    value is not a multipart `Content-Type`, or if the boundary is missing
++    or invalid.
++    """
++    if content_type is None:
++        raise DecodingError("Missing Content-Type header.")
++    if isinstance(content_type, bytes):
++        try:
++            content_type = content_type.decode("ascii")
++        except UnicodeDecodeError as exc:
++            raise DecodingError("Content-Type header is not ASCII.") from exc
++    if "\r" in content_type or "\n" in content_type:
++        raise DecodingError("Invalid Content-Type header: contains CR or LF.")
++
++    segments = content_type.split(";")
++    media_type = segments[0].strip().lower()
++    if "/" not in media_type:
++        raise DecodingError(f"Unsupported media type: {media_type!r}")
++    main_type, subtype = media_type.split("/", 1)
++    if main_type != "multipart":
++        raise DecodingError(f"Unsupported media type: {media_type!r}")
++    if not subtype.strip():
++        raise DecodingError("Unsupported media type: missing subtype.")
++
++    boundary: str | None = None
++    for segment in segments[1:]:
++        if "=" not in segment:
++            continue
++        key, value = segment.split("=", 1)
++        if key.strip().lower() != "boundary":
++            continue
++        boundary = value
++
++    if boundary is None:
++        raise DecodingError("Missing boundary parameter in Content-Type header.")
++
++    boundary = boundary.strip(" \t")
++    if len(boundary) >= 2 and boundary.startswith('"') and boundary.endswith('"'):
++        boundary = boundary[1:-1]
++
++    if not boundary:
++        raise DecodingError("Invalid boundary parameter: empty.")
++    try:
++        boundary_bytes = boundary.encode("ascii")
++    except UnicodeEncodeError as exc:
++        raise DecodingError("Invalid boundary parameter: non-ASCII.") from exc
++    if boundary_bytes.startswith(b"="):
++        raise DecodingError("Invalid boundary parameter: starts with '='.")
++    if b"\x00" in boundary_bytes:
++        raise DecodingError("Invalid boundary parameter: contains NUL.")
++    return boundary_bytes
++
++
++def _split_lines(data: bytes) -> list[tuple[int, int]]:
++    """
++    Split `data` into lines, excluding the line terminator. Supports LF, CRLF
++    and CR line endings.
++    """
++    lines: list[tuple[int, int]] = []
++    start = 0
++    i = 0
++    n = len(data)
++    while i < n:
++        b = data[i]
++        if b == 0x0D:  # CR
++            if i + 1 < n and data[i + 1] == 0x0A:  # CRLF
++                lines.append((start, i))
++                i += 2
++            else:  # CR
++                lines.append((start, i))
++                i += 1
++            start = i
++        elif b == 0x0A:  # LF
++            lines.append((start, i))
++            i += 1
++            start = i
++        else:
++            i += 1
++    if start < n:
++        lines.append((start, n))
++    return lines
++
++
++def _is_delimiter(line: bytes, prefix: bytes) -> bool:
++    stripped = line.rstrip(b" \t")
++    return stripped == prefix or stripped == prefix + b"--"
++
++
++def _is_closing_delimiter(line: bytes, prefix: bytes) -> bool:
++    return line.rstrip(b" \t") == prefix + b"--"
++
++
++def _parse_multipart_headers(lines: list[bytes]) -> list[tuple[bytes, bytes]]:
++    headers: list[tuple[bytes, bytes]] = []
++    for idx, line in enumerate(lines):
++        if line[:1] in (b" ", b"\t"):
++            if idx == 0:
++                raise DecodingError(
++                    "Malformed multipart headers: leading whitespace on the "
++                    "first header line."
++                )
++            if line.strip(b" \t") == b"":
++                raise DecodingError(
++                    "Malformed multipart headers: continuation line that is only SP/TAB."
++                )
++            key, value = headers[-1]
++            headers[-1] = (key, value + b" " + line.lstrip(b" \t"))
++            continue
++        if b":" not in line:
++            raise DecodingError("Malformed multipart headers: missing colon.")
++        name, value = line.split(b":", 1)
++        name = name.strip(b" \t")
++        if not name:
++            raise DecodingError("Malformed multipart headers: empty name.")
++        value = value.strip(b" \t")
++        headers.append((name, value))
++    return headers
++
++
++def _finalize_multipart_part(
++    part_lines: list[tuple[int, int]], data: bytes
++) -> tuple[list[tuple[bytes, bytes]], bytes]:
++    blank_idx = None
++    for k, (s, e) in enumerate(part_lines):
++        if data[s:e] == b"":
++            blank_idx = k
++            break
++    if blank_idx is None:
++        header_lines = [data[s:e] for s, e in part_lines]
++        body_lines: list[tuple[int, int]] = []
++    else:
++        header_lines = [data[s:e] for s, e in part_lines[:blank_idx]]
++        body_lines = part_lines[blank_idx + 1 :]
++    headers = _parse_multipart_headers(header_lines)
++    if body_lines:
++        body = data[body_lines[0][0] : body_lines[-1][1]]
++    else:
++        body = b""
++    return headers, body
++
++
++def parse_multipart_body(
++    data: bytes, boundary: bytes
++) -> list[tuple[list[tuple[bytes, bytes]], bytes]]:
++    """
++    Parse a multipart body into a list of `(headers, content)` pairs.
++    Headers are lists of `(name, value)` byte tuples. Raises
++    `httpx.DecodingError` if the framing is malformed.
++    """
++    prefix = b"--" + boundary
++    lines = _split_lines(data)
++    if lines:
++        first = data[lines[0][0] : lines[0][1]]
++        if first.startswith(prefix) and not _is_delimiter(first, prefix):
++            raise DecodingError(
++                "Malformed multipart framing: first line starts with the boundary "
++                "but is not an exact delimiter line."
++            )
++
++    parts: list[tuple[list[tuple[bytes, bytes]], bytes]] = []
++    in_part = False
++    part_start = 0
++    closing_seen = False
++    i = 0
++    n = len(lines)
++    while i < n:
++        line = data[lines[i][0] : lines[i][1]]
++        if _is_delimiter(line, prefix):
++            if _is_closing_delimiter(line, prefix):
++                closing_seen = True
++                if in_part:
++                    parts.append(_finalize_multipart_part(lines[part_start:i], data))
++                    in_part = False
++                break
++            else:
++                if in_part:
++                    parts.append(_finalize_multipart_part(lines[part_start:i], data))
++                in_part = True
++                part_start = i + 1
++        i += 1
++
++    if in_part:
++        raise DecodingError("Malformed multipart framing: unterminated part.")
++    if not closing_seen:
++        raise DecodingError("Malformed multipart framing: missing closing boundary.")
++    return parts

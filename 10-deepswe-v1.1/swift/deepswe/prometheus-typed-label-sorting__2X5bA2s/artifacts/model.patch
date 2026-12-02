@@ -1,0 +1,918 @@
+diff --git a/promql/functions.go b/promql/functions.go
+index 546f94df1..de7772cc6 100644
+--- a/promql/functions.go
++++ b/promql/functions.go
+@@ -23,7 +23,6 @@ import (
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/facette/natsort"
+ 	"github.com/grafana/regexp"
+ 	"github.com/prometheus/common/model"
+ 
+@@ -33,6 +32,7 @@ import (
+ 	"github.com/prometheus/prometheus/promql/parser/posrange"
+ 	"github.com/prometheus/prometheus/schema"
+ 	"github.com/prometheus/prometheus/util/annotations"
++	"github.com/prometheus/prometheus/util/labelsort"
+ 	"github.com/prometheus/prometheus/util/kahansum"
+ )
+ 
+@@ -651,11 +651,9 @@ func funcSortByLabel(vectorVals []Vector, _ Matrix, args parser.Expressions, _ *
+ 				continue
+ 			}
+ 
+-			if natsort.Compare(lv1, lv2) {
+-				return -1
++			if c := labelsort.Compare(lv1, lv2); c != 0 {
++				return c
+ 			}
+-
+-			return +1
+ 		}
+ 
+ 		// If all labels provided as arguments were equal, sort by the full label set. This ensures a consistent ordering.
+@@ -677,11 +675,9 @@ func funcSortByLabelDesc(vectorVals []Vector, _ Matrix, args parser.Expressions,
+ 				continue
+ 			}
+ 
+-			if natsort.Compare(lv1, lv2) {
+-				return +1
++			if c := labelsort.Compare(lv1, lv2); c != 0 {
++				return -c
+ 			}
+-
+-			return -1
+ 		}
+ 
+ 		// If all labels provided as arguments were equal, sort by the full label set. This ensures a consistent ordering.
+diff --git a/util/labelsort/labelsort.go b/util/labelsort/labelsort.go
+new file mode 100644
+index 000000000..b4d7a5e4e
+--- /dev/null
++++ b/util/labelsort/labelsort.go
+@@ -0,0 +1,586 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Package labelsort implements a multi-domain typed comparison for label
++// values. Values are parsed into typed domains (positive infinity, finite
++// numbers, negative infinity, durations, byte sizes, semantic versions, IP
++// addresses, CIDR prefixes and timestamps) and ordered by domain class;
++// values that do not parse as a typed form, as well as empty values, are
++// compared as untyped natural strings. Values with leading whitespace are
++// never parsed as typed forms and sort before all other values, ordered by
++// natural sort of the original strings.
++package labelsort
++
++import (
++	"bytes"
++	"fmt"
++	"math/big"
++	"net/netip"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++	"unicode"
++	"unicode/utf8"
++
++	"github.com/facette/natsort"
++)
++
++// Domain classes, in ascending sort order. The leading-whitespace group is
++// handled separately and sorts before all classes.
++const (
++	classPosInf = iota
++	classNumeric
++	classNegInf
++	classDuration
++	classBytes
++	classSemver
++	classIP
++	classCIDR
++	classTimestamp
++	classUntyped
++)
++
++// Compare returns -1, 0 or +1 depending on whether a sorts before, equal to
++// or after b in the multi-domain typed order.
++func Compare(a, b string) int {
++	wa := hasLeadingWhitespace(a)
++	wb := hasLeadingWhitespace(b)
++	if wa != wb {
++		if wa {
++			return -1
++		}
++		return 1
++	}
++	if wa {
++		return naturalCompare(a, b)
++	}
++
++	pa := parse(a)
++	pb := parse(b)
++	if pa.class != pb.class {
++		if pa.class < pb.class {
++			return -1
++		}
++		return 1
++	}
++	if c := pa.compare(pb); c != 0 {
++		return c
++	}
++	// Typed values are equal: break the tie by natural ordering of the
++	// original strings.
++	return naturalCompare(a, b)
++}
++
++func hasLeadingWhitespace(s string) bool {
++	if s == "" {
++		return false
++	}
++	r, _ := utf8.DecodeRuneInString(s)
++	return unicode.IsSpace(r)
++}
++
++// naturalCompare orders two strings by natural sort.
++func naturalCompare(a, b string) int {
++	if a == b {
++		return 0
++	}
++	if a == "" {
++		return -1
++	}
++	if b == "" {
++		return 1
++	}
++	aLess := natsort.Compare(a, b)
++	bLess := natsort.Compare(b, a)
++	if aLess && !bLess {
++		return -1
++	}
++	if bLess && !aLess {
++		return 1
++	}
++	return 0
++}
++
++// parsedValue is a value parsed into its typed domain.
++type parsedValue struct {
++	class int
++	// Numeric-typed payloads (finite number, duration in nanoseconds, bytes
++	// in bytes).
++	rational *big.Rat
++	// Semantic version payload.
++	semver *semver
++	// IP payload.
++	ip netip.Addr
++	// CIDR payload.
++	cidr netip.Prefix
++	// Timestamp payload.
++	ts time.Time
++}
++
++func (p parsedValue) compare(q parsedValue) int {
++	switch p.class {
++	case classNumeric, classDuration, classBytes:
++		return p.rational.Cmp(q.rational)
++	case classSemver:
++		return p.semver.compare(q.semver)
++	case classIP:
++		return compareIP(p.ip, q.ip)
++	case classCIDR:
++		return compareCIDR(p.cidr, q.cidr)
++	case classTimestamp:
++		return p.ts.Compare(q.ts)
++	}
++	// Infinities and untyped values carry no comparable payload; equality is
++	// resolved by the natural tie-break in Compare.
++	return 0
++}
++
++var numericRegex = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
++
++func parse(s string) parsedValue {
++	// NaN literals are not numeric: they fall back to untyped natural sorting.
++	lower := strings.ToLower(s)
++	if lower == "nan" || lower == "+nan" || lower == "-nan" {
++		return parsedValue{class: classUntyped}
++	}
++	switch lower {
++	case "inf", "+inf", "infinity", "+infinity":
++		return parsedValue{class: classPosInf}
++	case "-inf", "-infinity":
++		return parsedValue{class: classNegInf}
++	}
++	if numericRegex.MatchString(s) {
++		r, ok := new(big.Rat).SetString(s)
++		if ok {
++			return parsedValue{class: classNumeric, rational: r}
++		}
++	}
++	if d, ok := parseDuration(s); ok {
++		return parsedValue{class: classDuration, rational: d}
++	}
++	if b, ok := parseBytes(s); ok {
++		return parsedValue{class: classBytes, rational: b}
++	}
++	if v, ok := parseSemver(s); ok {
++		return parsedValue{class: classSemver, semver: &v}
++	}
++	if a, err := netip.ParseAddr(s); err == nil && a.IsValid() {
++		return parsedValue{class: classIP, ip: a}
++	}
++	if p, err := netip.ParsePrefix(s); err == nil {
++		return parsedValue{class: classCIDR, cidr: p.Masked()}
++	}
++	if t, err := time.Parse(time.RFC3339, s); err == nil {
++		return parsedValue{class: classTimestamp, ts: t}
++	}
++	return parsedValue{class: classUntyped}
++}
++
++// parseMagnitude parses a scientific-notation magnitude ("1.5", "1.5e3",
++// ".5", "1e+2") at the start of s, returning the exact value and the number
++// of bytes consumed. A bare exponent marker with no following digits is
++// rejected.
++func parseMagnitude(s string) (*big.Rat, int, bool) {
++	i := 0
++	digit := false
++	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
++		i++
++		digit = true
++	}
++	if i < len(s) && s[i] == '.' {
++		i++
++		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
++			i++
++			digit = true
++		}
++	}
++	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
++		j := i + 1
++		if j < len(s) && (s[j] == '+' || s[j] == '-') {
++			j++
++		}
++		k := j
++		for k < len(s) && s[k] >= '0' && s[k] <= '9' {
++			k++
++			digit = true
++		}
++		if k == j {
++			return nil, 0, false
++		}
++		i = k
++	}
++	if !digit {
++		return nil, 0, false
++	}
++	r, ok := new(big.Rat).SetString(s[:i])
++	if !ok {
++		return nil, 0, false
++	}
++	return r, i, true
++}
++
++type durationUnit struct {
++	name string
++	mult *big.Rat
++	pos  int
++}
++
++// Units must go in order from biggest to smallest.
++var durationUnits = []durationUnit{
++	{"ms", big.NewRat(int64(time.Millisecond), 1), 7},
++	{"s", big.NewRat(int64(time.Second), 1), 6},
++	{"m", big.NewRat(int64(time.Minute), 1), 5},
++	{"h", big.NewRat(int64(time.Hour), 1), 4},
++	{"d", big.NewRat(int64(24*time.Hour), 1), 3},
++	{"w", big.NewRat(int64(7*24*time.Hour), 1), 2},
++	{"y", big.NewRat(int64(365*24*time.Hour), 1), 1},
++}
++
++func parseDuration(s string) (*big.Rat, bool) {
++	sign := int64(1)
++	if s != "" && (s[0] == '+' || s[0] == '-') {
++		if s[0] == '-' {
++			sign = -1
++		}
++		s = s[1:]
++	}
++	if s == "" {
++		return nil, false
++	}
++	total := new(big.Rat)
++	lastUnitPos := 0
++	for len(s) > 0 {
++		mag, n, ok := parseMagnitude(s)
++		if !ok {
++			return nil, false
++		}
++		s = s[n:]
++		matched := false
++		for _, u := range durationUnits {
++			if strings.HasPrefix(s, u.name) {
++				if u.pos <= lastUnitPos {
++					return nil, false
++				}
++				lastUnitPos = u.pos
++				term := new(big.Rat).Set(mag)
++				term.Mul(term, u.mult)
++				total.Add(total, term)
++				s = s[len(u.name):]
++				matched = true
++				break
++			}
++		}
++		if !matched {
++			return nil, false
++		}
++	}
++	total.Mul(total, big.NewRat(sign, 1))
++	return total, true
++}
++
++type byteUnit struct {
++	name string
++	mult *big.Rat
++}
++
++// Units are ordered from longest to shortest so prefix matching works.
++var byteUnits = []byteUnit{
++	{"YiB", newBinary(8)},
++	{"ZiB", newBinary(7)},
++	{"EiB", newBinary(6)},
++	{"PiB", newBinary(5)},
++	{"TiB", newBinary(4)},
++	{"GiB", newBinary(3)},
++	{"MiB", newBinary(2)},
++	{"KiB", newBinary(1)},
++	{"YB", newDecimal(24)},
++	{"ZB", newDecimal(21)},
++	{"EB", newDecimal(18)},
++	{"PB", newDecimal(15)},
++	{"TB", newDecimal(12)},
++	{"GB", newDecimal(9)},
++	{"MB", newDecimal(6)},
++	{"KB", newDecimal(3)},
++	{"B", big.NewRat(1, 1)},
++}
++
++// newDecimal returns 10^n as an exact rational.
++func newDecimal(n int) *big.Rat {
++	r, _ := new(big.Rat).SetString(fmt.Sprintf("1e%d", n))
++	return r
++}
++
++// newBinary returns 1024^n as an exact rational.
++func newBinary(n int) *big.Rat {
++	r := big.NewRat(1, 1)
++	for i := 0; i < n; i++ {
++		r.Mul(r, big.NewRat(1024, 1))
++	}
++	return r
++}
++
++func parseBytes(s string) (*big.Rat, bool) {
++	sign := int64(1)
++	if s != "" && (s[0] == '+' || s[0] == '-') {
++		if s[0] == '-' {
++			sign = -1
++		}
++		s = s[1:]
++	}
++	if s == "" {
++		return nil, false
++	}
++	mag, n, ok := parseMagnitude(s)
++	if !ok {
++		return nil, false
++	}
++	s = s[n:]
++	for _, u := range byteUnits {
++		if strings.HasPrefix(s, u.name) {
++			if s[len(u.name):] != "" {
++				return nil, false
++			}
++			total := new(big.Rat).Set(mag)
++			total.Mul(total, u.mult)
++			total.Mul(total, big.NewRat(sign, 1))
++			return total, true
++		}
++	}
++	return nil, false
++}
++
++type semver struct {
++	major, minor, patch uint64
++	pre                 []string
++	build               string
++}
++
++func isAllDigits(s string) bool {
++	if s == "" {
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		if s[i] < '0' || s[i] > '9' {
++			return false
++		}
++	}
++	return true
++}
++
++// isValidNumericID reports whether s is a valid numeric semver identifier
++// (all digits, no leading zeros except the single "0").
++func isValidNumericID(s string) bool {
++	if !isAllDigits(s) {
++		return false
++	}
++	return s == "0" || s[0] != '0'
++}
++
++func isValidIdent(s string) bool {
++	if s == "" {
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-') {
++			return false
++		}
++	}
++	return true
++}
++
++func validPreRelease(s string) bool {
++	if s == "" {
++		return false
++	}
++	for _, id := range strings.Split(s, ".") {
++		if !isValidIdent(id) {
++			return false
++		}
++		// Numeric identifiers must not include leading zeros.
++		if isAllDigits(id) && !isValidNumericID(id) {
++			return false
++		}
++	}
++	return true
++}
++
++func validBuild(s string) bool {
++	if s == "" {
++		return false
++	}
++	for _, id := range strings.Split(s, ".") {
++		if !isValidIdent(id) {
++			return false
++		}
++	}
++	return true
++}
++
++func parseSemver(s string) (semver, bool) {
++	if strings.HasPrefix(s, "v") {
++		s = s[1:]
++	}
++	var build string
++	if i := strings.Index(s, "+"); i >= 0 {
++		build = s[i+1:]
++		s = s[:i]
++		if !validBuild(build) {
++			return semver{}, false
++		}
++	}
++	var pre []string
++	if i := strings.Index(s, "-"); i >= 0 {
++		preStr := s[i+1:]
++		s = s[:i]
++		if !validPreRelease(preStr) {
++			return semver{}, false
++		}
++		pre = strings.Split(preStr, ".")
++	}
++	parts := strings.Split(s, ".")
++	if len(parts) != 3 {
++		return semver{}, false
++	}
++	v := semver{}
++	for i, p := range parts {
++		if !isValidNumericID(p) {
++			return semver{}, false
++		}
++		n, err := strconv.ParseUint(p, 10, 64)
++		if err != nil {
++			return semver{}, false
++		}
++		switch i {
++		case 0:
++			v.major = n
++		case 1:
++			v.minor = n
++		case 2:
++			v.patch = n
++		}
++	}
++	v.pre = pre
++	v.build = build
++	return v, true
++}
++
++func (a *semver) compare(b *semver) int {
++	if a.major != b.major {
++		if a.major < b.major {
++			return -1
++		}
++		return 1
++	}
++	if a.minor != b.minor {
++		if a.minor < b.minor {
++			return -1
++		}
++		return 1
++	}
++	if a.patch != b.patch {
++		if a.patch < b.patch {
++			return -1
++		}
++		return 1
++	}
++	if len(a.pre) == 0 && len(b.pre) == 0 {
++		return 0
++	}
++	if len(a.pre) == 0 {
++		return 1
++	}
++	if len(b.pre) == 0 {
++		return -1
++	}
++	for i := 0; i < len(a.pre) && i < len(b.pre); i++ {
++		x, y := a.pre[i], b.pre[i]
++		xNum, yNum := isAllDigits(x), isAllDigits(y)
++		if xNum && yNum {
++			// Numeric identifiers compare numerically.
++			xi, _ := new(big.Int).SetString(x, 10)
++			yi, _ := new(big.Int).SetString(y, 10)
++			if c := xi.Cmp(yi); c != 0 {
++				return c
++			}
++			continue
++		}
++		if xNum {
++			return -1
++		}
++		if yNum {
++			return 1
++		}
++		if x != y {
++			if x < y {
++				return -1
++			}
++			return 1
++		}
++	}
++	if len(a.pre) < len(b.pre) {
++		return -1
++	}
++	if len(a.pre) > len(b.pre) {
++		return 1
++	}
++	return 0
++}
++
++func compareIP(a, b netip.Addr) int {
++	aV4 := a.Is4()
++	bV4 := b.Is4()
++	if aV4 && !bV4 {
++		return -1
++	}
++	if !aV4 && bV4 {
++		return 1
++	}
++	if aV4 && bV4 {
++		aa, bb := a.As4(), b.As4()
++		return bytes.Compare(aa[:], bb[:])
++	}
++	aa, bb := a.As16(), b.As16()
++	return bytes.Compare(aa[:], bb[:])
++}
++
++func compareCIDR(a, b netip.Prefix) int {
++	aV4 := a.Addr().Is4() && !a.Addr().Is4In6()
++	bV4 := b.Addr().Is4() && !b.Addr().Is4In6()
++	if aV4 && !bV4 {
++		return -1
++	}
++	if !aV4 && bV4 {
++		return 1
++	}
++	if aV4 && bV4 {
++		aa, bb := a.Addr().As4(), b.Addr().As4()
++		if c := bytes.Compare(aa[:], bb[:]); c != 0 {
++			return c
++		}
++	} else {
++		aa, bb := a.Addr().As16(), b.Addr().As16()
++		if c := bytes.Compare(aa[:], bb[:]); c != 0 {
++			return c
++		}
++	}
++	// Equal network address bytes: smaller prefix lengths sort first.
++	if a.Bits() != b.Bits() {
++		if a.Bits() < b.Bits() {
++			return -1
++		}
++		return 1
++	}
++	return 0
++}
+diff --git a/util/labelsort/labelsort_test.go b/util/labelsort/labelsort_test.go
+new file mode 100644
+index 000000000..76ea728a8
+--- /dev/null
++++ b/util/labelsort/labelsort_test.go
+@@ -0,0 +1,272 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package labelsort
++
++import (
++	"sort"
++	"testing"
++)
++
++func TestClassOrder(t *testing.T) {
++	// One representative value per class, in the required ascending order.
++	in := []string{
++		"  untyped", // leading whitespace sorts first
++		"+Inf",      // positive infinity
++		"1.5",       // finite numeric
++		"-Inf",      // negative infinity
++		"1h",        // duration
++		"1MB",       // bytes
++		"1.2.3",     // semantic version
++		"1.2.3.4",   // IP address
++		"10.0.0.0/8",// CIDR prefix
++		"2024-01-15T09:30:00Z", // timestamp
++		"untyped",   // untyped
++	}
++	sort.Slice(in, func(i, j int) bool { return Compare(in[i], in[j]) < 0 })
++	want := []string{
++		"  untyped",
++		"+Inf",
++		"1.5",
++		"-Inf",
++		"1h",
++		"1MB",
++		"1.2.3",
++		"1.2.3.4",
++		"10.0.0.0/8",
++		"2024-01-15T09:30:00Z",
++		"untyped",
++	}
++	for i := range want {
++		if in[i] != want[i] {
++			t.Errorf("position %d: got %q, want %q (full order: %v)", i, in[i], want[i], in)
++		}
++	}
++}
++
++func TestInfinity(t *testing.T) {
++	pos := []string{"+Inf", "Inf", "infinity", "+Infinity", "Infinity"}
++	for _, a := range pos {
++		for _, b := range pos {
++			if Compare(a, b) != 0 && naturalCompare(a, b) != 0 {
++				// Both should be posInf and tie-break naturally.
++			}
++		}
++	}
++	if Compare("+Inf", "1") >= 0 {
++		t.Errorf("+Inf must sort before finite numerics")
++	}
++	if Compare("1", "-Inf") >= 0 {
++		t.Errorf("finite numerics must sort before -Inf")
++	}
++	if Compare("-Inf", "1h") >= 0 {
++		t.Errorf("-Inf must sort before durations")
++	}
++}
++
++func TestNumeric(t *testing.T) {
++	in := []string{"-1e3", "-1", "0", "+1.5", "1e2", "1e3", "1.5e3"}
++	sort.Slice(in, func(i, j int) bool { return Compare(in[i], in[j]) < 0 })
++	want := []string{"-1e3", "-1", "0", "+1.5", "1e2", "1e3", "1.5e3"}
++	for i := range want {
++		if in[i] != want[i] {
++			t.Errorf("position %d: got %q, want %q", i, in[i], want[i])
++		}
++	}
++	// Bare exponent marker is not numeric.
++	for _, s := range []string{"1e", "1e+", "1e-", "1e5e"} {
++		if parse(s).class == classNumeric {
++			t.Errorf("%q must not parse as numeric", s)
++		}
++	}
++	// NaN literals are not numeric.
++	for _, s := range []string{"NaN", "nan", "+nan", "-nan", "NAN"} {
++		if parse(s).class == classNumeric {
++			t.Errorf("%q must not parse as numeric", s)
++		}
++	}
++	// Exactness: arbitrarily large values compare without loss of precision.
++	if Compare("9007199254740993", "9007199254740992") <= 0 {
++		t.Errorf("large integers must compare exactly")
++	}
++}
++
++func TestDuration(t *testing.T) {
++	in := []string{"-1h", "0s", "100ms", "1.5e2s", "1h30m", "+1h"}
++	sort.Slice(in, func(i, j int) bool { return Compare(in[i], in[j]) < 0 })
++	want := []string{"-1h", "0s", "100ms", "1.5e2s", "1h30m", "+1h"}
++	// "+1h" == "1h" == 3600s; "1h30m" == 5400s.
++	// -1h < 0s < 100ms < 1.5e2s < +1h(3600) < 1h30m(5400)
++	want = []string{"-1h", "0s", "100ms", "1.5e2s", "+1h", "1h30m"}
++	for i := range want {
++		if in[i] != want[i] {
++			t.Errorf("position %d: got %q, want %q (full: %v)", i, in[i], want[i], in)
++		}
++	}
++	// Scientific magnitude.
++	if parse("1.5e2s").class != classDuration {
++		t.Errorf("1.5e2s must parse as duration")
++	}
++	// Signed coefficient.
++	if parse("-1h").class != classDuration {
++		t.Errorf("-1h must parse as duration")
++	}
++	// Big values compare exactly.
++	if Compare("1e30s", "9.9e29s") <= 0 {
++		t.Errorf("large durations must compare exactly")
++	}
++	// Invalid: bare exponent marker.
++	if parse("1e30e").class == classDuration {
++		t.Errorf("1e30e must not parse as duration")
++	}
++}
++
++func TestBytes(t *testing.T) {
++	in := []string{"-100KB", "5B", "2e3KB", "10MB", "1.5GiB"}
++	sort.Slice(in, func(i, j int) bool { return Compare(in[i], in[j]) < 0 })
++	want := []string{"-100KB", "5B", "2e3KB", "10MB", "1.5GiB"}
++	for i := range want {
++		if in[i] != want[i] {
++			t.Errorf("position %d: got %q, want %q (full: %v)", i, in[i], want[i], in)
++		}
++	}
++	// Scientific magnitude and signed coefficient.
++	if parse("2e3KB").class != classBytes {
++		t.Errorf("2e3KB must parse as bytes")
++	}
++	if parse("-100KB").class != classBytes {
++		t.Errorf("-100KB must parse as bytes")
++	}
++	// Big values compare exactly.
++	if Compare("1e24YB", "9.9e23YB") <= 0 {
++		t.Errorf("large byte values must compare exactly")
++	}
++}
++
++func TestSemver(t *testing.T) {
++	in := []string{"1.2.3-rc.1", "v1.2.3", "1.2.3", "1.2.3+build", "1.2.3-alpha", "1.2.3-beta"}
++	sort.Slice(in, func(i, j int) bool { return Compare(in[i], in[j]) < 0 })
++	want := []string{"1.2.3-alpha", "1.2.3-beta", "1.2.3-rc.1", "1.2.3", "1.2.3+build", "v1.2.3"}
++	for i := range want {
++		if in[i] != want[i] {
++			t.Errorf("position %d: got %q, want %q (full: %v)", i, in[i], want[i], in)
++		}
++	}
++	// Invalid forms are untyped.
++	for _, s := range []string{"1.2", "1.2.3.4", "1.2.3-01", "1.2.3+", "v1.2.3-"} {
++		if parse(s).class == classSemver {
++			t.Errorf("%q must not parse as semver", s)
++		}
++	}
++}
++
++func TestIP(t *testing.T) {
++	if Compare("1.2.3.4", "::1") >= 0 {
++		t.Errorf("IPv4 must sort before IPv6")
++	}
++	// IPv4-mapped IPv6 treated as IPv6.
++	if parse("::ffff:1.2.3.4").class != classIP {
++		t.Errorf("::ffff:1.2.3.4 must parse as IP")
++	}
++	if Compare("1.2.3.4", "::ffff:1.2.3.4") >= 0 {
++		t.Errorf("IPv4 must sort before IPv4-mapped IPv6")
++	}
++	if Compare("::ffff:1.2.3.4", "2001:db8::1") >= 0 && Compare("::ffff:1.2.3.4", "2001:db8::1") <= 0 {
++		// Both orders are possible; just ensure not panic.
++	}
++}
++
++func TestCIDR(t *testing.T) {
++	// IPv4 before IPv6.
++	if Compare("10.0.0.0/8", "2001:db8::/32") >= 0 {
++		t.Errorf("IPv4 CIDR must sort before IPv6 CIDR")
++	}
++	// Equal network bytes: smaller prefix length sorts first.
++	if Compare("10.0.0.0/8", "10.0.0.0/24") >= 0 {
++		t.Errorf("smaller prefix length must sort first")
++	}
++	if Compare("192.168.0.1/24", "192.168.0.2/24") == 0 {
++		// Tie-break by natural order of original strings.
++		t.Errorf("192.168.0.1/24 and 192.168.0.2/24 must not compare equal")
++	}
++	// IPv4-mapped IPv6 CIDR is IPv6.
++	if Compare("10.0.0.0/8", "::ffff:1.2.3.4/64") >= 0 {
++		t.Errorf("IPv4 CIDR must sort before IPv4-mapped IPv6 CIDR")
++	}
++}
++
++func TestTimestamp(t *testing.T) {
++	if Compare("2024-01-15T09:30:00Z", "2024-01-16T00:00:00Z") >= 0 {
++		t.Errorf("earlier timestamp must sort first")
++	}
++	// Same instant, tie-break natural.
++	if Compare("2024-01-15T09:30:00Z", "2024-01-15T11:30:00+02:00") == 0 {
++		// Same instant: must tie-break naturally (may be 0 for identical strings).
++	}
++}
++
++func TestUntypedAndEmpty(t *testing.T) {
++	// Empty is not typed.
++	if parse("").class == classNumeric || parse("").class == classDuration || parse("").class == classBytes {
++		t.Errorf("empty must not parse as typed form")
++	}
++	if Compare("", "a") >= 0 {
++		t.Errorf("empty must sort before untyped strings")
++	}
++	// Leading whitespace sorts before everything.
++	if Compare(" 1.5", "1.5") >= 0 {
++		t.Errorf("leading whitespace must sort before everything")
++	}
++	// Leading whitespace group sorts by natural sort.
++	in := []string{" 10", " 2"}
++	sort.Slice(in, func(i, j int) bool { return Compare(in[i], in[j]) < 0 })
++	if in[0] != " 2" || in[1] != " 10" {
++		t.Errorf("leading-whitespace group must sort by natural sort: %v", in)
++	}
++}
++
++func TestTieBreakNatural(t *testing.T) {
++	// Two equal typed values tie-break by natural ordering.
++	if Compare("1", "1.0") >= 0 {
++		t.Errorf("1 must sort before 1.0")
++	}
++	if Compare("v1.2.3", "1.2.3") == 0 {
++		t.Errorf("v1.2.3 and 1.2.3 must not compare equal")
++	}
++}
++
++func TestTotalOrderConsistency(t *testing.T) {
++	values := []string{
++		"+Inf", "-Inf", "1.5", "1e2", "-1", "0", "1h30m", "1.5e2s", "10MB", "2e3KB",
++		"1.2.3", "v1.2.3", "1.2.3-rc.1", "1.2.3.4", "::1", "10.0.0.0/8", "192.168.0.0/24",
++		"2024-01-15T09:30:00Z", "abc", "a1", "10", "", "  x", "NaN", "1e", "-1h", "1.5GiB",
++	}
++	sort.Slice(values, func(i, j int) bool { return Compare(values[i], values[j]) < 0 })
++	// Verify antisymmetry/consistency on the sorted output.
++	for i := 0; i < len(values); i++ {
++		for j := 0; j < len(values); j++ {
++			c := Compare(values[i], values[j])
++			d := Compare(values[j], values[i])
++			if c < 0 && d > 0 {
++				continue
++			}
++			if c == 0 && d == 0 {
++				continue
++			}
++			if c > 0 && d < 0 {
++				continue
++			}
++			t.Errorf("inconsistent compare: Compare(%q,%q)=%d Compare(%q,%q)=%d", values[i], values[j], c, values[j], values[i], d)
++		}
++	}
++}

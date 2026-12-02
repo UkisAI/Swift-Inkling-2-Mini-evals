@@ -1,0 +1,953 @@
+diff --git a/chats.go b/chats.go
+index ff1dd0d..d30fe42 100644
+--- a/chats.go
++++ b/chats.go
+@@ -213,6 +213,58 @@ func (c *Chat) SendMessageStream(ctx context.Context, parts ...Part) iter.Seq2[*
+ 	return c.SendStream(ctx, p...)
+ }
+ 
++// finalizeStreamedFunctionCallTurn collapses a model turn made entirely of
++// streamed function calls into a single content containing every completed
++// call exactly once, using final accumulated Args, without partial fragments,
++// in the order in which those distinct calls first appeared in the turn.
++func finalizeStreamedFunctionCallTurn(contents []*Content) []*Content {
++	type callRecord struct {
++		fc *FunctionCall
++	}
++	keys := []string{}
++	calls := map[string]*callRecord{}
++	completed := map[string]bool{}
++	completedCount := map[string]int{}
++	for _, content := range contents {
++		if content == nil {
++			return nil
++		}
++		for _, part := range content.Parts {
++			if part == nil || part.FunctionCall == nil {
++				return nil
++			}
++			fc := part.FunctionCall
++			id := fc.ID
++			key := fmt.Sprintf("%s#%d", id, completedCount[id])
++			if _, seen := calls[key]; !seen {
++				calls[key] = &callRecord{}
++				keys = append(keys, key)
++			}
++			calls[key].fc = fc
++			if fc.WillContinue == nil || !*fc.WillContinue {
++				completed[key] = true
++				completedCount[id]++
++			}
++		}
++	}
++	var parts []*Part
++	for _, key := range keys {
++		if !completed[key] {
++			continue
++		}
++		fc := calls[key].fc
++		parts = append(parts, &Part{FunctionCall: &FunctionCall{
++			ID:   fc.ID,
++			Name: fc.Name,
++			Args: fc.Args,
++		}})
++	}
++	if len(parts) == 0 {
++		return nil
++	}
++	return []*Content{{Role: RoleModel, Parts: parts}}
++}
++
+ // SendStream function sends the conversation history with the additional user's message and returns the model's response.
+ func (c *Chat) SendStream(ctx context.Context, parts ...*Part) iter.Seq2[*GenerateContentResponse, error] {
+ 	inputContent := &Content{Parts: parts, Role: RoleUser}
+@@ -251,6 +303,11 @@ func (c *Chat) SendStream(ctx context.Context, parts ...*Part) iter.Seq2[*Genera
+ 				return
+ 			}
+ 		}
++		// A model turn made entirely of streamed function calls is stored as a
++		// normal completed function-call turn.
++		if finalized := finalizeStreamedFunctionCallTurn(outputContents); finalized != nil {
++			outputContents = finalized
++		}
+ 		// Record history. By default, use the first candidate for history.
+ 		finalIsValid := isValid && finishReason != FinishReasonUnspecified
+ 		c.recordHistory(ctx, inputContent, outputContents, finalIsValid)
+diff --git a/live.go b/live.go
+index a3439bf..1b27dc5 100644
+--- a/live.go
++++ b/live.go
+@@ -46,6 +46,8 @@ type Live struct {
+ type Session struct {
+ 	conn      *websocket.Conn
+ 	apiClient *apiClient
++	// partialArgsAccumulator accumulates streamed partialArgs for in-progress tool calls.
++	partialArgsAccumulator *partialArgsAccumulator
+ }
+ 
+ // Preview. Connect establishes a WebSocket connection to the specified
+@@ -316,6 +318,13 @@ func (s *Session) Receive() (*LiveServerMessage, error) {
+ 		return nil, err
+ 	}
+ 
++	if s.partialArgsAccumulator == nil {
++		s.partialArgsAccumulator = newPartialArgsAccumulator()
++	}
++	if err := accumulateLiveToolCalls(responseMap, s.partialArgsAccumulator); err != nil {
++		return nil, err
++	}
++
+ 	var message = new(LiveServerMessage)
+ 	err = mapToStruct(responseMap, message)
+ 	if err != nil {
+diff --git a/models.go b/models.go
+index dc436bf..aa64a68 100644
+--- a/models.go
++++ b/models.go
+@@ -4514,7 +4514,11 @@ func (m Models) generateContentStream(ctx context.Context, model string, content
+ 	if err != nil {
+ 		return yieldErrorAndEndIterator[GenerateContentResponse](err)
+ 	}
++	partialArgsAcc := newPartialArgsAccumulator()
+ 	return iterateResponseStream(&rs, func(responseMap map[string]any) (*GenerateContentResponse, error) {
++		if err := accumulateStreamedFunctionCalls(responseMap, partialArgsAcc); err != nil {
++			return nil, err
++		}
+ 		responseMap, err := fromConverter(responseMap, nil, parameterMap)
+ 		if err != nil {
+ 			return nil, err
+diff --git a/partial_args.go b/partial_args.go
+new file mode 100644
+index 0000000..18411ec
+--- /dev/null
++++ b/partial_args.go
+@@ -0,0 +1,516 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package genai
++
++import (
++	"fmt"
++	"strconv"
++	"strings"
++)
++
++// jsonPathSegment is a single parsed segment of a supported streamed JSON path.
++type jsonPathSegment struct {
++	isIndex bool
++	field   string
++	index   int
++}
++
++// parseJSONPath parses the supported streamed JSON path syntax: the root "$",
++// dot-separated field names, bracket-quoted field names (single or double
++// quoted), and zero-based array indexes. Wildcards and slices are not
++// supported.
++func parseJSONPath(path string) ([]jsonPathSegment, error) {
++	if path == "$" {
++		return []jsonPathSegment{}, nil
++	}
++	if !strings.HasPrefix(path, "$") {
++		return nil, fmt.Errorf("invalid JSON path %q: must start with '$'", path)
++	}
++	var segments []jsonPathSegment
++	i := 1
++	for i < len(path) {
++		c := path[i]
++		if c == '.' {
++			i++
++			start := i
++			for i < len(path) && path[i] != '.' && path[i] != '[' && path[i] != ']' {
++				i++
++			}
++			field := path[start:i]
++			if field == "" {
++				return nil, fmt.Errorf("invalid JSON path %q: empty field name", path)
++			}
++			segments = append(segments, jsonPathSegment{field: field})
++			continue
++		}
++		if c == '[' {
++			i++
++			if i >= len(path) {
++				return nil, fmt.Errorf("invalid JSON path %q: unexpected end of path", path)
++			}
++			if path[i] == '\'' || path[i] == '"' {
++				quote := path[i]
++				i++
++				var field strings.Builder
++				for i < len(path) && path[i] != quote {
++					if path[i] == '\\' && i+1 < len(path) {
++						i++
++						field.WriteByte(path[i])
++						i++
++						continue
++					}
++					field.WriteByte(path[i])
++					i++
++				}
++				if i >= len(path) {
++					return nil, fmt.Errorf("invalid JSON path %q: unterminated quoted field name", path)
++				}
++				i++ // skip closing quote
++				if i >= len(path) || path[i] != ']' {
++					return nil, fmt.Errorf("invalid JSON path %q: expected ']'", path)
++				}
++				i++
++				segments = append(segments, jsonPathSegment{field: field.String()})
++				continue
++			}
++			start := i
++			for i < len(path) && path[i] >= '0' && path[i] <= '9' {
++				i++
++			}
++			if i == start {
++				return nil, fmt.Errorf("invalid JSON path %q: expected array index or quoted field name", path)
++			}
++			index, err := strconv.Atoi(path[start:i])
++			if err != nil {
++				return nil, fmt.Errorf("invalid JSON path %q: %w", path, err)
++			}
++			if i >= len(path) || path[i] != ']' {
++				return nil, fmt.Errorf("invalid JSON path %q: expected ']'", path)
++			}
++			i++
++			segments = append(segments, jsonPathSegment{isIndex: true, index: index})
++			continue
++		}
++		return nil, fmt.Errorf("invalid JSON path %q: unexpected character %q", path, c)
++	}
++	return segments, nil
++}
++
++// canonicalPath returns a canonical string for the segments so that
++// equivalent paths (e.g. "$.foo" and "$['foo']") share one entry.
++func canonicalPath(segments []jsonPathSegment) string {
++	if len(segments) == 0 {
++		return "$"
++	}
++	var b strings.Builder
++	for _, seg := range segments {
++		if seg.isIndex {
++			b.WriteByte('i')
++			b.WriteByte(':')
++			b.WriteString(strconv.Itoa(seg.index))
++			b.WriteByte('|')
++		} else {
++			b.WriteByte('f')
++			b.WriteByte(':')
++			b.WriteString(seg.field)
++			b.WriteByte('|')
++		}
++	}
++	return b.String()
++}
++
++// getValueAtPath returns the value at the given segments. found is false when
++// the path does not exist.
++func getValueAtPath(value any, segments []jsonPathSegment) (any, bool, error) {
++	if value == nil {
++		return nil, false, nil
++	}
++	for _, seg := range segments {
++		if seg.isIndex {
++			arr, ok := value.([]any)
++			if !ok {
++				return nil, false, fmt.Errorf("expected array at index %d", seg.index)
++			}
++			if seg.index >= len(arr) {
++				return nil, false, nil
++			}
++			value = arr[seg.index]
++			continue
++		}
++		m, ok := value.(map[string]any)
++		if !ok {
++			return nil, false, fmt.Errorf("expected object at field %s", seg.field)
++		}
++		v, exists := m[seg.field]
++		if !exists {
++			return nil, false, nil
++		}
++		value = v
++	}
++	return value, true, nil
++}
++
++// setValueAtPath sets value at the given segments, creating intermediate
++// containers as needed. Arrays are extended (filled with null) as needed.
++func setValueAtPath(value any, segments []jsonPathSegment, newVal any) (any, error) {
++	if len(segments) == 0 {
++		return newVal, nil
++	}
++	if value == nil {
++		seg := segments[0]
++		if seg.isIndex {
++			value = []any{}
++		} else {
++			value = map[string]any{}
++		}
++	}
++	seg := segments[0]
++	if seg.isIndex {
++		arr, ok := value.([]any)
++		if !ok {
++			return nil, fmt.Errorf("expected array at index %d", seg.index)
++		}
++		if seg.index >= len(arr) {
++			newArr := make([]any, seg.index+1)
++			copy(newArr, arr)
++			arr = newArr
++		}
++		child, err := setValueAtPath(arr[seg.index], segments[1:], newVal)
++		if err != nil {
++			return nil, err
++		}
++		arr[seg.index] = child
++		return arr, nil
++	}
++	m, ok := value.(map[string]any)
++	if !ok {
++		return nil, fmt.Errorf("expected object at field %s", seg.field)
++	}
++	childVal := m[seg.field]
++	if childVal == nil && len(segments) > 1 {
++		if segments[1].isIndex {
++			childVal = []any{}
++		} else {
++			childVal = map[string]any{}
++		}
++	}
++	child, err := setValueAtPath(childVal, segments[1:], newVal)
++	if err != nil {
++		return nil, err
++	}
++	m[seg.field] = child
++	return m, nil
++}
++
++// shapeOf returns the JSON shape of a value.
++func shapeOf(value any) string {
++	switch value.(type) {
++	case nil:
++		return "null"
++	case bool:
++		return "bool"
++	case float64:
++		return "number"
++	case int:
++		return "number"
++	case string:
++		return "string"
++	case map[string]any:
++		return "object"
++	case []any:
++		return "array"
++	default:
++		return "other"
++	}
++}
++
++func compatibleShape(current any, shape string) bool {
++	curShape := shapeOf(current)
++	if curShape == "other" {
++		return false
++	}
++	switch shape {
++	case "null":
++		return curShape == "null"
++	case "string":
++		return curShape == "string"
++	case "bool":
++		return curShape == "bool"
++	case "number":
++		return curShape == "number"
++	}
++	return false
++}
++
++// partialArgsCallState holds the accumulated state of one in-progress
++// streamed function call.
++type partialArgsCallState struct {
++	value        any
++	continuation map[string]bool
++}
++
++func newPartialArgsCallState() *partialArgsCallState {
++	return &partialArgsCallState{continuation: map[string]bool{}}
++}
++
++// partialArgsAccumulator keeps per-call accumulated state for one stream.
++type partialArgsAccumulator struct {
++	states map[string]*partialArgsCallState
++}
++
++func newPartialArgsAccumulator() *partialArgsAccumulator {
++	return &partialArgsAccumulator{states: map[string]*partialArgsCallState{}}
++}
++
++// deepCopyAny deep copies a JSON-ish value.
++func deepCopyAny(v any) any {
++	if v == nil {
++		return nil
++	}
++	out, err := jsonCopy(v)
++	if err != nil {
++		return v
++	}
++	return out
++}
++
++func jsonCopy(v any) (any, error) {
++	var out any
++	if err := deepCopy(v, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++// mergeArgs deep-merges extra into base (base owns the result).
++func mergeArgs(base any, extra map[string]any) any {
++	m, ok := base.(map[string]any)
++	if !ok {
++		m = make(map[string]any)
++	}
++	for k, v := range extra {
++		exp := deepCopyAny(v)
++		existing, exists := m[k]
++		if exists {
++			if em, ok1 := existing.(map[string]any); ok1 {
++				if exm, ok2 := exp.(map[string]any); ok2 {
++					m[k] = mergeArgs(em, exm)
++					continue
++				}
++			}
++		}
++		m[k] = exp
++	}
++	return m
++}
++
++// accumulateFunctionCall applies the streamed fragments of one function call
++// to its accumulated state and sets the accumulated value on the call's "args".
++func accumulateFunctionCall(acc *partialArgsAccumulator, fc map[string]any) error {
++	id, _ := fc["id"].(string)
++	willContinue := false
++	if wc, ok := fc["willContinue"]; ok {
++		if b, ok := wc.(bool); ok {
++			willContinue = b
++		}
++	}
++
++	st := acc.states[id]
++	if st == nil {
++		st = newPartialArgsCallState()
++		acc.states[id] = st
++	}
++
++	// Existing args sent with the call remain part of the accumulated result.
++	if args, ok := fc["args"].(map[string]any); ok && len(args) > 0 {
++		st.value = mergeArgs(st.value, args)
++	}
++
++	partialArgs, ok := fc["partialArgs"].([]any)
++	if !ok {
++		partialArgs = nil
++	}
++	for _, fragRaw := range partialArgs {
++		frag, ok := fragRaw.(map[string]any)
++		if !ok {
++			return fmt.Errorf("invalid partialArgs fragment: expected object")
++		}
++		if err := applyPartialArg(st, frag); err != nil {
++			return err
++		}
++	}
++
++	// Refresh continuation handling and persist the accumulated value.
++	if willContinue {
++		// Keep the state for the next fragment(s) of this call.
++		acc.states[id] = st
++	} else {
++		// The call stops carrying state once willContinue is false/omitted.
++		delete(acc.states, id)
++	}
++
++	if st.value == nil {
++		// Nothing accumulated: leave the call as-is.
++		return nil
++	}
++	if _, ok := st.value.(map[string]any); !ok {
++		return fmt.Errorf("accumulated function call args must be a JSON object")
++	}
++	fc["args"] = deepCopyAny(st.value)
++	return nil
++}
++
++// applyPartialArg applies one partialArgs fragment to the call state.
++func applyPartialArg(st *partialArgsCallState, frag map[string]any) error {
++	pathRaw, _ := frag["jsonPath"].(string)
++	segments, err := parseJSONPath(pathRaw)
++	if err != nil {
++		return err
++	}
++
++	var value any
++	var shape string
++	if v, ok := frag["boolValue"]; ok {
++		b, ok := v.(bool)
++		if !ok {
++			return fmt.Errorf("boolValue must be a boolean")
++		}
++		value = b
++		shape = "bool"
++	} else if _, ok := frag["nullValue"]; ok {
++		value = nil
++		shape = "null"
++	} else if v, ok := frag["numberValue"]; ok {
++		switch n := v.(type) {
++		case float64:
++			value = n
++		case float32:
++			value = float64(n)
++		case int:
++			value = float64(n)
++		case int64:
++			value = float64(n)
++		default:
++			return fmt.Errorf("numberValue must be a number")
++		}
++		shape = "number"
++	} else if v, ok := frag["stringValue"]; ok {
++		s, ok := v.(string)
++		if !ok {
++			return fmt.Errorf("stringValue must be a string")
++		}
++		value = s
++		shape = "string"
++	} else {
++		// No value: only a continuation marker.
++		willContinue := false
++		if wc, ok := frag["willContinue"]; ok {
++			if b, ok := wc.(bool); ok {
++				willContinue = b
++			}
++		}
++		st.continuation[canonicalPath(segments)] = willContinue
++		return nil
++	}
++
++	willContinue := false
++	if wc, ok := frag["willContinue"]; ok {
++		if b, ok := wc.(bool); ok {
++			willContinue = b
++		}
++	}
++
++	canon := canonicalPath(segments)
++	current, found, err := getValueAtPath(st.value, segments)
++	if err != nil {
++		return err
++	}
++
++	if st.continuation[canon] && shape == "string" && found && current != nil && shapeOf(current) == "string" {
++		// The earlier fragment had willContinue=true: append in arrival order.
++		value = current.(string) + value.(string)
++		shape = "string"
++	} else if found && current != nil && !compatibleShape(current, shape) {
++		return fmt.Errorf("incompatible shapes at path %s: existing %s, new %s", pathRaw, shapeOf(current), shape)
++	}
++
++	newValue, err := setValueAtPath(st.value, segments, value)
++	if err != nil {
++		return err
++	}
++	st.value = newValue
++	st.continuation[canon] = willContinue
++	return nil
++}
++
++// accumulateStreamedFunctionCalls accumulates streamed partialArgs for every
++// function call in a GenerateContent response map.
++func accumulateStreamedFunctionCalls(responseMap map[string]any, acc *partialArgsAccumulator) error {
++	candidates, ok := responseMap["candidates"].([]any)
++	if !ok {
++		return nil
++	}
++	for _, cRaw := range candidates {
++		candidate, ok := cRaw.(map[string]any)
++		if !ok {
++			continue
++		}
++		contentRaw, ok := candidate["content"].(map[string]any)
++		if !ok {
++			continue
++		}
++		parts, ok := contentRaw["parts"].([]any)
++		if !ok {
++			continue
++		}
++		for _, pRaw := range parts {
++			part, ok := pRaw.(map[string]any)
++			if !ok {
++				continue
++			}
++			fcRaw, ok := part["functionCall"].(map[string]any)
++			if !ok {
++				continue
++			}
++			if err := accumulateFunctionCall(acc, fcRaw); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
++// accumulateLiveToolCalls accumulates streamed partialArgs for every function
++// call in a LiveServerMessage toolCall.
++func accumulateLiveToolCalls(responseMap map[string]any, acc *partialArgsAccumulator) error {
++	toolCall, ok := responseMap["toolCall"].(map[string]any)
++	if !ok {
++		return nil
++	}
++	functionCalls, ok := toolCall["functionCalls"].([]any)
++	if !ok {
++		return nil
++	}
++	for _, fcRaw := range functionCalls {
++		fc, ok := fcRaw.(map[string]any)
++		if !ok {
++			continue
++		}
++		if err := accumulateFunctionCall(acc, fc); err != nil {
++			return err
++		}
++	}
++	return nil
++}
+diff --git a/partial_args_test.go b/partial_args_test.go
+new file mode 100644
+index 0000000..84bf220
+--- /dev/null
++++ b/partial_args_test.go
+@@ -0,0 +1,307 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package genai
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++
++	"cloud.google.com/go/auth"
++	"github.com/google/go-cmp/cmp"
++)
++
++func segmentStrings(segs []jsonPathSegment) []string {
++	out := make([]string, 0, len(segs))
++	for _, seg := range segs {
++		if seg.isIndex {
++			out = append(out, "["+fmt.Sprintf("%d", seg.index)+"]")
++		} else {
++			out = append(out, "."+seg.field)
++		}
++	}
++	return out
++}
++
++func TestParseJSONPath(t *testing.T) {
++	tests := []struct {
++		path     string
++		segments []jsonPathSegment
++		wantErr  bool
++	}{
++		{"$", []jsonPathSegment{}, false},
++		{"$.foo", []jsonPathSegment{{field: "foo"}}, false},
++		{"$.foo.bar", []jsonPathSegment{{field: "foo"}, {field: "bar"}}, false},
++		{"$['foo']", []jsonPathSegment{{field: "foo"}}, false},
++		{`$["foo"]`, []jsonPathSegment{{field: "foo"}}, false},
++		{"$['foo.bar']", []jsonPathSegment{{field: "foo.bar"}}, false},
++		{"$[0]", []jsonPathSegment{{isIndex: true, index: 0}}, false},
++		{"$.foo[2]", []jsonPathSegment{{field: "foo"}, {isIndex: true, index: 2}}, false},
++		{"$['foo'][1]", []jsonPathSegment{{field: "foo"}, {isIndex: true, index: 1}}, false},
++		{"$.foo.bar[1].baz", []jsonPathSegment{{field: "foo"}, {field: "bar"}, {isIndex: true, index: 1}, {field: "baz"}}, false},
++		{"$.foo-bar", []jsonPathSegment{{field: "foo-bar"}}, false},
++		{"", nil, true},
++		{"foo", nil, true},
++		{"$.", nil, true},
++		{"$[*]", nil, true},
++		{"$.foo[", nil, true},
++		{"$.foo]", nil, true},
++		{"$[0", nil, true},
++		{"$[0]]", nil, true},
++		{"$[-1]", nil, true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.path, func(t *testing.T) {
++			got, err := parseJSONPath(tt.path)
++			if (err != nil) != tt.wantErr {
++				t.Fatalf("parseJSONPath(%q) err = %v, wantErr %v", tt.path, err, tt.wantErr)
++			}
++			if err != nil {
++				return
++			}
++			if diff := cmp.Diff(segmentStrings(tt.segments), segmentStrings(got)); diff != "" {
++				t.Errorf("parseJSONPath(%q) mismatch (-want +got):\n%s", tt.path, diff)
++			}
++		})
++	}
++}
++
++func newStreamTestClient(t *testing.T, handler http.Handler) (*Client, *httptest.Server) {
++	t.Helper()
++	ts := httptest.NewServer(handler)
++	t.Cleanup(ts.Close)
++	cc := &ClientConfig{
++		HTTPOptions: HTTPOptions{BaseURL: ts.URL},
++		HTTPClient:  ts.Client(),
++		Credentials: &auth.Credentials{},
++	}
++	ac := &apiClient{clientConfig: cc}
++	client := &Client{
++		clientConfig: *cc,
++		Chats:        &Chats{apiClient: ac},
++		Models:       &Models{apiClient: ac},
++	}
++	return client, ts
++}
++
++func sseHandler(t *testing.T, chunks []string) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		w.WriteHeader(http.StatusOK)
++		for _, chunk := range chunks {
++			fmt.Fprintf(w, "data: %s\n\n", chunk)
++		}
++	})
++}
++
++func TestStreamedFunctionCallArgsAccumulation(t *testing.T) {
++	chunks := []string{
++		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"1","name":"f","partialArgs":[{"jsonPath":"$.a","stringValue":"hel","willContinue":true},{"jsonPath":"$.b","stringValue":"x"}],"willContinue":true}}]},"finishReason":"STOP"}]}`,
++		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"1","name":"f","partialArgs":[{"jsonPath":"$.a","stringValue":"lo","willContinue":false}],"willContinue":true}}]},"finishReason":"STOP"}]}`,
++		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"1","name":"f","args":{"z":1},"willContinue":false}}]},"finishReason":"STOP"}]}`,
++	}
++	client, _ := newStreamTestClient(t, sseHandler(t, chunks))
++	var responses []*GenerateContentResponse
++	for result, err := range client.Models.GenerateContentStream(context.Background(), "gemini-2.5-pro", []*Content{{Role: "user", Parts: []*Part{{Text: "hi"}}}}, nil) {
++		if err != nil {
++			t.Fatalf("stream failed: %v", err)
++		}
++		responses = append(responses, result)
++	}
++	if len(responses) != 3 {
++		t.Fatalf("expected 3 chunks, got %d", len(responses))
++	}
++
++	wantArgs := []map[string]any{
++		{"a": "hel", "b": "x"},
++		{"a": "hello", "b": "x"},
++		{"a": "hello", "b": "x", "z": 1.0},
++	}
++	for i, resp := range responses {
++		fc := resp.Candidates[0].Content.Parts[0].FunctionCall
++		if fc == nil {
++			t.Fatalf("chunk %d: missing function call", i)
++		}
++		if diff := cmp.Diff(wantArgs[i], fc.Args); diff != "" {
++			t.Errorf("chunk %d: Args mismatch (-want +got):\n%s", i, diff)
++		}
++		// FunctionCalls() must expose the same accumulated Args.
++		calls := resp.FunctionCalls()
++		if len(calls) != 1 || calls[0].Args == nil {
++			t.Fatalf("chunk %d: FunctionCalls() mismatch", i)
++		}
++		if diff := cmp.Diff(fc.Args, calls[0].Args); diff != "" {
++			t.Errorf("chunk %d: FunctionCalls() Args mismatch:\n%s", i, diff)
++		}
++	}
++}
++
++func TestStreamedFunctionCallIncompatibleShapesError(t *testing.T) {
++	chunks := []string{
++		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"1","name":"f","partialArgs":[{"jsonPath":"$.a","stringValue":"x"}],"willContinue":true}}]},"finishReason":"STOP"}]}`,
++		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"1","name":"f","partialArgs":[{"jsonPath":"$.a","numberValue":1}],"willContinue":false}}]},"finishReason":"STOP"}]}`,
++	}
++	client, _ := newStreamTestClient(t, sseHandler(t, chunks))
++	errs := 0
++	for _, err := range client.Models.GenerateContentStream(context.Background(), "gemini-2.5-pro", []*Content{{Role: "user", Parts: []*Part{{Text: "hi"}}}}, nil) {
++		if err != nil {
++			errs++
++		}
++	}
++	if errs == 0 {
++		t.Fatal("expected an error for incompatible shapes")
++	}
++}
++
++func TestStreamedFunctionCallNullAndArrayPaths(t *testing.T) {
++	chunks := []string{
++		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"1","name":"f","partialArgs":[{"jsonPath":"$.a[0]","stringValue":"x"},{"jsonPath":"$.a[1]","numberValue":2},{"jsonPath":"$.b","nullValue":""}],"willContinue":false}}]},"finishReason":"STOP"}]}`,
++	}
++	client, _ := newStreamTestClient(t, sseHandler(t, chunks))
++	var responses []*GenerateContentResponse
++	for result, err := range client.Models.GenerateContentStream(context.Background(), "gemini-2.5-pro", []*Content{{Role: "user", Parts: []*Part{{Text: "hi"}}}}, nil) {
++		if err != nil {
++			t.Fatalf("stream failed: %v", err)
++		}
++		responses = append(responses, result)
++	}
++	if len(responses) != 1 {
++		t.Fatalf("expected 1 chunk, got %d", len(responses))
++	}
++	fc := responses[0].Candidates[0].Content.Parts[0].FunctionCall
++	want := map[string]any{"a": []any{"x", 2.0}, "b": nil}
++	if diff := cmp.Diff(want, fc.Args); diff != "" {
++		t.Errorf("Args mismatch (-want +got):\n%s", diff)
++	}
++}
++
++func TestLiveToolCallAccumulation(t *testing.T) {
++	acc := newPartialArgsAccumulator()
++	chunk1 := map[string]any{"toolCall": map[string]any{"functionCalls": []any{
++		map[string]any{"id": "1", "name": "f", "partialArgs": []any{
++			map[string]any{"jsonPath": "$.a", "stringValue": "hel", "willContinue": true},
++		}, "willContinue": true},
++	}}}
++	chunk2 := map[string]any{"toolCall": map[string]any{"functionCalls": []any{
++		map[string]any{"id": "1", "name": "f", "partialArgs": []any{
++			map[string]any{"jsonPath": "$.a", "stringValue": "lo", "willContinue": false},
++		}, "willContinue": false},
++	}}}
++	if err := accumulateLiveToolCalls(chunk1, acc); err != nil {
++		t.Fatalf("chunk1: %v", err)
++	}
++	if err := accumulateLiveToolCalls(chunk2, acc); err != nil {
++		t.Fatalf("chunk2: %v", err)
++	}
++	fc := chunk2["toolCall"].(map[string]any)["functionCalls"].([]any)[0].(map[string]any)
++	if diff := cmp.Diff(map[string]any{"a": "hello"}, fc["args"]); diff != "" {
++		t.Errorf("Args mismatch (-want +got):\n%s", diff)
++	}
++
++	// A later call reusing the same id starts from a fresh state.
++	chunk3 := map[string]any{"toolCall": map[string]any{"functionCalls": []any{
++		map[string]any{"id": "1", "name": "f", "partialArgs": []any{
++			map[string]any{"jsonPath": "$.b", "stringValue": "new", "willContinue": false},
++		}, "willContinue": false},
++	}}}
++	if err := accumulateLiveToolCalls(chunk3, acc); err != nil {
++		t.Fatalf("chunk3: %v", err)
++	}
++	fc3 := chunk3["toolCall"].(map[string]any)["functionCalls"].([]any)[0].(map[string]any)
++	if diff := cmp.Diff(map[string]any{"b": "new"}, fc3["args"]); diff != "" {
++		t.Errorf("fresh state mismatch (-want +got):\n%s", diff)
++	}
++}
++
++func TestChatHistoryStreamingFunctionCalls(t *testing.T) {
++	chunks := []string{
++		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"1","name":"f","partialArgs":[{"jsonPath":"$.a","stringValue":"hel","willContinue":true}],"willContinue":true}}]},"finishReason":"STOP"}]}`,
++		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"1","name":"f","partialArgs":[{"jsonPath":"$.a","stringValue":"lo","willContinue":false}],"willContinue":false}}]},"finishReason":"STOP"}]}`,
++	}
++	var replayBody []byte
++	var mu sync.Mutex
++	var requestCount int
++	client, _ := newStreamTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, _ := io.ReadAll(r.Body)
++		mu.Lock()
++		requestCount++
++		if requestCount == 2 {
++			replayBody = body
++		}
++		mu.Unlock()
++		if r.URL.Path == "" {
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		if requestCount == 1 {
++			w.Header().Set("Content-Type", "text/event-stream")
++			w.WriteHeader(http.StatusOK)
++			for _, chunk := range chunks {
++				fmt.Fprintf(w, "data: %s\n\n", chunk)
++			}
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(http.StatusOK)
++		fmt.Fprint(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
++	}))
++	chat, err := client.Chats.Create(context.Background(), "gemini-2.5-pro", nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for range chat.SendStream(context.Background(), &Part{Text: "hi"}) {
++	}
++	if _, err := chat.SendMessage(context.Background(), Part{Text: "next"}); err != nil {
++		t.Fatal(err)
++	}
++	history := chat.History(true)
++	var modelTurns []*Content
++	for _, c := range history {
++		if c.Role == RoleModel {
++			modelTurns = append(modelTurns, c)
++		}
++	}
++	if len(modelTurns) != 2 {
++		t.Fatalf("expected 2 stored model turns, got %d (history: %v)", len(modelTurns), history)
++	}
++	if len(modelTurns[0].Parts) != 1 {
++		t.Fatalf("expected 1 part, got %d", len(modelTurns[0].Parts))
++	}
++	fc := modelTurns[0].Parts[0].FunctionCall
++	if fc == nil {
++		t.Fatal("expected a function call part")
++	}
++	if len(fc.PartialArgs) != 0 {
++		t.Errorf("stored call must not contain partialArgs: %v", fc.PartialArgs)
++	}
++	if fc.WillContinue != nil {
++		t.Errorf("stored call must not carry willContinue: %v", fc.WillContinue)
++	}
++	if diff := cmp.Diff(map[string]any{"a": "hello"}, fc.Args); diff != "" {
++		t.Errorf("Args mismatch (-want +got):\n%s", diff)
++	}
++	// The replay of the stored turn must be a normal completed function-call turn.
++	if !strings.Contains(string(replayBody), `"functionCall"`) || !strings.Contains(string(replayBody), `"a":"hello"`) {
++		t.Errorf("replay request body does not contain the completed function call: %s", replayBody)
++	}
++	if strings.Contains(string(replayBody), `"partialArgs"`) {
++		t.Errorf("replay request body must not contain partialArgs: %s", replayBody)
++	}
++}

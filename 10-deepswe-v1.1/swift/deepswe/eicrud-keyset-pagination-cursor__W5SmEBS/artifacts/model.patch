@@ -1,0 +1,531 @@
+diff --git a/core/crud/crud.authorization.service.ts b/core/crud/crud.authorization.service.ts
+index 25b2187..e19bacb 100644
+--- a/core/crud/crud.authorization.service.ts
++++ b/core/crud/crud.authorization.service.ts
+@@ -33,6 +33,7 @@ const SKIPPABLE_OPTIONS = [
+   'limit',
+   'offset',
+   'orderBy',
++  'cursor',
+   'fields',
+   'mockRole',
+   'cached',
+diff --git a/core/crud/crud.service.ts b/core/crud/crud.service.ts
+index 17aead4..267fc6c 100644
+--- a/core/crud/crud.service.ts
++++ b/core/crud/crud.service.ts
+@@ -45,6 +45,44 @@ import { CrudOptions } from '.';
+ import { CrudErrors } from '@eicrud/shared/CrudErrors';
+ import { truncate } from 'fs';
+ 
++function normalizeOrderBy(
++  orderBy: any,
++  idField: string,
++): { dbOrderBy: Record<string, string>; sortSpec: { field: string; dir: 'asc' | 'desc' }[]; userSortSpec: { field: string; dir: 'asc' | 'desc' }[] } {
++  const arr = !orderBy ? [] : Array.isArray(orderBy) ? orderBy : [orderBy];
++  const sortSpec: { field: string; dir: 'asc' | 'desc' }[] = [];
++  for (const obj of arr) {
++    if (!obj || typeof obj !== 'object') {
++      continue;
++    }
++    for (const [field, dir] of Object.entries(obj)) {
++      if (sortSpec.some((p) => p.field === field)) {
++        continue;
++      }
++      const d = String(dir).toLowerCase();
++      sortSpec.push({
++        field,
++        dir: d.includes('desc') || d === '-1' ? 'desc' : 'asc',
++      });
++    }
++  }
++  if (!sortSpec.some((p) => p.field === idField)) {
++    sortSpec.push({ field: idField, dir: 'asc' });
++  }
++  const dbOrderBy: Record<string, string> = {};
++  for (const { field, dir } of sortSpec) {
++    dbOrderBy[field] = dir;
++  }
++  const userSortSpec = sortSpec.filter(
++    (s) => arr.some((o) => o && o[s.field] !== undefined),
++  );
++  return { dbOrderBy, sortSpec, userSortSpec };
++}
++
++function encodeCursor(payload: Record<string, any>): string {
++  return Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64');
++}
++
+ const NAMES_REGEX = /([^\s,]+)/g;
+ const COMMENTS_REGEX = /((\/\/.*$)|(\/\*[\s\S]*?\*\/))/gm;
+ function getFunctionParamsNames(fun) {
+@@ -557,10 +595,12 @@ export class CrudService<T extends CrudEntity> {
+     inheritance?: Inheritance,
+   ): Promise<FindResponseDto<T>> {
+     const opParams = this.getOpParams(opOptions, ctx);
++    let queryForHooks = entity;
+     try {
+       if (!opParams.options?.skipServiceHooks) {
+         entity = await this.beforeReadHook(entity, ctx);
+       }
++      queryForHooks = entity;
+ 
+       if (Array.isArray(entity[this.crudConfig.id_field])) {
+         this.makeInQuery(entity[this.crudConfig.id_field], entity);
+@@ -570,21 +610,107 @@ export class CrudService<T extends CrudEntity> {
+ 
+       const em = opParams.em || this.entityManager.fork();
+       const opts = this.getReadOptions(ctx, opParams);
++      const idField = this.crudConfig.id_field;
++      const { dbOrderBy, sortSpec, userSortSpec } = normalizeOrderBy(
++        opts.orderBy,
++        idField,
++      );
++      const hasOrderBy = userSortSpec.length > 0;
++      const cursor = opts.cursor;
++
++      if (cursor !== undefined && cursor !== null && cursor !== '') {
++        if (!hasOrderBy) {
++          throw new BadRequestException('cursor requires orderBy');
++        }
++        if (opts.offset !== undefined) {
++          throw new BadRequestException(
++            'cursor cannot be used together with offset',
++          );
++        }
++        const cursorPayload = this.decodeCursor(cursor);
++        const expectedSort = sortSpec
++          .map((s) => `${s.field}:${s.dir}`)
++          .join(',');
++        if (cursorPayload.__sort !== expectedSort) {
++          throw new BadRequestException(
++            'cursor sort columns/directions do not match orderBy',
++          );
++        }
++        if (
++          cursorPayload[idField] === undefined ||
++          cursorPayload[idField] === null
++        ) {
++          throw new BadRequestException('cursor is missing the entity id');
++        }
++        const meta = this.entityManager.getMetadata().get(this.entity.name);
++        const converted: Record<string, any> = {};
++        for (const key of Object.keys(cursorPayload)) {
++          if (key === '__sort') {
++            converted.__sort = cursorPayload.__sort;
++            continue;
++          }
++          const field = meta.properties[key];
++          converted[key] = field?.primary
++            ? this.dbAdapter.checkId(cursorPayload[key])
++            : cursorPayload[key];
++        }
++        const conditions: any[] = [];
++        for (let i = 0; i < sortSpec.length; i++) {
++          const { field, dir } = sortSpec[i];
++          const cond: any = {};
++          for (let j = 0; j < i; j++) {
++            cond[sortSpec[j].field] = converted[sortSpec[j].field];
++          }
++          cond[field] =
++            dir === 'asc' ? { $gt: converted[field] } : { $lt: converted[field] };
++          conditions.push(cond);
++        }
++        entity = { $and: [entity, { $or: conditions }] } as unknown as Partial<T>;
++      }
++      const dbOpts: any = {
++        ...opts,
++        orderBy: hasOrderBy ? dbOrderBy : undefined,
++      };
++      delete dbOpts.cursor;
++
+       let result: FindResponseDto<T>;
+-      if (opts.limit) {
+-        const res = await em.findAndCount(this.entity, entity, opts as any);
+-        result = { data: res[0], total: res[1], limit: opts.limit };
++      if (opts.limit && hasOrderBy) {
++        const [rows, total] = await em.findAndCount(this.entity, entity as any, {
++          ...dbOpts,
++          limit: opts.limit + 1,
++        } as any);
++        const hasMore = rows.length > opts.limit;
++        const data = hasMore ? rows.slice(0, opts.limit) : rows;
++        result = { data, total, limit: opts.limit };
++        if (hasMore && data.length > 0) {
++          const payload = await this.buildCursorPayload(
++            data[data.length - 1],
++            sortSpec,
++            idField,
++            em,
++          );
++          if (payload) {
++            result.nextCursor = encodeCursor(payload);
++          }
++        }
++      } else if (opts.limit) {
++        const [rows, total] = await em.findAndCount(
++          this.entity,
++          entity as any,
++          dbOpts as any,
++        );
++        result = { data: rows, total, limit: opts.limit };
+       } else {
+-        const res = await em.find(this.entity, entity, opts as any);
+-        result = { data: res };
++        const rows = await em.find(this.entity, entity as any, dbOpts as any);
++        result = { data: rows };
+       }
+       if (!opParams.options?.skipServiceHooks) {
+-        result = await this.afterReadHook(result, entity, ctx);
++        result = await this.afterReadHook(result, queryForHooks, ctx);
+       }
+       return result;
+     } catch (e) {
+       if (!opParams.options?.skipServiceHooks) {
+-        const res = await this.errorReadHook(entity, ctx, e);
++        const res = await this.errorReadHook(queryForHooks, ctx, e);
+         if (res) {
+           return res;
+         }
+@@ -593,6 +719,52 @@ export class CrudService<T extends CrudEntity> {
+     }
+   }
+ 
++  private decodeCursor(cursor: string): Record<string, any> {
++    let payload: any;
++    try {
++      payload = JSON.parse(Buffer.from(cursor, 'base64').toString('utf-8'));
++    } catch {
++      throw new BadRequestException('Invalid cursor: cannot decode');
++    }
++    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++      throw new BadRequestException('Invalid cursor: not a JSON object');
++    }
++    return payload;
++  }
++
++  private async buildCursorPayload(
++    row: T,
++    sortSpec: { field: string; dir: 'asc' | 'desc' }[],
++    idField: string,
++    em: EntityManager,
++  ): Promise<Record<string, any> | null> {
++    if (!row) {
++      return null;
++    }
++    const payload: Record<string, any> = {};
++    let missing = false;
++    for (const { field } of sortSpec) {
++      if ((row as any)[field] === undefined) {
++        missing = true;
++        break;
++      }
++      payload[field] = (row as any)[field];
++    }
++    if (missing) {
++      const full = await em.findOne(this.entity, {
++        [idField]: this.dbAdapter.checkId((row as any)[idField]),
++      } as any);
++      if (!full) {
++        return null;
++      }
++      for (const { field } of sortSpec) {
++        payload[field] = (full as any)[field];
++      }
++    }
++    payload.__sort = sortSpec.map((s) => `${s.field}:${s.dir}`).join(',');
++    return payload;
++  }
++
+   async $findIds(
+     entity: Partial<T>,
+     ctx: CrudContext<T>,
+diff --git a/core/crud/model/CrudOptions.ts b/core/crud/model/CrudOptions.ts
+index cb1e5d4..c4a040e 100644
+--- a/core/crud/model/CrudOptions.ts
++++ b/core/crud/model/CrudOptions.ts
+@@ -53,6 +53,11 @@ export class CrudOptions<T = any> implements ICrudOptions {
+   @IsInt()
+   offset?: number;
+ 
++  @IsOptional()
++  @IsString()
++  @$MaxSize(300)
++  cursor?: string;
++
+   @IsOptional()
+   @IsObject({ each: true })
+   orderBy?: OrderByType<T>;
+diff --git a/shared/interfaces.ts b/shared/interfaces.ts
+index c6d74b7..027c88e 100644
+--- a/shared/interfaces.ts
++++ b/shared/interfaces.ts
+@@ -28,6 +28,7 @@ export interface ICrudOptions<T = any> {
+   fields?: string[];
+   limit?: number;
+   offset?: number;
++  cursor?: string;
+   cached?: boolean;
+   allowIdOverride?: boolean;
+ 
+@@ -55,6 +56,7 @@ export interface FindResponseDto<T = any> {
+   data: T[];
+   total?: number;
+   limit?: number;
++  nextCursor?: string;
+ }
+ 
+ export interface PatchResponseDto<T = any> {
+diff --git a/test/core/core.cursor.spec.ts b/test/core/core.cursor.spec.ts
+new file mode 100644
+index 0000000..e2feb81
+--- /dev/null
++++ b/test/core/core.cursor.spec.ts
+@@ -0,0 +1,247 @@
++import { Test, TestingModule } from '@nestjs/testing';
++import {
++  getModule,
++  createNestApplication,
++  readyApp,
++  dropDatabases,
++} from '../src/app.module';
++import { MyUserService } from '../src/services/my-user/my-user.service';
++import { NestFastifyApplication } from '@nestjs/platform-fastify';
++import { EntityManager } from '@mikro-orm/core';
++import {
++  CRUD_CONFIG_KEY,
++  CrudConfigService,
++} from '../../core/config/crud.config.service';
++import { createAccountsAndProfiles, TestUser } from '../test.utils';
++import { timeout } from '../env';
++
++const NB_MELONS = 5;
++
++describe('Cursor pagination', () => {
++  let app: NestFastifyApplication;
++  let crudConfig: CrudConfigService;
++  let userService: MyUserService;
++  let entityManager: EntityManager;
++  let jwt: string;
++  let userId: string;
++
++  const users: Record<string, TestUser> = {
++    'Cursor User': {
++      email: 'cursor@test.com',
++      role: 'super_admin',
++      bio: 'bio',
++      melons: NB_MELONS,
++    },
++  };
++
++  const encode = (payload: any) =>
++    Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64');
++
++  beforeAll(async () => {
++    const moduleRef: TestingModule = await Test.createTestingModule(
++      getModule(require('path').basename(__filename)),
++    ).compile();
++    await dropDatabases(moduleRef);
++
++    app = createNestApplication(moduleRef);
++    await app.init();
++    await readyApp(app);
++
++    crudConfig = moduleRef.get<CrudConfigService>(CRUD_CONFIG_KEY, {
++      strict: false,
++    });
++    userService = app.get<MyUserService>(MyUserService);
++    entityManager = app.get<EntityManager>(EntityManager);
++
++    await createAccountsAndProfiles(users, userService, crudConfig, {
++      testAdminCreds: { email: 'cursor@test.com', password: 'testpassword' },
++    });
++    jwt = users['Cursor User'].jwt;
++    userId = users['Cursor User'][crudConfig.id_field];
++  }, timeout * 2);
++
++  async function get(options: any, extraQuery?: any) {
++    const q: any = {
++      query: JSON.stringify({ owner: userId, ...(extraQuery || {}) }),
++      options: JSON.stringify(options),
++    };
++    const url =
++      '/crud/s/melon/many?' +
++      new URLSearchParams({
++        query: q.query,
++        options: q.options,
++      }).toString();
++    const res = await app.inject({
++      method: 'GET',
++      url,
++      headers: { Cookie: `eicrud-jwt=${jwt};` },
++    });
++    return { status: res.statusCode, json: res.payload ? res.json() : null };
++  }
++
++  it('paginates with nextCursor and follows keyset pages', async () => {
++    const page1 = await get({ orderBy: { price: 'asc' }, limit: 2 });
++    expect(page1.status).toBe(200);
++    expect(page1.json.data.length).toBe(2);
++    expect(page1.json.data.map((m) => m.price)).toEqual([0, 1]);
++    expect(page1.json.nextCursor).toBeTruthy();
++
++    const page2 = await get({
++      orderBy: { price: 'asc' },
++      limit: 2,
++      cursor: page1.json.nextCursor,
++    });
++    expect(page2.status).toBe(200);
++    expect(page2.json.data.length).toBe(2);
++    expect(page2.json.data.map((m) => m.price)).toEqual([2, 3]);
++    expect(page2.json.nextCursor).toBeTruthy();
++
++    const page3 = await get({
++      orderBy: { price: 'asc' },
++      limit: 2,
++      cursor: page2.json.nextCursor,
++    });
++    expect(page3.status).toBe(200);
++    expect(page3.json.data.length).toBe(1);
++    expect(page3.json.data.map((m) => m.price)).toEqual([4]);
++    expect(page3.json.nextCursor).toBeUndefined();
++  });
++
++  it('omits nextCursor on a final page with exactly limit items', async () => {
++    const res = await get({ orderBy: { price: 'asc' }, limit: 5 });
++    expect(res.status).toBe(200);
++    expect(res.json.data.length).toBe(5);
++    expect(res.json.nextCursor).toBeUndefined();
++  });
++
++  it('supports multi-column orderBy in any direction', async () => {
++    const page1 = await get({
++      orderBy: [{ price: 'desc' }, { size: 'asc' }],
++      limit: 3,
++    });
++    expect(page1.status).toBe(200);
++    expect(page1.json.data.length).toBe(3);
++    expect(page1.json.nextCursor).toBeTruthy();
++    expect(page1.json.data.map((m) => m.price)).toEqual([4, 3, 2]);
++
++    const page2 = await get({
++      orderBy: [{ price: 'desc' }, { size: 'asc' }],
++      limit: 3,
++      cursor: page1.json.nextCursor,
++    });
++    expect(page2.status).toBe(200);
++    expect(page2.json.data.length).toBe(2);
++    expect(page2.json.data.map((m) => m.price)).toEqual([1, 0]);
++    expect(page2.json.nextCursor).toBeUndefined();
++  });
++
++  it('follows cursor with limit not provided (cursor path works)', async () => {
++    const page1 = await get({ orderBy: { price: 'desc' }, limit: 2 });
++    expect(page1.status).toBe(200);
++    const page2 = await get({
++      orderBy: { price: 'desc' },
++      limit: 2,
++      cursor: page1.json.nextCursor,
++    });
++    expect(page2.status).toBe(200);
++    expect(page2.json.data.map((m) => m.price)).toEqual([2, 1]);
++  });
++
++  it('works with numeric orderBy directions', async () => {
++    const page1 = await get({ orderBy: { price: 1 }, limit: 2 });
++    expect(page1.status).toBe(200);
++    expect(page1.json.data.map((m) => m.price)).toEqual([0, 1]);
++    expect(page1.json.nextCursor).toBeTruthy();
++
++    const page2 = await get({
++      orderBy: { price: 1 },
++      limit: 2,
++      cursor: page1.json.nextCursor,
++    });
++    expect(page2.status).toBe(200);
++    expect(page2.json.data.map((m) => m.price)).toEqual([2, 3]);
++  });
++
++  it('works with orderBy including the id field', async () => {
++    const page1 = await get({ orderBy: { price: 'asc', id: 'asc' }, limit: 2 });
++    expect(page1.status).toBe(200);
++    expect(page1.json.nextCursor).toBeTruthy();
++    const page2 = await get({
++      orderBy: { price: 'asc', id: 'asc' },
++      limit: 2,
++      cursor: page1.json.nextCursor,
++    });
++    expect(page2.status).toBe(200);
++    expect(page2.json.data.map((m) => m.price)).toEqual([2, 3]);
++  });
++
++  it('works with nulls-variant orderBy', async () => {
++    const page1 = await get({
++      orderBy: { price: 'asc nulls last' },
++      limit: 2,
++    });
++    expect(page1.status).toBe(200);
++    const page2 = await get({
++      orderBy: { price: 'asc nulls last' },
++      limit: 2,
++      cursor: page1.json.nextCursor,
++    });
++    expect(page2.status).toBe(200);
++    expect(page2.json.data.map((m) => m.price)).toEqual([2, 3]);
++  });
++
++  it('works with cursor without limit', async () => {
++    const page1 = await get({ orderBy: { price: 'asc' } });
++    expect(page1.status).toBe(200);
++    expect(page1.json.data.length).toBe(NB_MELONS);
++
++    const page2 = await get({
++      orderBy: { price: 'asc' },
++      cursor: encode({
++        __sort: 'price:asc,id:asc',
++        price: 2,
++        id: page1.json.data[2].id,
++      }),
++    });
++    expect(page2.status).toBe(200);
++    expect(page2.json.data.map((m) => m.price)).toEqual([3, 4]);
++  });
++
++  it('rejects cursor without orderBy', async () => {
++    const res = await get({ cursor: encode({ id: 'x' }) });
++    expect(res.status).toBe(400);
++  });
++
++  it('rejects cursor together with offset', async () => {
++    const res = await get({
++      cursor: encode({ id: 'x' }),
++      offset: 1,
++      orderBy: { price: 'asc' },
++    });
++    expect(res.status).toBe(400);
++  });
++
++  it('rejects undecodable cursor', async () => {
++    const res = await get({
++      cursor: '!!!not-base64!!!',
++      orderBy: { price: 'asc' },
++    });
++    expect(res.status).toBe(400);
++  });
++
++  it('rejects cursor with mismatched __sort', async () => {
++    const res = await get({
++      cursor: encode({ __sort: 'price:desc,id:asc', price: 1, id: 'x' }),
++      orderBy: { price: 'asc' },
++    });
++    expect(res.status).toBe(400);
++  });
++
++  it('rejects cursor missing the entity id', async () => {
++    const res = await get({
++      cursor: encode({ __sort: 'price:asc,id:asc', price: 1 }),
++      orderBy: { price: 'asc' },
++    });
++    expect(res.status).toBe(400);
++  });
++});

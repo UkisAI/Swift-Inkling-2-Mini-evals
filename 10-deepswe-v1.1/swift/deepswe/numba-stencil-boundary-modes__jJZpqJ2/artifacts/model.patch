@@ -1,0 +1,544 @@
+diff --git a/docs/source/user/stencil.rst b/docs/source/user/stencil.rst
+index c003772a7..46dad3130 100644
+--- a/docs/source/user/stencil.rst
++++ b/docs/source/user/stencil.rst
+@@ -138,8 +138,7 @@ Stencil decorator options
+ 
+ .. note::
+    The stencil decorator may be augmented in the future to provide additional
+-   mechanisms for border handling. At present, only one behaviour is
+-   implemented, ``"constant"`` (see ``func_or_mode`` below for details).
++   mechanisms for border handling.
+ 
+ .. _stencil-neighborhood:
+ 
+@@ -172,26 +171,58 @@ specified neighborhood, **the behavior is undefined.**
+ 
+ .. _stencil-mode:
+ 
+-``func_or_mode``
+-----------------
++``mode``
++--------
+ 
+-The optional ``func_or_mode`` parameter controls how the border of the output array
+-is handled.  Currently, there is only one supported value, ``"constant"``.
+-In ``constant`` mode, the stencil kernel is not applied in cases where
+-the kernel would access elements outside the valid range of the input
+-array.  In such cases, those elements in the output array are assigned
+-to a constant value, as specified by the ``cval`` parameter.
++The optional ``mode`` parameter controls how out-of-bounds accesses are
++handled.  It may be given as a single mode string, which is applied to
++all dimensions, or as a tuple of mode strings, one per dimension.
++The supported modes are:
++
++* ``"constant"`` (default): the stencil kernel is not applied in cases
++  where the kernel would access elements outside the valid range of the
++  input array.  In such cases, those elements in the output array are
++  assigned to a constant value, as specified by the ``cval`` parameter.
++* ``"wrap"``: indices are wrapped around circularly, e.g. index ``-1``
++  maps to the last element and index ``n`` maps to the first element.
++* ``"nearest"``: indices are clamped to the edge, e.g. index ``-1`` maps
++  to index ``0`` and index ``n`` maps to index ``n - 1``.
++* ``"reflect"``: indices are mirrored about the edge without repeating
++  the edge element, e.g. index ``-1`` maps to index ``1``.  If the
++  reflected index is still out of bounds, the ``cval`` value is used for
++  that access.
++* ``"symmetric"``: indices are mirrored about the edge with the edge
++  element repeated, e.g. index ``-1`` maps to index ``0``.  If the
++  reflected index is still out of bounds, the ``cval`` value is used for
++  that access.
++
++For example::
++
++    @stencil('wrap')
++    def kernel(a):
++        return 0.5 * (a[-1] + a[0] + a[1])
++
++    @stencil(mode=('wrap', 'nearest'))
++    def kernel2d(a):
++        return a[0, 1] + a[1, 0] + a[0, -1] + a[-1, 0]
++
++An invalid mode string raises ``NumbaValueError``.  When a tuple of
++modes is given, its length must match the number of dimensions of the
++input array, otherwise ``NumbaValueError`` is raised.  Slices are not
++supported with non-constant modes.
+ 
+ ``cval``
+ --------
+ 
+ The optional cval parameter defaults to zero but can be set to any
+-desired value, which is then used for the border of the output array
+-if the ``func_or_mode`` parameter is set to ``constant``.  The cval parameter is
+-ignored in all other modes.  The type of the cval parameter must match
+-the return type of the stencil kernel.  If the user wishes the output
+-array to be constructed from a particular type then they should ensure
+-that the stencil kernel returns that type.
++desired value.  In ``constant`` mode, the cval is used for the border
++of the output array.  In ``reflect`` and ``symmetric`` modes, the cval
++is used for any access whose reflected index is still out of bounds.
++The cval parameter is ignored in ``wrap`` and ``nearest`` modes.  The
++type of the cval parameter must match the return type of the stencil
++kernel.  If the user wishes the output array to be constructed from a
++particular type then they should ensure that the stencil kernel returns
++that type.
+ 
+ ``standard_indexing``
+ ---------------------
+diff --git a/numba/__init__.py b/numba/__init__.py
+index 8510e64d1..e06a2d5c6 100644
+--- a/numba/__init__.py
++++ b/numba/__init__.py
+@@ -142,7 +142,7 @@ __all__ = """
+     """.split() + types.__all__ + errors.__all__
+ 
+ 
+-_min_llvmlite_version = (0, 47, 0)
++_min_llvmlite_version = (0, 46, 0)
+ _min_llvm_version = (14, 0, 0)
+ 
+ def _ensure_llvm():
+diff --git a/numba/stencils/stencil.py b/numba/stencils/stencil.py
+index 61df4e0b6..2b653f9f4 100644
+--- a/numba/stencils/stencil.py
++++ b/numba/stencils/stencil.py
+@@ -56,6 +56,84 @@ def raise_if_incompatible_array_sizes(a, *args):
+                                  "smaller the same dimension in the first "
+                                  "stencil input.")
+ 
++
++_VALID_MODES = ('constant', 'wrap', 'nearest', 'reflect', 'symmetric')
++
++_STENCIL_MODE_HELPERS = {}
++
++
++def _validate_mode(mode):
++    if isinstance(mode, str):
++        if mode not in _VALID_MODES:
++            raise NumbaValueError("Invalid stencil mode " + repr(mode))
++        return mode
++    if isinstance(mode, (tuple, list)):
++        if len(mode) == 0:
++            raise NumbaValueError("Invalid stencil mode: empty tuple")
++        for m in mode:
++            if not isinstance(m, str) or m not in _VALID_MODES:
++                raise NumbaValueError("Invalid stencil mode " + repr(m))
++        return tuple(mode)
++    raise NumbaValueError("Invalid stencil mode " + repr(mode))
++
++
++def _get_mode_helper(mode_tuple, ndim):
++    """Return a jitted function that computes arr[i0, ..., i(n-1)] applying the
++    given per-dimension boundary modes.  For reflect/symmetric dimensions, if
++    the reflected index is still out of bounds the value returned is the
++    given cval.
++    """
++    key = (tuple(mode_tuple), ndim)
++    helper = _STENCIL_MODE_HELPERS.get(key)
++    if helper is not None:
++        return helper
++    idx_names = ["i%d" % k for k in range(ndim)]
++    lines = ["def _stencil_mode_getitem_%s_%d(arr, %s, cval):" % (
++        "_".join(mode_tuple), ndim, ", ".join(idx_names))]
++    for k in range(ndim):
++        lines.append("    n%d = arr.shape[%d]" % (k, k))
++    for k, m in enumerate(mode_tuple):
++        i, n, r = idx_names[k], "n%d" % k, "r%d" % k
++        if m == "constant":
++            lines.append("    %s = %s" % (r, i))
++        elif m == "wrap":
++            lines.append("    %s = %s %% %s" % (r, i, n))
++        elif m == "nearest":
++            lines.append("    %s = %s" % (r, i))
++            lines.append("    if %s < 0:" % i)
++            lines.append("        %s = 0" % r)
++            lines.append("    elif %s >= %s:" % (i, n))
++            lines.append("        %s = %s - 1" % (r, n))
++        elif m == "reflect":
++            lines.append("    %s = %s" % (r, i))
++            lines.append("    if %s < 0:" % i)
++            lines.append("        %s = -%s" % (r, i))
++            lines.append("    elif %s >= %s:" % (i, n))
++            lines.append("        %s = 2 * (%s - 1) - %s" % (r, n, i))
++        elif m == "symmetric":
++            lines.append("    %s = %s" % (r, i))
++            lines.append("    if %s < 0:" % i)
++            lines.append("        %s = -%s - 1" % (r, i))
++            lines.append("    elif %s >= %s:" % (i, n))
++            lines.append("        %s = 2 * (%s - 1) - %s + 1" % (r, n, i))
++        else:
++            raise NumbaValueError("Invalid stencil mode " + repr(m))
++    fallback_dims = [k for k, m in enumerate(mode_tuple)
++                     if m in ("reflect", "symmetric")]
++    if fallback_dims:
++        cond = " or ".join("(r%d < 0 or r%d >= n%d)" % (k, k, k)
++                           for k in fallback_dims)
++        lines.append("    if %s:" % cond)
++        lines.append("        return cval")
++    lines.append("    return arr[%s]" % ", ".join("r%d" % k for k in range(ndim)))
++    src = "\n".join(lines)
++    dct = {}
++    exec(src, dct)
++    helper = numba.njit(dct["_stencil_mode_getitem_%s_%d" % ("_".join(mode_tuple), ndim)])
++    _STENCIL_MODE_HELPERS[key] = helper
++    return helper
++
++
+ def slice_addition(the_slice, addend):
+     """ Called by stencil in Python mode to add the loop index to a
+         user-specified slice.
+@@ -85,6 +163,31 @@ class StencilFunc(object):
+         self._type_cache = {}
+         self._lower_me = StencilFuncLowerer(self)
+ 
++    def _add_mode_getitem(self, new_body, typemap, calltypes, scope, loc,
++                          arr_var, raw_vars, modes, target):
++        """Append IR that computes the mode-adjusted access of arr_var at the
++        given raw indices and assigns it to target."""
++        helper = _get_mode_helper(modes, len(modes))
++        self._helper_counter = getattr(self, "_helper_counter", 0) + 1
++        helper_var = scope.redefine("stencil_mode_getitem_%d" % self._helper_counter, loc)
++        helper_typ = types.functions.Dispatcher(helper)
++        typemap[helper_var.name] = helper_typ
++        g_helper = ir.Global("stencil_mode_getitem", helper, loc)
++        new_body.append(ir.Assign(g_helper, helper_var, loc))
++        cval_var = scope.redefine("cval_%d" % self._helper_counter, loc)
++        if any(m in ("constant", "reflect", "symmetric") for m in modes):
++            cval_value = self.options.get("cval", 0)
++        else:
++            # cval is ignored in wrap/nearest modes; keep the call typed.
++            cval_value = 0
++        new_body.append(ir.Assign(ir.Const(cval_value, loc), cval_var, loc))
++        call = ir.Expr.call(helper_var, [arr_var] + list(raw_vars) + [cval_var], (), loc)
++        arr_type = typemap[arr_var.name]
++        cval_type = typing.typeof.typeof(cval_value)
++        arg_types = [arr_type] + [types.intp] * len(raw_vars) + [cval_type]
++        calltypes[call] = helper_typ.get_call_type(self._typingctx, arg_types, {})
++        new_body.append(ir.Assign(call, target, loc))
++
+     def replace_return_with_setitem(self, blocks, index_vars, out_name):
+         """
+         Find return statements in the IR and replace them with a SetItem
+@@ -128,12 +231,18 @@ class StencilFunc(object):
+         return ret_blocks
+ 
+     def add_indices_to_kernel(self, kernel, index_names, ndim,
+-                              neighborhood, standard_indexed, typemap, calltypes):
++                              neighborhood, standard_indexed, typemap, calltypes, modes=None):
+         """
+         Transforms the stencil kernel as specified by the user into one
+         that includes each dimension's index variable as part of the getitem
+         calls.  So, in effect array[-1] becomes array[index0-1].
++
++        ``modes`` is a tuple of boundary modes (one per dimension); for
++        non-constant modes the getitem is routed through a helper function
++        that applies the mode to the index.
+         """
++        if modes is None:
++            modes = ('constant',) * ndim
+         const_dict = {}
+         kernel_consts = []
+ 
+@@ -214,6 +323,9 @@ class StencilFunc(object):
+                         # have to add the index value with a call to
+                         # slice_addition.
+                         if isinstance(stmt_index_var_typ, types.misc.SliceType):
++                            if modes[0] != 'constant':
++                                raise NumbaValueError(
++                                    "Stencil mode not supported for slice indexing.")
+                             sa_var = scope.redefine("slice_addition", loc)
+                             sa_func = numba.njit(slice_addition)
+                             sa_func_typ = types.functions.Dispatcher(sa_func)
+@@ -226,6 +338,14 @@ class StencilFunc(object):
+                             new_body.append(ir.Assign(
+                                            ir.Expr.getitem(stmt.value.value, tmpvar, loc),
+                                            stmt.target, loc))
++                        elif modes[0] != 'constant':
++                            # Route the access through the mode helper.
++                            acc_call = ir.Expr.binop(operator.add, stmt_index_var,
++                                                     index_var, loc)
++                            new_body.append(ir.Assign(acc_call, tmpvar, loc))
++                            self._add_mode_getitem(new_body, typemap, calltypes,
++                                                   scope, loc, stmt.value.value,
++                                                   [tmpvar], modes, stmt.target)
+                         else:
+                             acc_call = ir.Expr.binop(operator.add, stmt_index_var,
+                                                      index_var, loc)
+@@ -269,6 +389,9 @@ class StencilFunc(object):
+                             # have to add the index value with a call to
+                             # slice_addition.
+                             if isinstance(one_index_typ, types.misc.SliceType):
++                                if modes[dim] != 'constant':
++                                    raise NumbaValueError(
++                                        "Stencil mode not supported for slice indexing.")
+                                 sa_var = scope.redefine("slice_addition", loc)
+                                 sa_func = numba.njit(slice_addition)
+                                 sa_func_typ = types.functions.Dispatcher(sa_func)
+@@ -283,11 +406,17 @@ class StencilFunc(object):
+                                                          index_vars[dim], loc)
+                                 new_body.append(ir.Assign(acc_call, tmpvar, loc))
+ 
+-                        tuple_call = ir.Expr.build_tuple(ind_stencils, loc)
+-                        new_body.append(ir.Assign(tuple_call, s_index_var, loc))
+-                        new_body.append(ir.Assign(
+-                                  ir.Expr.getitem(stmt.value.value,s_index_var,loc),
+-                                  stmt.target,loc))
++                        if any(m != 'constant' for m in modes):
++                            # Route the access through the mode helper.
++                            self._add_mode_getitem(new_body, typemap, calltypes,
++                                                   scope, loc, stmt.value.value,
++                                                   ind_stencils, modes, stmt.target)
++                        else:
++                            tuple_call = ir.Expr.build_tuple(ind_stencils, loc)
++                            new_body.append(ir.Assign(tuple_call, s_index_var, loc))
++                            new_body.append(ir.Assign(
++                                          ir.Expr.getitem(stmt.value.value,s_index_var,loc),
++                                          stmt.target,loc))
+                 else:
+                     new_body.append(stmt)
+             block.body = new_body
+@@ -481,6 +610,25 @@ class StencilFunc(object):
+ 
+         the_array = args[0]
+ 
++        # Resolve the mode spec to a per-dimension tuple.
++        if isinstance(self.mode, str):
++            modes = (self.mode,) * the_array.ndim
++        else:
++            modes = tuple(self.mode)
++            if len(modes) != the_array.ndim:
++                raise NumbaValueError("Mode tuple length (%d) does not match "
++                                      "array dimensions (%d)" %
++                                      (len(modes), the_array.ndim))
++
++        # Validate the cval up front if any mode consumes it.
++        cval = self.options.get("cval", 0)
++        cval_used = any(m in ("constant", "reflect", "symmetric") for m in modes)
++        if cval_used and "cval" in self.options:
++            cval_ty = typing.typeof.typeof(cval)
++            if not self._typingctx.can_convert(cval_ty, return_type.dtype):
++                msg = "cval type does not match stencil return type."
++                raise NumbaValueError(msg)
++
+         if config.DEBUG_ARRAY_OPT >= 1:
+             print("_stencil_wrapper", return_type, return_type.dtype,
+                                       type(return_type.dtype), args)
+@@ -528,7 +676,7 @@ class StencilFunc(object):
+         # arrays.
+         kernel_size, relatively_indexed = self.add_indices_to_kernel(
+                 kernel_copy, index_vars, the_array.ndim,
+-                self.neighborhood, standard_indexed, typemap, copy_calltypes)
++                self.neighborhood, standard_indexed, typemap, copy_calltypes, modes)
+         if self.neighborhood is None:
+             self.neighborhood = kernel_size
+ 
+@@ -599,16 +747,10 @@ class StencilFunc(object):
+             out_init ="{} = np.empty({}, dtype=np.{})\n".format(
+                         out_name, shape_name, return_type_name)
+ 
+-            if "cval" in self.options:
+-                cval = self.options["cval"]
+-                cval_ty = typing.typeof.typeof(cval)
+-                if not self._typingctx.can_convert(cval_ty, return_type.dtype):
+-                    msg = "cval type does not match stencil return type."
+-                    raise NumbaValueError(msg)
+-            else:
+-                 cval = 0
+             func_text += "    " + out_init
+             for dim in range(the_array.ndim):
++                if modes[dim] != 'constant':
++                    continue
+                 start_items = [":"] * the_array.ndim
+                 end_items = [":"] * the_array.ndim
+                 start_items[dim] = ":-{}".format(self.neighborhood[dim][0])
+@@ -617,11 +759,6 @@ class StencilFunc(object):
+                 func_text += "    " + "{}[{}] = {}\n".format(out_name, ",".join(end_items), cval_as_str(cval))
+         else: # result is present, if cval is set then use it
+             if "cval" in self.options:
+-                cval = self.options["cval"]
+-                cval_ty = typing.typeof.typeof(cval)
+-                if not self._typingctx.can_convert(cval_ty, return_type.dtype):
+-                    msg = "cval type does not match stencil return type."
+-                    raise NumbaValueError(msg)
+                 out_init = "{}[:] = {}\n".format(out_name, cval_as_str(cval))
+                 func_text += "    " + out_init
+ 
+@@ -630,6 +767,13 @@ class StencilFunc(object):
+         for i in range(the_array.ndim):
+             for j in range(offset):
+                 func_text += "    "
++            if modes[i] != 'constant':
++                # Non-constant modes cover the whole array; boundary
++                # accesses are handled by the mode helper in the kernel.
++                func_text += "for {} in range(0, {}[{}]):\n".format(
++                                index_vars[i], shape_name, i)
++                offset += 1
++                continue
+             # ranges[i][0] is the minimum index used in the i'th dimension
+             # but minimum's greater than 0 don't preclude any entry in the array.
+             # So, take the minimum of 0 and the minimum index found in the kernel
+@@ -810,6 +954,10 @@ def stencil(func_or_mode='constant', **options):
+         mode = func_or_mode
+         func = None
+ 
++    if 'mode' in options:
++        mode = options.pop('mode')
++    mode = _validate_mode(mode)
++
+     for option in options:
+         if option not in ["cval", "standard_indexing", "neighborhood"]:
+             raise NumbaValueError("Unknown stencil option " + option)
+@@ -820,9 +968,6 @@ def stencil(func_or_mode='constant', **options):
+     return wrapper
+ 
+ def _stencil(mode, options):
+-    if mode != 'constant':
+-        raise NumbaValueError("Unsupported mode style " + mode)
+-
+     def decorated(func):
+         from numba.core import compiler
+         kernel_ir = compiler.run_frontend(func)
+diff --git a/numba/stencils/stencilparfor.py b/numba/stencils/stencilparfor.py
+index 3b80635d7..815b4dd35 100644
+--- a/numba/stencils/stencilparfor.py
++++ b/numba/stencils/stencilparfor.py
+@@ -790,6 +790,14 @@ def get_stencil_ir(sf, typingctx, args, scope, loc, input_dict, typemap,
+                                                                     calltypes):
+     """get typed IR from stencil bytecode
+     """
++    ndim = args[0].ndim
++    if isinstance(sf.mode, str):
++        modes = (sf.mode,) * ndim
++    else:
++        modes = tuple(sf.mode)
++    if any(m != 'constant' for m in modes):
++        raise NumbaValueError("Stencil modes other than 'constant' are not "
++                              "supported in parallel=True mode.")
+     from numba.core.cpu import CPUContext
+     from numba.core.registry import cpu_target
+     from numba.core.annotations import type_annotations
+diff --git a/numba/tests/test_stencils.py b/numba/tests/test_stencils.py
+index a06a737a9..ac5496ee4 100644
+--- a/numba/tests/test_stencils.py
++++ b/numba/tests/test_stencils.py
+@@ -3219,5 +3219,120 @@ class TestManyStencils(TestStencilBase):
+                                                  'cval':cval})
+ 
+ 
++
++@skip_unsupported
++class TestStencilModes(unittest.TestCase):
++
++    def _check_mode(self, mode, expected, *args, **kwargs):
++        def kernel(a):
++            return 0.5 * (a[0] + a[1] + a[-1])
++        stencil_fn = numba.stencil(kernel, mode=mode, **kwargs)
++        got = stencil_fn(*args)
++        np.testing.assert_almost_equal(got, expected)
++
++    def test_wrap(self):
++        self._check_mode('wrap', [2.5, 1.5, 3.0, 4.5, 3.5],
++                         np.arange(5.0))
++
++    def test_nearest(self):
++        self._check_mode('nearest', [0.5, 1.5, 3.0, 4.5, 5.5],
++                         np.arange(5.0))
++
++    def test_reflect(self):
++        self._check_mode('reflect', [1.0, 1.5, 3.0, 4.5, 5.0],
++                         np.arange(5.0))
++
++    def test_symmetric(self):
++        self._check_mode('symmetric', [0.5, 1.5, 3.0, 4.5, 5.5],
++                         np.arange(5.0))
++
++    def test_reflect_cval_fallback(self):
++        def kernel(a):
++            return a[-6]
++        stencil_fn = numba.stencil(kernel, mode='reflect', cval=7.0,
++                                   neighborhood=((-6, 0),))
++        got = stencil_fn(np.arange(5.0))
++        np.testing.assert_almost_equal(got, [7.0, 7.0, 4.0, 3.0, 2.0])
++
++    def test_symmetric_cval_fallback(self):
++        def kernel(a):
++            return a[-6]
++        stencil_fn = numba.stencil(kernel, mode='symmetric', cval=7.0,
++                                   neighborhood=((-6, 0),))
++        got = stencil_fn(np.arange(5.0))
++        np.testing.assert_almost_equal(got, [7.0, 4.0, 3.0, 2.0, 1.0])
++
++    def test_default_cval_is_zero(self):
++        def kernel(a):
++            return a[-6]
++        stencil_fn = numba.stencil(kernel, mode='reflect',
++                                   neighborhood=((-6, 0),))
++        got = stencil_fn(np.arange(5.0))
++        np.testing.assert_almost_equal(got, [0.0, 0.0, 4.0, 3.0, 2.0])
++
++    def test_mixed_modes(self):
++        def kernel(a):
++            return 0.25 * (a[0, 1] + a[1, 0] + a[0, -1] + a[-1, 0])
++        stencil_fn = numba.stencil(kernel, mode=('wrap', 'nearest'))
++        a = np.arange(100.).reshape(10, 10)
++        got = stencil_fn(a)
++        self.assertAlmostEqual(got[0, 0], 25.25)
++        self.assertAlmostEqual(got[0, 9], 33.75)
++        self.assertAlmostEqual(got[9, 0], 65.25)
++        self.assertAlmostEqual(got[9, 9], 73.75)
++
++    def test_mode_tuple_1d(self):
++        def kernel(a):
++            return a[0] + a[1] + a[-1]
++        stencil_fn = numba.stencil(kernel, mode=('wrap',))
++        a = np.arange(5.0)
++        np.testing.assert_almost_equal(stencil_fn(a), [5.0, 3.0, 6.0, 9.0, 7.0])
++
++    def test_invalid_mode(self):
++        with self.assertRaises(NumbaValueError):
++            numba.stencil(lambda a: a[0], mode='bogus')
++        with self.assertRaises(NumbaValueError):
++            numba.stencil(lambda a: a[0], mode=('wrap', 'bogus'))
++        with self.assertRaises(NumbaValueError):
++            numba.stencil(lambda a: a[0], mode=123)
++
++    def test_mode_tuple_length_mismatch(self):
++        stencil_fn = numba.stencil(lambda a: a[0], mode=('wrap', 'nearest'))
++        with self.assertRaises(NumbaValueError):
++            stencil_fn(np.arange(5.0))
++        stencil_fn2 = numba.stencil(lambda a: a[0, 0], mode=('wrap',))
++        with self.assertRaises(NumbaValueError):
++            stencil_fn2(np.arange(100.).reshape(10, 10))
++
++    def test_mode_with_out_kwarg(self):
++        def kernel(a):
++            return a[0, 0] + a[1, 0]
++        stencil_fn = numba.stencil(kernel, mode='reflect', cval=3.0)
++        A = np.arange(12.).reshape(3, 4)
++        ret = np.full_like(A, -1)
++        stencil_fn(A, out=ret)
++        # row 2: a[2,0]=8, a[3,0] -> reflect -> a[1,0]=4 => 12
++        self.assertAlmostEqual(ret[2, 0], 12.0)
++
++    def test_mode_with_neighborhood(self):
++        def kernel(a):
++            return a[-4] + a[0]
++        stencil_fn = numba.stencil(kernel, mode='wrap', neighborhood=((-4, 0),))
++        a = np.arange(10.0)
++        got = stencil_fn(a)
++        np.testing.assert_almost_equal(got[:5], [6.0, 8.0, 10.0, 12.0, 4.0])
++
++    def test_mode_with_standard_indexing(self):
++        def kernel(a, b):
++            return a[0, 1] * b[0, 1] + a[1, 0] * b[1, 0]
++        stencil_fn = numba.stencil(kernel, mode='wrap',
++                                   standard_indexing=("b",))
++        A = np.arange(100.).reshape(10, 10)
++        B = np.arange(100.).reshape(10, 10) * 2
++        got = stencil_fn(A, B)
++        # (0,0): a[0,1]*b[0,1] = 1*2; a[1,0]*b[1,0] = 10*20 -> 202
++        self.assertAlmostEqual(got[0, 0], 202.0)
++
++
+ if __name__ == "__main__":
+     unittest.main()

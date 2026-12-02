@@ -1,0 +1,739 @@
+diff --git a/mobly/base_test.py b/mobly/base_test.py
+index a62fac2..4ea0ef4 100644
+--- a/mobly/base_test.py
++++ b/mobly/base_test.py
+@@ -21,6 +21,7 @@ import logging
+ import os
+ import re
+ import sys
++import threading
+ 
+ from mobly import controller_manager
+ from mobly import expects
+@@ -44,6 +45,11 @@ STAGE_NAME_SETUP_TEST = 'setup_test'
+ STAGE_NAME_TEARDOWN_TEST = 'teardown_test'
+ STAGE_NAME_TEARDOWN_CLASS = 'teardown_class'
+ STAGE_NAME_CLEAN_UP = 'clean_up'
++STAGE_NAME_GLOBAL_SETUP = 'global_setup'
++STAGE_NAME_GROUP_SETUP = 'group_setup'
++STAGE_NAME_GROUP_TEARDOWN = 'group_teardown'
++STAGE_NAME_GLOBAL_TEARDOWN = 'global_teardown'
++STAGE_NAME_TEST = 'test'
+ 
+ # Attribute names
+ ATTR_REPEAT_CNT = '_repeat_count'
+@@ -137,6 +143,67 @@ def retry(max_count):
+   return _outer_decorator
+ 
+ 
++class _Participant:
++  """One config entry in grouped execution, paired with its device."""
++
++  __slots__ = ('entry', 'device', 'group', 'id')
++
++  def __init__(self, entry, device, group, id):
++    self.entry = entry
++    self.device = device
++    self.group = group
++    self.id = id
++
++
++class _DeviceContext:
++  """Per-participant device context used in group phases and test methods."""
++
++  __slots__ = ('device', 'id', 'group')
++
++  def __init__(self, participant):
++    self.device = participant.device
++    self.id = participant.id
++    self.group = participant.group
++
++
++class _SyncBarrier:
++  """A rendezvous barrier for synchronized_step/synchronized_context.
++
++  All parties arriving at the barrier are released when the last one
++  arrives. If any party times out (or the barrier is broken), all
++  waiting parties are released and woken up so they can fail fast.
++  """
++
++  def __init__(self, parties):
++    self.parties = parties
++    self.arrived = 0
++    self.broken = False
++    self.lock = threading.Lock()
++    self.released = threading.Event()
++
++  def arrive(self, timeout):
++    with self.lock:
++      self.arrived += 1
++      if self.broken:
++        raise signals.TestError('synchronized barrier broken')
++      if self.arrived >= self.parties:
++        self.released.set()
++        return
++    if self.released.wait(timeout):
++      if self.broken:
++        raise signals.TestError('synchronized barrier broken')
++      return
++    with self.lock:
++      self.broken = True
++      self.released.set()
++    raise signals.TestError('synchronized barrier timed out')
++
++  def release(self):
++    with self.lock:
++      self.broken = True
++      self.released.set()
++
++
+ class BaseTestClass:
+   """Base class for all test classes to inherit from.
+ 
+@@ -172,14 +239,68 @@ class BaseTestClass:
+       the test logic.
+   """
+ 
+-  # Explicitly set the type since we set this to `None` in between
+-  # test cases executions when there's no active test. However, since
+-  # it is safe for clients to call at any point during normal execution
+-  # of a Mobly test, we avoid using the `Optional` type hint for convenience.
+-  current_test_info: runtime_test_info.RuntimeTestInfo
+-
+   TAG = None
+ 
++  @property
++  def current_test_info(self):
++    """Runtime information of the test/stage currently being executed.
++
++    Reads from thread-local state so concurrently executing participants
++    each see their own runtime info.
++    """
++    return getattr(self._thread_state, 'current_test_info', None)
++
++  @current_test_info.setter
++  def current_test_info(self, value):
++    self._thread_state.current_test_info = value
++
++  @property
++  def current_device(self):
++    """The device of the participant executing the current test.
++
++    Available only in `group_setup`, `group_teardown`, and test methods.
++    In group phases, this is the first device in the group's device list.
++    In test methods, it is the executing participant's device (implicit
++    mode: the first device; no entries: raises).
++    """
++    stage = getattr(self._thread_state, 'stage', None)
++    if stage not in (
++        STAGE_NAME_GROUP_SETUP,
++        STAGE_NAME_GROUP_TEARDOWN,
++        STAGE_NAME_TEST,
++    ):
++      raise AttributeError(
++          'current_device is only available in group_setup, group_teardown,'
++          ' and test methods'
++      )
++    ctx = getattr(self._thread_state, 'device_context', None)
++    if ctx is None:
++      raise RuntimeError('No device is bound to the current context')
++    return ctx.device
++
++  @property
++  def current_device_id(self):
++    """The id of the participant executing the current test.
++
++    Available only in `group_setup`, `group_teardown`, and test methods.
++    In group phases, this is the id of the first device in the group's
++    device list. In test methods, it is the executing participant's id.
++    """
++    stage = getattr(self._thread_state, 'stage', None)
++    if stage not in (
++        STAGE_NAME_GROUP_SETUP,
++        STAGE_NAME_GROUP_TEARDOWN,
++        STAGE_NAME_TEST,
++    ):
++      raise AttributeError(
++          'current_device_id is only available in group_setup, group_teardown,'
++          ' and test methods'
++      )
++    ctx = getattr(self._thread_state, 'device_context', None)
++    if ctx is None:
++      raise RuntimeError('No device is bound to the current context')
++    return ctx.id
++
+   def __init__(self, configs):
+     """Constructor of BaseTestClass.
+ 
+@@ -215,6 +336,13 @@ class BaseTestClass:
+         class_name=self.TAG, controller_configs=configs.controller_configs
+     )
+     self.controller_configs = self._controller_manager.controller_configs
++    # Per-thread runtime state for concurrent participant execution.
++    self._thread_state = threading.local()
++    self._barriers = {}
++    self._barrier_lock = threading.Lock()
++    self._results_lock = threading.Lock()
++    self._group_participants = {}
++    self._group_mode = 'none'
+ 
+   def unpack_userparams(
+       self, req_param_names=None, opt_param_names=None, **kwargs
+@@ -354,6 +482,365 @@ class BaseTestClass:
+           record.to_dict(), records.TestSummaryEntryType.CONTROLLER_INFO
+       )
+ 
++  # -- grouped execution -------------------------------------------------
++
++  def _get_participants(self):
++    """Builds the participant list from config entries.
++
++    Each config entry is a participant. If registered objects can be paired
++    1:1 with entries, objects are used; otherwise raw entries are used.
++    Group/id always come from the config entry.
++
++    Returns:
++      A list of _Participant.
++    """
++    entries = []
++    for value in self.controller_configs.values():
++      if isinstance(value, list):
++        entries.extend(value)
++      else:
++        entries.append(value)
++    registered = self._controller_manager.get_controller_objects()
++    if registered and len(registered) == len(entries):
++      devices = registered
++    else:
++      devices = entries
++    participants = []
++    for entry, device in zip(entries, devices):
++      if isinstance(entry, dict):
++        group = entry.get('group', 'default')
++        pid = entry.get('id', None)
++      else:
++        group = 'default'
++        pid = None
++      participants.append(_Participant(entry, device, group, pid))
++    return participants
++
++  def _group_setup(self, group_name, participants):
++    """Runs group_setup for one group. Returns False on failure."""
++    stage = STAGE_NAME_GROUP_SETUP
++    devices = [p.device for p in participants]
++    record = records.TestResultRecord(stage, self.TAG)
++    record.test_begin()
++    self.current_test_info = runtime_test_info.RuntimeTestInfo(
++        stage, self.log_path, record
++    )
++    expects.recorder.reset_internal_states(record)
++    self._thread_state.stage = stage
++    self._thread_state.group_name = group_name
++    self._thread_state.device_context = (
++        _DeviceContext(participants[0]) if participants else None
++    )
++    try:
++      with self._log_test_stage(stage):
++        result = self.group_setup(devices)
++    except signals.TestAbortSignal:
++      self._clear_group_state()
++      raise
++    except Exception as e:
++      logging.exception('Error in %s#%s.', self.TAG, stage)
++      self._clear_group_state()
++      record.test_error(e)
++      record.update_record()
++      self.results.add_class_error(record)
++      self.summary_writer.dump(
++          record.to_dict(), records.TestSummaryEntryType.RECORD
++      )
++      return False
++    self._clear_group_state()
++    if result is False:
++      record.test_error(
++          signals.TestError('group_setup returned False')
++      )
++      record.update_record()
++      self.results.add_class_error(record)
++      self.summary_writer.dump(
++          record.to_dict(), records.TestSummaryEntryType.RECORD
++      )
++      return False
++    if expects.recorder.has_error:
++      record.test_error()
++      record.update_record()
++      self.results.add_class_error(record)
++      self.summary_writer.dump(
++          record.to_dict(), records.TestSummaryEntryType.RECORD
++      )
++      return False
++    return True
++
++  def _group_teardown(self, group_name, participants):
++    """Runs group_teardown for one group. Errors are recorded, not raised."""
++    stage = STAGE_NAME_GROUP_TEARDOWN
++    devices = [p.device for p in participants]
++    record = records.TestResultRecord(stage, self.TAG)
++    record.test_begin()
++    self.current_test_info = runtime_test_info.RuntimeTestInfo(
++        stage, self.log_path, record
++    )
++    expects.recorder.reset_internal_states(record)
++    self._thread_state.stage = stage
++    self._thread_state.group_name = group_name
++    self._thread_state.device_context = (
++        _DeviceContext(participants[0]) if participants else None
++    )
++    try:
++      with self._log_test_stage(stage):
++        self.group_teardown(devices)
++    except signals.TestAbortSignal:
++      self._clear_group_state()
++      raise
++    except Exception as e:
++      logging.exception('Error encountered in %s.', stage)
++      self._clear_group_state()
++      record.test_error(e)
++      record.update_record()
++      self.results.add_class_error(record)
++      self.summary_writer.dump(
++          record.to_dict(), records.TestSummaryEntryType.RECORD
++      )
++    else:
++      self._clear_group_state()
++      if expects.recorder.has_error:
++        record.test_error()
++        record.update_record()
++        self.results.add_class_error(record)
++        self.summary_writer.dump(
++            record.to_dict(), records.TestSummaryEntryType.RECORD
++        )
++
++  def _clear_group_state(self):
++    self._thread_state.stage = None
++    self._thread_state.group_name = None
++    self._thread_state.device_context = None
++
++  def _global_setup(self):
++    """Runs global_setup. Returns False on failure (tests are skipped)."""
++    stage = STAGE_NAME_GLOBAL_SETUP
++    record = records.TestResultRecord(stage, self.TAG)
++    record.test_begin()
++    self.current_test_info = runtime_test_info.RuntimeTestInfo(
++        stage, self.log_path, record
++    )
++    expects.recorder.reset_internal_states(record)
++    try:
++      with self._log_test_stage(stage):
++        self.global_setup()
++    except signals.TestAbortSignal:
++      raise
++    except Exception as e:
++      logging.exception('Error in %s#%s.', self.TAG, stage)
++      record.test_error(e)
++      record.update_record()
++      self.results.add_class_error(record)
++      self.summary_writer.dump(
++          record.to_dict(), records.TestSummaryEntryType.RECORD
++      )
++      self._skip_remaining_tests(e)
++      return False
++    if expects.recorder.has_error:
++      record.test_error()
++      record.update_record()
++      self.results.add_class_error(record)
++      self.summary_writer.dump(
++          record.to_dict(), records.TestSummaryEntryType.RECORD
++      )
++      self._skip_remaining_tests(
++          record.termination_signal.exception
++          if record.termination_signal
++          else None
++      )
++      return False
++    return True
++
++  def _global_teardown(self):
++    """Runs global_teardown. Errors are recorded, not raised."""
++    stage = STAGE_NAME_GLOBAL_TEARDOWN
++    record = records.TestResultRecord(stage, self.TAG)
++    record.test_begin()
++    self.current_test_info = runtime_test_info.RuntimeTestInfo(
++        stage, self.log_path, record
++    )
++    expects.recorder.reset_internal_states(record)
++    try:
++      with self._log_test_stage(stage):
++        self.global_teardown()
++    except signals.TestAbortSignal:
++      raise
++    except Exception as e:
++      logging.exception('Error encountered in %s.', stage)
++      record.test_error(e)
++      record.update_record()
++      self.results.add_class_error(record)
++      self.summary_writer.dump(
++          record.to_dict(), records.TestSummaryEntryType.RECORD
++      )
++    else:
++      if expects.recorder.has_error:
++        record.test_error()
++        record.update_record()
++        self.results.add_class_error(record)
++        self.summary_writer.dump(
++            record.to_dict(), records.TestSummaryEntryType.RECORD
++        )
++
++  def _run_grouped(self, tests):
++    """Runs the given tests in grouped mode."""
++    participants = self._get_participants()
++    if not participants:
++      # No entries: run each test once; no group phases.
++      self._group_mode = 'none'
++      for test_name, test_method in tests:
++        self._thread_state.device_context = None
++        self._thread_state.group_name = None
++        self._thread_state.test_name = test_name
++        self._exec_test_case(test_name, test_method)
++      return
++    entries = [p.entry for p in participants]
++    any_dict_with_group = any(
++        isinstance(e, dict) and 'group' in e for e in entries
++    )
++    if any_dict_with_group:
++      self._group_mode = 'explicit'
++      groups = {}
++      for p in participants:
++        groups.setdefault(p.group, []).append(p)
++    else:
++      self._group_mode = 'implicit'
++      groups = {'default': list(participants)}
++    self._group_participants = groups
++    for group_name, group_participants in groups.items():
++      if not self._group_setup(group_name, group_participants):
++        self._group_teardown(group_name, group_participants)
++        continue
++      if self._group_mode == 'explicit':
++        for test_name, test_method in tests:
++          self._exec_test_per_participant(
++              test_name, test_method, group_participants
++          )
++      else:
++        for test_name, test_method in tests:
++          self._thread_state.device_context = _DeviceContext(
++              group_participants[0]
++          )
++          self._thread_state.group_name = group_name
++          self._thread_state.test_name = test_name
++          self._exec_test_case(test_name, test_method)
++      self._group_teardown(group_name, group_participants)
++
++  def _exec_test_per_participant(self, test_name, test_method, participants):
++    """Runs one test once per participant, concurrently."""
++
++    def run_one(participant):
++      self._thread_state.group_name = participant.group
++      self._thread_state.test_name = test_name
++      self._thread_state.device_context = _DeviceContext(participant)
++      self._exec_test_case(test_name, test_method)
++
++    threads = [
++        threading.Thread(target=run_one, args=(p,), daemon=True)
++        for p in participants
++    ]
++    for t in threads:
++      t.start()
++    for t in threads:
++      t.join()
++
++  def _exec_test_case(self, test_name, test_method):
++    """Dispatches the per-test execution (retry/repeat/plain)."""
++    max_consecutive_error = getattr(test_method, ATTR_MAX_CONSEC_ERROR, 0)
++    repeat_count = getattr(test_method, ATTR_REPEAT_CNT, 0)
++    max_retry_count = getattr(test_method, ATTR_MAX_RETRY_CNT, 0)
++    if max_retry_count:
++      self._exec_one_test_with_retry(test_name, test_method, max_retry_count)
++    elif repeat_count:
++      self._exec_one_test_with_repeat(
++          test_name, test_method, repeat_count, max_consecutive_error
++      )
++    else:
++      self.exec_one_test(test_name, test_method)
++
++  # -- synchronization ----------------------------------------------------
++
++  @contextlib.contextmanager
++  def synchronized_context(self, name, timeout=None):
++    """Sync entry of a context. Exit does not sync.
++
++    Only allowed in group_setup, group_teardown, and test methods.
++
++    Args:
++      name: string, barrier name.
++      timeout: optional seconds to wait; None waits indefinitely.
++    """
++    self.synchronized_step(name, timeout)
++    yield
++
++  def synchronized_step(self, name, timeout=None):
++    """Blocks until all participants of the current group arrive.
++
++    Only allowed in group_setup, group_teardown, and test methods. In group
++    phases, this is a no-op that never blocks. In test methods, explicit
++    mode syncs all participants in the current group; otherwise it is an
++    immediate no-op.
++
++    Args:
++      name: string, barrier name.
++      timeout: optional seconds to wait. timeout < 0 raises ValueError;
++        timeout == 0 raises signals.TestError; None waits indefinitely.
++
++    Raises:
++      ValueError: timeout < 0.
++      signals.TestError: called outside allowed phases, timeout == 0, or
++        the barrier timed out/broke.
++    """
++    stage = getattr(self._thread_state, 'stage', None)
++    if stage not in (
++        STAGE_NAME_GROUP_SETUP,
++        STAGE_NAME_GROUP_TEARDOWN,
++        STAGE_NAME_TEST,
++    ):
++      raise signals.TestError(
++          'synchronized_step/synchronized_context is only allowed in'
++          ' group_setup, group_teardown, and test methods'
++      )
++    if timeout is not None and timeout < 0:
++      raise ValueError('timeout must be >= 0')
++    if timeout == 0:
++      raise signals.TestError(f'synchronized_step("{name}") timed out')
++    if stage in (STAGE_NAME_GROUP_SETUP, STAGE_NAME_GROUP_TEARDOWN):
++      return
++    if self._group_mode != 'explicit':
++      return
++    self._synchronized_barrier(name, timeout)
++
++  def _synchronized_barrier(self, name, timeout):
++    state = self._thread_state
++    group = getattr(state, 'group_name', None)
++    hook = getattr(state, 'test_name', None)
++    key = (group, hook, name)
++    parties = len(self._group_participants.get(group, []))
++    with self._barrier_lock:
++      barrier = self._barriers.get(key)
++      if barrier is None:
++        barrier = _SyncBarrier(parties)
++        self._barriers[key] = barrier
++    try:
++      barrier.arrive(timeout)
++    except signals.TestError:
++      self._pop_barrier(key, barrier)
++      barrier.release()
++      raise signals.TestError(f'synchronized_step("{name}") timed out')
++    except Exception:
++      self._pop_barrier(key, barrier)
++      barrier.release()
++      raise signals.TestError(f'synchronized_step("{name}") failed')
++    else:
++      self._pop_barrier(key, barrier)
++
++  def _pop_barrier(self, key, barrier):
++    with self._barrier_lock:
++      if self._barriers.get(key) is barrier:
++        self._barriers.pop(key, None)
++
+   def _pre_run(self):
+     """Proxy function to guarantee the base implementation of `pre_run` is
+     called.
+@@ -492,6 +979,38 @@ class BaseTestClass:
+     Implementation is optional.
+     """
+ 
++  def global_setup(self):
++    """Setup function called once before any test class hooks run.
++
++    Implementation is optional.
++    """
++
++  def group_setup(self, devices):
++    """Setup function called once per group before the group's tests run.
++
++    Args:
++      devices: A list of devices (controller objects or raw config entries)
++        participating in the group.
++
++    Implementation is optional.
++    """
++
++  def group_teardown(self, devices):
++    """Teardown function called once per group after the group's tests run.
++
++    Args:
++      devices: A list of devices (controller objects or raw config entries)
++        participating in the group.
++
++    Implementation is optional.
++    """
++
++  def global_teardown(self):
++    """Teardown function called once after all tests have been executed.
++
++    Implementation is optional.
++    """
++
+   @contextlib.contextmanager
+   def _log_test_stage(self, stage_name):
+     """Logs the begin and end of a test stage.
+@@ -791,6 +1310,9 @@ class BaseTestClass:
+     logging.info('%s %s', TEST_CASE_TOKEN, test_name)
+     # Did teardown_test throw an error.
+     teardown_test_failed = False
++    device_ctx = getattr(self._thread_state, 'device_context', None)
++    self._thread_state.stage = None
++    self._thread_state.device_context = None
+     try:
+       try:
+         try:
+@@ -798,7 +1320,15 @@ class BaseTestClass:
+         except signals.TestFailure as e:
+           _, _, traceback = sys.exc_info()
+           raise signals.TestError(e.details, e.extras).with_traceback(traceback)
+-        test_method()
++        # The device context and synchronization guard exist only for the
++        # test method, not for setup/teardown.
++        self._thread_state.stage = STAGE_NAME_TEST
++        self._thread_state.device_context = device_ctx
++        try:
++          test_method()
++        finally:
++          self._thread_state.stage = None
++          self._thread_state.device_context = None
+       except (signals.TestPass, signals.TestAbortSignal, signals.TestSkip):
+         raise
+       except Exception:
+@@ -865,10 +1395,11 @@ class BaseTestClass:
+         logging.info(
+             RESULT_LINE_TEMPLATE, tr_record.test_name, tr_record.result
+         )
+-        self.results.add_record(tr_record)
+-        self.summary_writer.dump(
+-            tr_record.to_dict(), records.TestSummaryEntryType.RECORD
+-        )
++        with self._results_lock:
++          self.results.add_record(tr_record)
++          self.summary_writer.dump(
++              tr_record.to_dict(), records.TestSummaryEntryType.RECORD
++          )
+         self.current_test_info = None
+     return tr_record
+ 
+@@ -1100,24 +1631,13 @@ class BaseTestClass:
+     )
+     tests = self._get_test_methods(test_names)
+     try:
++      if not self._global_setup():
++        return self.results
+       setup_class_result = self._setup_class()
+       if setup_class_result:
+         return setup_class_result
+-      # Run tests in order.
+-      for test_name, test_method in tests:
+-        max_consecutive_error = getattr(test_method, ATTR_MAX_CONSEC_ERROR, 0)
+-        repeat_count = getattr(test_method, ATTR_REPEAT_CNT, 0)
+-        max_retry_count = getattr(test_method, ATTR_MAX_RETRY_CNT, 0)
+-        if max_retry_count:
+-          self._exec_one_test_with_retry(
+-              test_name, test_method, max_retry_count
+-          )
+-        elif repeat_count:
+-          self._exec_one_test_with_repeat(
+-              test_name, test_method, repeat_count, max_consecutive_error
+-          )
+-        else:
+-          self.exec_one_test(test_name, test_method)
++      # Run tests grouped.
++      self._run_grouped(tests)
+       return self.results
+     except signals.TestAbortClass as e:
+       e.details = 'Test class aborted due to: %s' % e.details
+@@ -1132,6 +1652,7 @@ class BaseTestClass:
+       raise e
+     finally:
+       self._teardown_class()
++      self._global_teardown()
+       logging.info(
+           'Summary for test class %s: %s', self.TAG, self.results.summary_str()
+       )
+diff --git a/mobly/controller_manager.py b/mobly/controller_manager.py
+index c4633e7..9d267ec 100644
+--- a/mobly/controller_manager.py
++++ b/mobly/controller_manager.py
+@@ -153,6 +153,17 @@ class ControllerManager:
+     self._controller_modules[module_ref_name] = module
+     return objects
+ 
++  def get_controller_objects(self):
++    """Returns all registered controller objects, flattened in order.
++
++    Returns:
++      A list of controller objects.
++    """
++    objects = []
++    for objects_list in self._controller_objects.values():
++      objects.extend(objects_list)
++    return objects
++
+   def unregister_controllers(self):
+     """Destroy controller objects and clear internal registry.
+ 
+diff --git a/mobly/expects.py b/mobly/expects.py
+index ad7cb8a..8b3b848 100644
+--- a/mobly/expects.py
++++ b/mobly/expects.py
+@@ -14,6 +14,7 @@
+ 
+ import contextlib
+ import logging
++import threading
+ import time
+ 
+ from mobly import asserts
+@@ -162,4 +163,37 @@ def expect_no_raises(message=None, extras=None):
+     recorder.add_error(e_record)
+ 
+ 
+-recorder = _ExpectErrorRecorder(DEFAULT_TEST_RESULT_RECORD)
++class _ThreadLocalExpectRecorder:
++  """Thread-local wrapper around `_ExpectErrorRecorder`.
++
++  Tests executed concurrently (e.g. per-participant execution in grouped
++  mode) each need their own recorder so expectation errors are attributed
++  to the correct participant.
++  """
++
++  def __init__(self):
++    self._local = threading.local()
++
++  def _inst(self):
++    inst = getattr(self._local, 'recorder', None)
++    if inst is None:
++      inst = _ExpectErrorRecorder(DEFAULT_TEST_RESULT_RECORD)
++      self._local.recorder = inst
++    return inst
++
++  def reset_internal_states(self, record=None):
++    self._inst().reset_internal_states(record=record)
++
++  def add_error(self, error):
++    self._inst().add_error(error)
++
++  @property
++  def has_error(self):
++    return self._inst().has_error
++
++  @property
++  def error_count(self):
++    return self._inst().error_count
++
++
++recorder = _ThreadLocalExpectRecorder()

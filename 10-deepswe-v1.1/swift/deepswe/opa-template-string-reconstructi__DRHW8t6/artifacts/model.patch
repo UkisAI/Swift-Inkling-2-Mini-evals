@@ -1,0 +1,607 @@
+diff --git a/v1/rego/rego.go b/v1/rego/rego.go
+index a69dba1bb..a0641f776 100644
+--- a/v1/rego/rego.go
++++ b/v1/rego/rego.go
+@@ -2607,6 +2607,10 @@ func (r *Rego) partial(ctx context.Context, ectx *EvalContext) (*PartialQueries,
+ 		return nil, err
+ 	}
+ 
++	// Reconstruct template strings so that residual queries and support
++	// modules do not leak internal implementation details.
++	rewriteTemplateStrings(queries, support)
++
+ 	// If the target rego-version is v0, and the rego.v1 import is available, then we attempt to apply it to support modules.
+ 	if r.regoVersion == ast.RegoV0 &&
+ 		(r.capabilities == nil ||
+diff --git a/v1/rego/rego_test.go b/v1/rego/rego_test.go
+index 30f677031..1f524fea1 100644
+--- a/v1/rego/rego_test.go
++++ b/v1/rego/rego_test.go
+@@ -3517,3 +3517,116 @@ func TestRegoDataWithModule(t *testing.T) {
+ 		t.Fatalf("Expected 'admin' but got: %v", rs[0].Expressions[0].Value)
+ 	}
+ }
++
++func TestPartialReconstructTemplateStrings(t *testing.T) {
++	ctx := t.Context()
++
++	tests := []struct {
++		note    string
++		module  string
++		query   string
++		unknown []string
++		exp     string
++	}{
++		{
++			note:    "interpolated value stays residual",
++			module:  "package test\nmsg := $\"hello {input.name}\"",
++			query:   "data.test.msg",
++			unknown: []string{"input.name"},
++			exp:     `$"hello {input.name}"`,
++		},
++		{
++			note:    "nested template string",
++			module:  "package test\nmsg := $\"outer {$\"inner {input.name}\"}\"",
++			query:   "data.test.msg",
++			unknown: []string{"input.name"},
++			exp:     `$"outer {$"inner {input.name}"}"`,
++		},
++		{
++			note:    "support module",
++			module:  "package test\np contains $\"hello {input.name}\" if {\n  input.name\n}",
++			query:   "data.test.p = x",
++			unknown: []string{"input.name"},
++			exp:     `$"hello {input.name}"`,
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.note, func(t *testing.T) {
++			r := New(
++				Query(tc.query),
++				Module("test.rego", tc.module),
++				Unknowns(tc.unknown),
++				Capabilities(ast.CapabilitiesForThisVersion(ast.CapabilitiesRegoVersion(ast.RegoV1))),
++			)
++
++			pq, err := r.Partial(ctx)
++			if err != nil {
++				t.Fatalf("unexpected error from Rego.Partial(): %s", err.Error())
++			}
++
++			found := false
++			for _, q := range pq.Queries {
++				s := q.String()
++				if strings.Contains(s, "internal.template_string") {
++					t.Errorf("residual query leaks internal.template_string: %s", s)
++				}
++				if strings.Contains(s, tc.exp) {
++					found = true
++				}
++			}
++			for _, m := range pq.Support {
++				s := m.String()
++				if strings.Contains(s, "internal.template_string") {
++					t.Errorf("support module leaks internal.template_string: %s", s)
++				}
++				if strings.Contains(s, tc.exp) {
++					found = true
++				}
++			}
++			if !found {
++				t.Errorf("expected to find %q in residual queries/support modules", tc.exp)
++			}
++		})
++	}
++}
++
++func TestPartialResultReconstructTemplateStrings(t *testing.T) {
++	ctx := t.Context()
++
++	module := `package test
++msg := $"hello {input.name}"
++`
++	r := New(
++		Query("data.test.msg"),
++		Module("test.rego", module),
++		Unknowns([]string{"input.name"}),
++		Capabilities(ast.CapabilitiesForThisVersion(ast.CapabilitiesRegoVersion(ast.RegoV1))),
++	)
++
++	pr, err := r.PartialResult(ctx)
++	if err != nil {
++		t.Fatalf("unexpected error from Rego.PartialResult(): %s", err.Error())
++	}
++
++	// Reuse the PartialResult for further partial evaluation.
++	pq, err := pr.Rego().Partial(ctx)
++	if err != nil {
++		t.Fatalf("unexpected error from reused PartialResult: %s", err.Error())
++	}
++	for _, q := range pq.Queries {
++		s := q.String()
++		if strings.Contains(s, "internal.template_string") {
++			t.Errorf("residual query leaks internal.template_string: %s", s)
++		}
++		if !strings.Contains(s, `$"hello {input.name}"`) {
++			t.Errorf("expected template string in residual query: %s", s)
++		}
++	}
++	for _, m := range pq.Support {
++		s := m.String()
++		if strings.Contains(s, "internal.template_string") {
++			t.Errorf("support module leaks internal.template_string: %s", s)
++		}
++	}
++}
+diff --git a/v1/rego/rewrite_template_strings.go b/v1/rego/rewrite_template_strings.go
+new file mode 100644
+index 000000000..18f705d3a
+--- /dev/null
++++ b/v1/rego/rewrite_template_strings.go
+@@ -0,0 +1,465 @@
++package rego
++
++import (
++	"github.com/open-policy-agent/opa/v1/ast"
++)
++
++// rewriteTemplateStrings rewrites internal.template_string calls in the
++// residual queries and support modules produced by partial evaluation back
++// into ordinary template-string syntax. It is a no-op for calls that cannot
++// be reconstructed from the residual form.
++func rewriteTemplateStrings(queries []ast.Body, support []*ast.Module) {
++	for _, body := range queries {
++		rewriteTemplateStringsInBody(body)
++	}
++	for _, mod := range support {
++		if mod == nil {
++			continue
++		}
++		ast.WalkRules(mod, func(r *ast.Rule) bool {
++			if r.Head != nil {
++				if r.Head.Value != nil {
++					rewriteTemplateStringsInTerm(r.Head.Value)
++				}
++				if r.Head.Key != nil {
++					rewriteTemplateStringsInTerm(r.Head.Key)
++				}
++				for _, arg := range r.Head.Args {
++					rewriteTemplateStringsInTerm(arg)
++				}
++			}
++			rewriteTemplateStringsInBody(r.Body)
++			return false
++		})
++	}
++}
++
++// rewriteTemplateStringsInBody rewrites all internal.template_string calls in
++// the given body in place.
++func rewriteTemplateStringsInBody(body ast.Body) {
++	// Pass 1: reconstruct top-level calls first, before nested rewrites
++	// happen (reconstruction may need to see the original nested form).
++	for _, expr := range body {
++		if call := templateStringCall(expr); call != nil {
++			if ts, ok := reconstructTemplateString(body, call); ok {
++				replaceTemplateStringCall(expr, call, ts)
++			}
++		}
++	}
++	// Pass 2: rewrite nested calls in place.
++	for _, expr := range body {
++		if call := templateStringCall(expr); call != nil {
++			continue
++		}
++		rewriteNestedTemplateStrings(expr, body)
++	}
++}
++
++// rewriteNestedTemplateStrings rewrites nested internal.template_string calls
++// in the given expression in place.
++func rewriteNestedTemplateStrings(expr *ast.Expr, body ast.Body) {
++	if expr == nil {
++		return
++	}
++	if call := templateStringCall(expr); call != nil {
++		if ts, ok := reconstructTemplateString(body, call); ok {
++			replaceTemplateStringCall(expr, call, ts)
++			return
++		}
++	}
++	switch terms := expr.Terms.(type) {
++	case *ast.Term:
++		walkTermTemplateStrings(terms, body)
++	case []*ast.Term:
++		for _, t := range terms {
++			walkTermTemplateStrings(t, body)
++		}
++	case *ast.Every:
++		for _, e := range terms.Body {
++			rewriteNestedTemplateStrings(e, terms.Body)
++		}
++		if terms.Key != nil {
++			walkTermTemplateStrings(terms.Key, body)
++		}
++		walkTermTemplateStrings(terms.Value, body)
++		walkTermTemplateStrings(terms.Domain, body)
++	case *ast.SomeDecl:
++		for _, s := range terms.Symbols {
++			walkTermTemplateStrings(s, body)
++		}
++	}
++	for _, w := range expr.With {
++		walkTermTemplateStrings(w.Target, body)
++		walkTermTemplateStrings(w.Value, body)
++	}
++}
++
++// walkTermTemplateStrings rewrites nested internal.template_string calls in
++// the given term in place, recursing into nested bodies with proper context.
++func walkTermTemplateStrings(term *ast.Term, body ast.Body) {
++	if term == nil {
++		return
++	}
++	switch v := term.Value.(type) {
++	case *ast.SetComprehension:
++		for _, e := range v.Body {
++			rewriteNestedTemplateStrings(e, v.Body)
++		}
++		walkTermTemplateStrings(v.Term, body)
++	case *ast.ArrayComprehension:
++		for _, e := range v.Body {
++			rewriteNestedTemplateStrings(e, v.Body)
++		}
++		walkTermTemplateStrings(v.Term, body)
++	case *ast.ObjectComprehension:
++		for _, e := range v.Body {
++			rewriteNestedTemplateStrings(e, v.Body)
++		}
++		walkTermTemplateStrings(v.Key, body)
++		walkTermTemplateStrings(v.Value, body)
++	case ast.Call:
++		for i := range v {
++			walkTermTemplateStrings(v[i], body)
++		}
++	case *ast.Array:
++		for i := 0; i < v.Len(); i++ {
++			walkTermTemplateStrings(v.Elem(i), body)
++		}
++	case ast.Object:
++		v.Foreach(func(k, val *ast.Term) {
++			walkTermTemplateStrings(k, body)
++			walkTermTemplateStrings(val, body)
++		})
++	case ast.Set:
++		for _, t := range v.Slice() {
++			walkTermTemplateStrings(t, body)
++		}
++	case *ast.TemplateString:
++		for _, p := range v.Parts {
++			walkNodeTemplateStrings(p, body)
++		}
++	case ast.Ref:
++		for i := range v {
++			walkTermTemplateStrings(v[i], body)
++		}
++	}
++}
++
++// walkNodeTemplateStrings rewrites nested internal.template_string calls in
++// the given node in place.
++func walkNodeTemplateStrings(node ast.Node, body ast.Body) {
++	switch x := node.(type) {
++	case *ast.Expr:
++		rewriteNestedTemplateStrings(x, body)
++	case *ast.Term:
++		walkTermTemplateStrings(x, body)
++	}
++}
++
++// rewriteTemplateStringsInTerm rewrites internal.template_string calls in the
++// given term in place.
++func rewriteTemplateStringsInTerm(term *ast.Term) {
++	if term == nil {
++		return
++	}
++	if c, ok := term.Value.(ast.Call); ok && isInternalTemplateStringCall(c) {
++		if ts, ok := reconstructTemplateString(nil, c); ok {
++			term.Value = ts
++			return
++		}
++	}
++	walkTermTemplateStrings(term, nil)
++}
++
++// templateStringCall returns the call terms (operator first) if expr is an
++// internal.template_string call, or nil otherwise.
++func templateStringCall(expr *ast.Expr) []*ast.Term {
++	if expr == nil {
++		return nil
++	}
++	ref := ast.InternalTemplateString.Ref()
++	switch terms := expr.Terms.(type) {
++	case *ast.Term:
++		if c, ok := terms.Value.(ast.Call); ok && len(c) >= 2 {
++			if r, ok := c[0].Value.(ast.Ref); ok && r.Equal(ref) {
++				return c
++			}
++		}
++	case []*ast.Term:
++		if len(terms) >= 2 {
++			if r, ok := terms[0].Value.(ast.Ref); ok && r.Equal(ref) {
++				return terms
++			}
++		}
++	}
++	return nil
++}
++
++// isInternalTemplateStringCall reports whether c is an internal.template_string call.
++func isInternalTemplateStringCall(c ast.Call) bool {
++	if len(c) < 2 {
++		return false
++	}
++	r, ok := c[0].Value.(ast.Ref)
++	return ok && r.Equal(ast.InternalTemplateString.Ref())
++}
++
++// reconstructTemplateString reconstructs the template string from an
++// internal.template_string call. The body is used to resolve generated
++// intermediate bindings introduced during partial evaluation.
++func reconstructTemplateString(body ast.Body, call []*ast.Term) (*ast.TemplateString, bool) {
++	arr, ok := call[1].Value.(*ast.Array)
++	if !ok {
++		return nil, false
++	}
++	parts := make([]ast.Node, 0, arr.Len())
++	for i := 0; i < arr.Len(); i++ {
++		node, ok := reconstructPart(body, arr.Elem(i), 0)
++		if !ok {
++			return nil, false
++		}
++		parts = append(parts, node)
++	}
++	return &ast.TemplateString{Parts: parts, MultiLine: false}, true
++}
++
++// reconstructPart reconstructs a single template-string part from its
++// lowered form.
++func reconstructPart(body ast.Body, p *ast.Term, depth int) (ast.Node, bool) {
++	if depth > 8 {
++		return nil, false
++	}
++	switch v := p.Value.(type) {
++	case ast.String, ast.Number, ast.Boolean, ast.Null:
++		// Static parts are preserved as-is.
++		return p, true
++	case ast.Var:
++		// Resolve the generated intermediate binding.
++		if expr := findBinding(body, v); expr != nil {
++			return reconstructBinding(body, expr, depth+1)
++		}
++		return nil, false
++	case *ast.SetComprehension:
++		return reconstructSetComprehension(body, v, depth+1)
++	case ast.Set:
++		if v.Len() != 1 {
++			return nil, false
++		}
++		slice := v.Slice()
++		if len(slice) != 1 {
++			return nil, false
++		}
++		return reconstructPart(body, slice[0], depth+1)
++	case ast.Ref:
++		return &ast.Expr{Terms: p}, true
++	case ast.Call:
++		return &ast.Expr{Terms: []*ast.Term(v)}, true
++	}
++	return nil, false
++}
++
++// reconstructBinding reconstructs the template-string component from a
++// binding expression (e.g. __local2__1 = {__local0__1 | __local0__1 = input.name}).
++func reconstructBinding(body ast.Body, expr *ast.Expr, depth int) (ast.Node, bool) {
++	if !expr.IsEquality() {
++		return nil, false
++	}
++	v := expr.Operand(1)
++	if v == nil {
++		return nil, false
++	}
++	return reconstructValueNode(body, v, depth+1)
++}
++
++// reconstructValueNode reconstructs the template-string component from a
++// term value.
++func reconstructValueNode(body ast.Body, term *ast.Term, depth int) (ast.Node, bool) {
++	if depth > 8 {
++		return nil, false
++	}
++	switch v := term.Value.(type) {
++	case ast.Var:
++		// Resolve the binding of the var.
++		if expr := findBinding(body, v); expr != nil {
++			return reconstructBinding(body, expr, depth+1)
++		}
++		return nil, false
++	case *ast.SetComprehension:
++		return reconstructSetComprehension(body, v, depth+1)
++	case ast.Set:
++		if v.Len() != 1 {
++			return nil, false
++		}
++		slice := v.Slice()
++		if len(slice) != 1 {
++			return nil, false
++		}
++		return reconstructPart(body, slice[0], depth+1)
++	case ast.Ref:
++		return &ast.Expr{Terms: term}, true
++	case ast.Call:
++		return &ast.Expr{Terms: []*ast.Term(v)}, true
++	case ast.String, ast.Number, ast.Boolean, ast.Null:
++		return term, true
++	}
++	return nil, false
++}
++
++// reconstructSetComprehension reconstructs the template-string component from
++// a residual set comprehension.
++func reconstructSetComprehension(body ast.Body, sc *ast.SetComprehension, depth int) (ast.Node, bool) {
++	if depth > 8 {
++		return nil, false
++	}
++	v, ok := sc.Term.Value.(ast.Var)
++	if !ok {
++		return nil, false
++	}
++	for _, e := range sc.Body {
++		if !e.IsEquality() {
++			continue
++		}
++		op0 := e.Operand(0)
++		if op0 == nil {
++			continue
++		}
++		if v0, ok := op0.Value.(ast.Var); !ok || v0 != v {
++			continue
++		}
++		op1 := e.Operand(1)
++		if op1 == nil {
++			return nil, false
++		}
++		if xv, ok := op1.Value.(ast.Var); ok {
++			// The set comprehension value is the output capture of an
++			// internal.template_string call in the set comprehension body.
++			for _, e2 := range sc.Body {
++				call := templateStringCall(e2)
++				if call == nil || len(call) < 3 {
++					continue
++				}
++				if cv, ok := call[2].Value.(ast.Var); ok && cv == xv {
++					ts, ok := reconstructTemplateString(sc.Body, call)
++					if !ok {
++						return nil, false
++					}
++					return &ast.Expr{Terms: ast.NewTerm(ts)}, true
++				}
++			}
++			// The set comprehension value is defined by an equality.
++			for _, e2 := range sc.Body {
++				if e2.IsEquality() && e2.Operand(0) != nil && e2.Operand(0).Value == xv {
++					y := e2.Operand(1)
++					if y == nil {
++						return nil, false
++					}
++					return reconstructValueNode(sc.Body, y, depth+1)
++				}
++			}
++			// The set comprehension value is defined by a call.
++			for _, e2 := range sc.Body {
++				if !e2.IsCall() {
++					continue
++				}
++				terms := e2.Terms.([]*ast.Term)
++				if len(terms) < 2 {
++					continue
++				}
++				last := terms[len(terms)-1]
++				ov, ok := last.Value.(ast.Var)
++				if !ok || ov != xv {
++					continue
++				}
++				origTerms := []*ast.Term{terms[0]}
++				ok = true
++				for _, t := range terms[1:len(terms)-1] {
++					resolved, ok2 := resolveTermInBody(sc.Body, t, depth+1)
++					if !ok2 {
++						ok = false
++						break
++					}
++					origTerms = append(origTerms, resolved)
++				}
++				if !ok {
++					return nil, false
++				}
++				return &ast.Expr{Terms: origTerms}, true
++			}
++			return nil, false
++		}
++		return reconstructValueNode(body, op1, depth+1)
++	}
++	return nil, false
++}
++
++// resolveTermInBody resolves a term by substituting its binding.
++func resolveTermInBody(body ast.Body, term *ast.Term, depth int) (*ast.Term, bool) {
++	if depth > 8 {
++		return nil, false
++	}
++	switch v := term.Value.(type) {
++	case ast.Var:
++		e := findBinding(body, v)
++		if e == nil {
++			return nil, false
++		}
++		node, ok := reconstructBinding(body, e, depth+1)
++		if !ok {
++			return nil, false
++		}
++		switch n := node.(type) {
++		case *ast.Expr:
++			if t, ok := n.Terms.(*ast.Term); ok {
++				return t, true
++			}
++			return nil, false
++		case *ast.Term:
++			return n, true
++		}
++		return nil, false
++	default:
++		return term, true
++	}
++}
++
++// findBinding finds the equality expr in the body that binds the given var.
++func findBinding(body ast.Body, v ast.Var) *ast.Expr {
++	if body == nil {
++		return nil
++	}
++	for _, e := range body {
++		if !e.IsEquality() {
++			continue
++		}
++		op0 := e.Operand(0)
++		if op0 == nil {
++			continue
++		}
++		if vb, ok := op0.Value.(ast.Var); ok && vb == v {
++			return e
++		}
++	}
++	return nil
++}
++
++// replaceTemplateStringCall replaces the internal.template_string call with
++// the reconstructed template string.
++func replaceTemplateStringCall(expr *ast.Expr, call []*ast.Term, ts *ast.TemplateString) {
++	// If the call has an output capture variable, keep the capture:
++	// replace the call with an equality assigning the capture var.
++	if len(call) >= 3 {
++		if captureVar, ok := call[2].Value.(ast.Var); ok {
++			newExpr := ast.Equality.Expr(ast.VarTerm(string(captureVar)), ast.NewTerm(ts))
++			newExpr.Negated = false
++			newExpr.With = expr.With
++			newExpr.Location = expr.Location
++			*expr = *newExpr
++			return
++		}
++	}
++	newExpr := &ast.Expr{Terms: ast.NewTerm(ts)}
++	newExpr.Negated = false
++	newExpr.With = expr.With
++	newExpr.Location = expr.Location
++	*expr = *newExpr
++}

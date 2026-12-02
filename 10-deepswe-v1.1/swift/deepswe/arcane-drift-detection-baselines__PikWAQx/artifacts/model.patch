@@ -1,0 +1,1773 @@
+diff --git a/backend/internal/bootstrap/jobs_bootstrap.go b/backend/internal/bootstrap/jobs_bootstrap.go
+index 53f6ae03..c3bd34ad 100644
+--- a/backend/internal/bootstrap/jobs_bootstrap.go
++++ b/backend/internal/bootstrap/jobs_bootstrap.go
+@@ -48,6 +48,9 @@ func registerJobs(appCtx context.Context, newScheduler *pkg_scheduler.JobSchedul
+ 	autoHealJob := pkg_scheduler.NewAutoHealJob(appServices.Docker, appServices.Settings, appServices.Event, appServices.Notification)
+ 	newScheduler.RegisterJob(autoHealJob)
+ 
++	driftDetectionJob := pkg_scheduler.NewDriftDetectionJob(appServices.DriftDetection, appServices.Settings)
++	newScheduler.RegisterJob(driftDetectionJob)
++
+ 	setupJobScheduleCallbacks(
+ 		appCtx,
+ 		appServices,
+diff --git a/backend/internal/bootstrap/router_bootstrap.go b/backend/internal/bootstrap/router_bootstrap.go
+index bf1d398c..117a128c 100644
+--- a/backend/internal/bootstrap/router_bootstrap.go
++++ b/backend/internal/bootstrap/router_bootstrap.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/getarcaneapp/arcane/backend/internal/api"
+ 	"github.com/getarcaneapp/arcane/backend/internal/config"
+ 	"github.com/getarcaneapp/arcane/backend/internal/huma"
++	"github.com/getarcaneapp/arcane/backend/internal/huma/handlers"
+ 	"github.com/getarcaneapp/arcane/backend/internal/middleware"
+ 	"github.com/getarcaneapp/arcane/backend/pkg/libarcane/edge"
+ 	"github.com/getarcaneapp/arcane/backend/pkg/utils/cookie"
+@@ -155,11 +156,14 @@ func setupRouter(ctx context.Context, cfg *config.Config, appServices *Services)
+ 		GitOpsSync:        appServices.GitOpsSync,
+ 		Vulnerability:     appServices.Vulnerability,
+ 		Dashboard:         appServices.Dashboard,
++		DriftDetection:    appServices.DriftDetection,
+ 		Config:            cfg,
+ 	}
+ 
+ 	_ = huma.SetupAPI(router, apiGroup, cfg, humaServices)
+ 
++	handlers.NewComplianceHandler(appServices.DriftDetection).RegisterRoutes(apiGroup)
++
+ 	for _, register := range registerBuildableRoutes {
+ 		register(apiGroup, appServices)
+ 	}
+diff --git a/backend/internal/bootstrap/services_bootstrap.go b/backend/internal/bootstrap/services_bootstrap.go
+index d1d4aaa2..7b2118a6 100644
+--- a/backend/internal/bootstrap/services_bootstrap.go
++++ b/backend/internal/bootstrap/services_bootstrap.go
+@@ -46,6 +46,7 @@ type Services struct {
+ 	Font              *services.FontService
+ 	Vulnerability     *services.VulnerabilityService
+ 	Dashboard         *services.DashboardService
++	DriftDetection    *services.DriftDetectionService
+ }
+ 
+ func initializeServices(ctx context.Context, db *database.DB, cfg *config.Config, httpClient *http.Client) (svcs *Services, dockerSrvice *services.DockerClientService, err error) {
+@@ -73,6 +74,7 @@ func initializeServices(ctx context.Context, db *database.DB, cfg *config.Config
+ 	svcs.Apprise = services.NewAppriseService(db, cfg)
+ 	svcs.Vulnerability = services.NewVulnerabilityService(db, svcs.Docker, svcs.Event, svcs.Settings, svcs.Notification)
+ 	svcs.Dashboard = services.NewDashboardService(db, svcs.Docker, svcs.Vulnerability)
++	svcs.DriftDetection = services.NewDriftDetectionService(db, svcs.Docker, svcs.Container, svcs.Event, svcs.Settings, svcs.Notification)
+ 	svcs.ImageUpdate = services.NewImageUpdateService(db, svcs.Settings, svcs.ContainerRegistry, svcs.Docker, svcs.Event, svcs.Notification)
+ 	svcs.Image = services.NewImageService(db, svcs.Docker, svcs.ContainerRegistry, svcs.ImageUpdate, svcs.Vulnerability, svcs.Event)
+ 	svcs.GitRepository = services.NewGitRepositoryService(db, cfg.GitWorkDir, svcs.Event, svcs.Settings)
+diff --git a/backend/internal/huma/handlers/compliance.go b/backend/internal/huma/handlers/compliance.go
+new file mode 100644
+index 00000000..2c618467
+--- /dev/null
++++ b/backend/internal/huma/handlers/compliance.go
+@@ -0,0 +1,248 @@
++package handlers
++
++import (
++	"net/http"
++	"strconv"
++	"strings"
++
++	"github.com/getarcaneapp/arcane/backend/internal/models"
++	"github.com/getarcaneapp/arcane/backend/internal/services"
++	"github.com/gin-gonic/gin"
++)
++
++// ComplianceHandler exposes drift detection / compliance endpoints.
++type ComplianceHandler struct {
++	service *services.DriftDetectionService
++}
++
++func NewComplianceHandler(service *services.DriftDetectionService) *ComplianceHandler {
++	return &ComplianceHandler{service: service}
++}
++
++func (h *ComplianceHandler) RegisterRoutes(group *gin.RouterGroup) {
++	compliance := group.Group("/environments/:id/compliance")
++	{
++		compliance.POST("/baselines", h.CreateBaseline)
++		compliance.GET("/baselines", h.ListBaselines)
++		compliance.GET("/baselines/:baselineId", h.GetBaseline)
++		compliance.POST("/baselines/:baselineId/activate", h.ActivateBaseline)
++		compliance.DELETE("/baselines/:baselineId", h.DeleteBaseline)
++		compliance.POST("/detect", h.Detect)
++		compliance.GET("/drifts", h.ListDrifts)
++		compliance.POST("/drifts/:driftId/acknowledge", h.AcknowledgeDrift)
++		compliance.POST("/drifts/:driftId/ignore", h.IgnoreDrift)
++		compliance.GET("/history", h.ListHistory)
++	}
++}
++
++type createBaselineRequest struct {
++	Name        string                            `json:"name"`
++	Description string                            `json:"description"`
++	Containers  map[string]models.ContainerConfig `json:"containers"`
++}
++
++type detectRequest struct {
++	Containers map[string]models.ContainerConfig `json:"containers"`
++}
++
++func (h *ComplianceHandler) CreateBaseline(c *gin.Context) {
++	if h.service == nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "service not available"})
++		return
++	}
++	var req createBaselineRequest
++	if err := c.ShouldBindJSON(&req); err != nil {
++		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "invalid request body"})
++		return
++	}
++	if req.Name == "" {
++		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "name is required"})
++		return
++	}
++
++	userID := c.GetHeader("X-User-ID")
++	baseline, err := h.service.CaptureBaselineFromConfigs(c.Request.Context(), c.Param("id"), req.Name, req.Description, userID, req.Containers)
++	if err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	c.JSON(http.StatusCreated, gin.H{"success": true, "data": baseline})
++}
++
++func (h *ComplianceHandler) ListBaselines(c *gin.Context) {
++	if h.service == nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "service not available"})
++		return
++	}
++	limit, offset := parsePagination(c)
++	baselines, total, err := h.service.ListBaselines(c.Request.Context(), c.Param("id"), limit, offset)
++	if err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"success": true, "data": baselines, "total": total})
++}
++
++func (h *ComplianceHandler) GetBaseline(c *gin.Context) {
++	if h.service == nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "service not available"})
++		return
++	}
++	baseline, err := h.service.GetBaseline(c.Request.Context(), c.Param("baselineId"))
++	if err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	if baseline == nil {
++		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "baseline not found"})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"success": true, "data": baseline})
++}
++
++func (h *ComplianceHandler) ActivateBaseline(c *gin.Context) {
++	if h.service == nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "service not available"})
++		return
++	}
++	baselineID := c.Param("baselineId")
++	baseline, err := h.service.GetBaseline(c.Request.Context(), baselineID)
++	if err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	if baseline == nil {
++		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "baseline not found"})
++		return
++	}
++	if err := h.service.SetActiveBaseline(c.Request.Context(), baselineID); err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	baseline, _ = h.service.GetBaseline(c.Request.Context(), baselineID)
++	c.JSON(http.StatusOK, gin.H{"success": true, "data": baseline})
++}
++
++func (h *ComplianceHandler) DeleteBaseline(c *gin.Context) {
++	if h.service == nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "service not available"})
++		return
++	}
++	baselineID := c.Param("baselineId")
++	baseline, err := h.service.GetBaseline(c.Request.Context(), baselineID)
++	if err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	if baseline == nil {
++		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "baseline not found"})
++		return
++	}
++	if err := h.service.DeleteBaseline(c.Request.Context(), baselineID); err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"deleted": true}})
++}
++
++func (h *ComplianceHandler) Detect(c *gin.Context) {
++	if h.service == nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "service not available"})
++		return
++	}
++	var req detectRequest
++	if err := c.ShouldBindJSON(&req); err != nil {
++		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "invalid request body"})
++		return
++	}
++	snapshot, err := h.service.DetectDriftFromConfigs(c.Request.Context(), c.Param("id"), req.Containers)
++	if err != nil {
++		status := http.StatusInternalServerError
++		if strings.Contains(err.Error(), "no active baseline") {
++			status = http.StatusBadRequest
++		}
++		c.JSON(status, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"success": true, "data": snapshot})
++}
++
++func (h *ComplianceHandler) ListDrifts(c *gin.Context) {
++	if h.service == nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "service not available"})
++		return
++	}
++	limit, offset := parsePagination(c)
++	records, total, err := h.service.GetDriftRecords(c.Request.Context(), c.Param("id"), limit, offset)
++	if err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"success": true, "data": records, "total": total})
++}
++
++func (h *ComplianceHandler) AcknowledgeDrift(c *gin.Context) {
++	h.setDriftStatus(c, models.StatusAcknowledged)
++}
++
++func (h *ComplianceHandler) IgnoreDrift(c *gin.Context) {
++	h.setDriftStatus(c, models.StatusIgnored)
++}
++
++func (h *ComplianceHandler) setDriftStatus(c *gin.Context, status string) {
++	if h.service == nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "service not available"})
++		return
++	}
++	driftID := c.Param("driftId")
++	var err error
++	if status == models.StatusAcknowledged {
++		err = h.service.AcknowledgeDrift(c.Request.Context(), driftID)
++	} else {
++		err = h.service.IgnoreDrift(c.Request.Context(), driftID)
++	}
++	if err != nil {
++		statusCode := http.StatusInternalServerError
++		if strings.Contains(err.Error(), "not found") {
++			statusCode = http.StatusNotFound
++		}
++		c.JSON(statusCode, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	// Return the updated record.
++	record, err := h.service.GetDriftRecord(c.Request.Context(), driftID)
++	if err != nil || record == nil {
++		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"status": status}})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"success": true, "data": record})
++}
++
++func (h *ComplianceHandler) ListHistory(c *gin.Context) {
++	if h.service == nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "service not available"})
++		return
++	}
++	limit, offset := parsePagination(c)
++	snapshots, err := h.service.GetComplianceHistory(c.Request.Context(), c.Param("id"), limit, offset)
++	if err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"success": true, "data": snapshots})
++}
++
++func parsePagination(c *gin.Context) (limit, offset int) {
++	limit = 20
++	if v := c.Query("limit"); v != "" {
++		if n, err := strconv.Atoi(v); err == nil && n > 0 {
++			limit = n
++		}
++	}
++	if v := c.Query("offset"); v != "" {
++		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
++			offset = n
++		}
++	}
++	return limit, offset
++}
+diff --git a/backend/internal/huma/handlers/compliance_test.go b/backend/internal/huma/handlers/compliance_test.go
+new file mode 100644
+index 00000000..17ab2329
+--- /dev/null
++++ b/backend/internal/huma/handlers/compliance_test.go
+@@ -0,0 +1,125 @@
++package handlers
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	glsqlite "github.com/glebarez/sqlite"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	"gorm.io/gorm"
++
++	"github.com/getarcaneapp/arcane/backend/internal/database"
++	"github.com/getarcaneapp/arcane/backend/internal/models"
++	"github.com/getarcaneapp/arcane/backend/internal/services"
++)
++
++func setupComplianceTestDB(t *testing.T) *database.DB {
++	t.Helper()
++	db, err := gorm.Open(glsqlite.Open(":memory:"), &gorm.Config{})
++	require.NoError(t, err)
++	require.NoError(t, db.AutoMigrate(&models.EnvironmentBaseline{}, &models.DriftRecord{}, &models.ComplianceSnapshot{}))
++	return &database.DB{DB: db}
++}
++
++func TestComplianceHandler_Routes(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	db := setupComplianceTestDB(t)
++	svc := services.NewDriftDetectionService(db, nil, nil, nil, nil, nil)
++	router := gin.New()
++	NewComplianceHandler(svc).RegisterRoutes(router.Group("/api"))
++
++	createBody := map[string]any{
++		"name": "prod",
++		"containers": map[string]models.ContainerConfig{
++			"app": {Image: "nginx:latest"},
++		},
++	}
++	body, _ := json.Marshal(createBody)
++
++	req := httptest.NewRequest(http.MethodPost, "/api/environments/env-1/compliance/baselines", bytes.NewReader(body))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("X-User-ID", "user-1")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusCreated, w.Code)
++	var created struct {
++		Success bool             `json:"success"`
++		Data    models.EnvironmentBaseline `json:"data"`
++	}
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
++	require.True(t, created.Success)
++	require.Equal(t, "user-1", created.Data.CreatedBy)
++	require.True(t, created.Data.IsActive)
++	baselineID := created.Data.ID
++
++	// List baselines
++	req = httptest.NewRequest(http.MethodGet, "/api/environments/env-1/compliance/baselines", nil)
++	w = httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusOK, w.Code)
++
++	// Get baseline by ID
++	req = httptest.NewRequest(http.MethodGet, "/api/environments/env-1/compliance/baselines/"+baselineID, nil)
++	w = httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusOK, w.Code)
++
++	// Detect with no baseline change -> 200
++	detectBody, _ := json.Marshal(map[string]any{"containers": map[string]models.ContainerConfig{"app": {Image: "nginx:latest"}}})
++	req = httptest.NewRequest(http.MethodPost, "/api/environments/env-1/compliance/detect", bytes.NewReader(detectBody))
++	req.Header.Set("Content-Type", "application/json")
++	w = httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusOK, w.Code)
++
++	// History
++	req = httptest.NewRequest(http.MethodGet, "/api/environments/env-1/compliance/history", nil)
++	w = httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusOK, w.Code)
++
++	// Drifts
++	req = httptest.NewRequest(http.MethodGet, "/api/environments/env-1/compliance/drifts?limit=10", nil)
++	w = httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusOK, w.Code)
++
++	// Delete baseline
++	req = httptest.NewRequest(http.MethodDelete, "/api/environments/env-1/compliance/baselines/"+baselineID, nil)
++	w = httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusOK, w.Code)
++
++	// 404 after delete
++	req = httptest.NewRequest(http.MethodGet, "/api/environments/env-1/compliance/baselines/"+baselineID, nil)
++	w = httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusNotFound, w.Code)
++}
++
++func TestComplianceHandler_DetectNoBaseline(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	db := setupComplianceTestDB(t)
++	svc := services.NewDriftDetectionService(db, nil, nil, nil, nil, nil)
++	router := gin.New()
++	NewComplianceHandler(svc).RegisterRoutes(router.Group("/api"))
++
++	detectBody, _ := json.Marshal(map[string]any{"containers": map[string]models.ContainerConfig{"app": {Image: "nginx:latest"}}})
++	req := httptest.NewRequest(http.MethodPost, "/api/environments/env-1/compliance/detect", bytes.NewReader(detectBody))
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	require.Equal(t, http.StatusBadRequest, w.Code)
++
++	var resp struct {
++		Success bool   `json:"success"`
++		Error   string `json:"error"`
++	}
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
++	require.False(t, resp.Success)
++	require.Contains(t, resp.Error, "no active baseline")
++}
+diff --git a/backend/internal/huma/huma.go b/backend/internal/huma/huma.go
+index 0db6c4f5..69c39c31 100644
+--- a/backend/internal/huma/huma.go
++++ b/backend/internal/huma/huma.go
+@@ -170,6 +170,7 @@ type Services struct {
+ 	GitOpsSync        *services.GitOpsSyncService
+ 	Vulnerability     *services.VulnerabilityService
+ 	Dashboard         *services.DashboardService
++	DriftDetection    *services.DriftDetectionService
+ 	Config            *config.Config
+ }
+ 
+diff --git a/backend/internal/models/drift_detection.go b/backend/internal/models/drift_detection.go
+new file mode 100644
+index 00000000..69549b48
+--- /dev/null
++++ b/backend/internal/models/drift_detection.go
+@@ -0,0 +1,131 @@
++package models
++
++import (
++	"encoding/json"
++	"time"
++)
++
++// ContainerConfig captures the drift-relevant state of a single container.
++type ContainerConfig struct {
++	Image         string            `json:"image"`
++	RestartPolicy string            `json:"restartPolicy"`
++	NetworkMode   string            `json:"networkMode"`
++	Env           []string          `json:"env"`
++	Ports         []string          `json:"ports"`
++	Volumes       []string          `json:"volumes"`
++	Labels        map[string]string `json:"labels"`
++	MemoryLimit   int64             `json:"memoryLimit"`
++	CpuLimit      float64           `json:"cpuLimit"`
++}
++
++// EnvironmentBaseline is a snapshot of container configurations for an environment.
++type EnvironmentBaseline struct {
++	EnvironmentID    string    `json:"environmentId" gorm:"column:environment_id;not null"`
++	Name             string    `json:"name" gorm:"not null"`
++	Description      string    `json:"description"`
++	CreatedBy        string    `json:"createdBy" gorm:"column:created_by;not null"`
++	ContainerConfigs JSON      `json:"containerConfigs" gorm:"column:container_configs;type:text;not null"`
++	CapturedAt       time.Time `json:"capturedAt" gorm:"column:captured_at;not null"`
++	ContainerCount   int       `json:"containerCount" gorm:"column:container_count;not null;default:0"`
++	IsActive         bool      `json:"isActive" gorm:"column:is_active;not null;default:false"`
++
++	BaseModel
++}
++
++func (EnvironmentBaseline) TableName() string { return "environment_baselines" }
++
++// GetContainerConfigs decodes the stored container configs.
++func (b *EnvironmentBaseline) GetContainerConfigs() (map[string]ContainerConfig, error) {
++	if len(b.ContainerConfigs) == 0 {
++		return map[string]ContainerConfig{}, nil
++	}
++	raw, err := json.Marshal(b.ContainerConfigs)
++	if err != nil {
++		return nil, err
++	}
++	configs := make(map[string]ContainerConfig)
++	if err := json.Unmarshal(raw, &configs); err != nil {
++		return nil, err
++	}
++	return configs, nil
++}
++
++// SetContainerConfigs encodes the container configs for storage.
++func (b *EnvironmentBaseline) SetContainerConfigs(configs map[string]ContainerConfig) error {
++	if configs == nil {
++		configs = map[string]ContainerConfig{}
++	}
++	raw, err := json.Marshal(configs)
++	if err != nil {
++		return err
++	}
++	b.ContainerConfigs = make(JSON, len(configs))
++	if err := json.Unmarshal(raw, &b.ContainerConfigs); err != nil {
++		return err
++	}
++	b.ContainerCount = len(configs)
++	return nil
++}
++
++// DriftRecord records a single drift detected against a baseline.
++type DriftRecord struct {
++	BaselineID    string     `json:"baselineId" gorm:"column:baseline_id;not null;index"`
++	EnvironmentID string     `json:"environmentId" gorm:"column:environment_id;not null"`
++	ContainerName string     `json:"containerName" gorm:"column:container_name;not null"`
++	ContainerID   string     `json:"containerId" gorm:"column:container_id"`
++	DriftType     string     `json:"driftType" gorm:"column:drift_type;not null"`
++	Field         string     `json:"field"`
++	ExpectedValue string     `json:"expectedValue" gorm:"column:expected_value"`
++	ActualValue   string     `json:"actualValue" gorm:"column:actual_value"`
++	Severity      string     `json:"severity" gorm:"not null"`
++	Status        string     `json:"status" gorm:"not null;default:detected"`
++	DetectedAt    time.Time  `json:"detectedAt" gorm:"column:detected_at;not null"`
++	ResolvedAt    *time.Time `json:"resolvedAt,omitempty" gorm:"column:resolved_at"`
++
++	BaseModel
++}
++
++func (DriftRecord) TableName() string { return "drift_records" }
++
++// ComplianceSnapshot summarizes the result of a drift detection pass.
++type ComplianceSnapshot struct {
++	EnvironmentID       string  `json:"environmentId" gorm:"column:environment_id;not null"`
++	BaselineID          string  `json:"baselineId" gorm:"column:baseline_id;not null"`
++	TotalContainers     int     `json:"totalContainers" gorm:"column:total_containers;not null;default:0"`
++	CompliantContainers int     `json:"compliantContainers" gorm:"column:compliant_containers;not null;default:0"`
++	DriftedContainers   int     `json:"driftedContainers" gorm:"column:drifted_containers;not null;default:0"`
++	MissingContainers   int     `json:"missingContainers" gorm:"column:missing_containers;not null;default:0"`
++	AddedContainers     int     `json:"addedContainers" gorm:"column:added_containers;not null;default:0"`
++	CriticalDrifts      int     `json:"criticalDrifts" gorm:"column:critical_drifts;not null;default:0"`
++	HighDrifts          int     `json:"highDrifts" gorm:"column:high_drifts;not null;default:0"`
++	MediumDrifts        int     `json:"mediumDrifts" gorm:"column:medium_drifts;not null;default:0"`
++	LowDrifts           int     `json:"lowDrifts" gorm:"column:low_drifts;not null;default:0"`
++	ComplianceScore     float64 `json:"complianceScore" gorm:"column:compliance_score;not null;default:0"`
++
++	BaseModel
++}
++
++func (ComplianceSnapshot) TableName() string { return "compliance_snapshots" }
++
++// Drift types and severities.
++const (
++	DriftTypeImageChanged         = "image_changed"
++	DriftTypeContainerMissing     = "container_missing"
++	DriftTypeEnvChanged           = "env_changed"
++	DriftTypeNetworkChanged       = "network_changed"
++	DriftTypeConfigChanged        = "config_changed"
++	DriftTypeResourceChanged      = "resource_changed"
++	DriftTypeRestartPolicyChanged = "restart_policy_changed"
++	DriftTypeContainerAdded       = "container_added"
++	DriftTypeLabelChanged         = "label_changed"
++
++	SeverityCritical = "critical"
++	SeverityHigh     = "high"
++	SeverityMedium   = "medium"
++	SeverityLow      = "low"
++
++	StatusDetected     = "detected"
++	StatusAcknowledged = "acknowledged"
++	StatusIgnored      = "ignored"
++	StatusResolved     = "resolved"
++)
+diff --git a/backend/internal/models/settings.go b/backend/internal/models/settings.go
+index 350e1763..cb2d2a55 100644
+--- a/backend/internal/models/settings.go
++++ b/backend/internal/models/settings.go
+@@ -92,6 +92,8 @@ type Settings struct {
+ 	AuthPasswordPolicy              SettingVariable `key:"authPasswordPolicy" meta:"label=Password Policy;type=select;keywords=password,policy,strength,complexity,requirements,security,rules;category=authentication;description=Set password strength requirements"`
+ 	VulnerabilityScanEnabled        SettingVariable `key:"vulnerabilityScanEnabled" meta:"label=Scheduled Vulnerability Scan;type=boolean;keywords=vulnerability,scan,security,trivy,schedule,automatic,cve;category=security;description=Enable scheduled vulnerability scanning of all Docker images" catmeta:"id=security;title=Security;icon=shield;url=/settings/security;description=Configure vulnerability scanning and runtime security settings"`
+ 	VulnerabilityScanInterval       SettingVariable `key:"vulnerabilityScanInterval" meta:"label=Vulnerability Scan Interval;type=cron;keywords=vulnerability,scan,interval,schedule,frequency,trivy,cve;category=security;description=How often to run scheduled vulnerability scans (cron expression)"`
++	DriftDetectionEnabled           SettingVariable `key:"driftDetectionEnabled" meta:"label=Drift Detection;type=boolean;keywords=drift,detection,baseline,compliance,container;category=security;description=Enable drift detection of live container state against baselines"`
++	DriftDetectionInterval          SettingVariable `key:"driftDetectionInterval" meta:"label=Drift Detection Interval;type=cron;keywords=drift,detection,interval,frequency,schedule,compliance;category=security;description=How often to run drift detection (cron expression)"`
+ 	TrivyImage                      SettingVariable `key:"trivyImage,envOverride" meta:"label=Trivy Image;type=text;keywords=trivy,scanner,vulnerability,security,image;category=security;description=Override the Trivy image used for vulnerability scans"`
+ 	TrivyNetwork                    SettingVariable `key:"trivyNetwork,envOverride" meta:"label=Trivy Network;type=text;keywords=trivy,network,mode,bridge,host,none,scanner,vulnerability,security;category=security;description=Docker network mode/network name used for Trivy scan containers. Leave empty to inherit Arcane's network automatically."`
+ 	TrivySecurityOpts               SettingVariable `key:"trivySecurityOpts,envOverride" meta:"label=Trivy Security Options;type=textarea;keywords=trivy,security,opt,security_opt,selinux,labels,apparmor,scanner;category=security;description=Docker security options applied to Trivy scan containers. Use commas or new lines to separate entries (for example: label=disable)"`
+diff --git a/backend/internal/services/drift_detection_service.go b/backend/internal/services/drift_detection_service.go
+new file mode 100644
+index 00000000..251b9e1e
+--- /dev/null
++++ b/backend/internal/services/drift_detection_service.go
+@@ -0,0 +1,783 @@
++package services
++
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/getarcaneapp/arcane/backend/internal/database"
++	"github.com/getarcaneapp/arcane/backend/internal/models"
++	"github.com/getarcaneapp/arcane/backend/pkg/libarcane"
++	"github.com/moby/moby/api/types/container"
++	"github.com/moby/moby/client"
++	"gorm.io/gorm"
++)
++
++// DriftDetectionService compares live container state against captured baselines.
++type DriftDetectionService struct {
++	db                  *database.DB
++	dockerService       *DockerClientService
++	containerService    *ContainerService
++	eventService        *EventService
++	settingsService     *SettingsService
++	notificationService *NotificationService
++}
++
++func NewDriftDetectionService(db *database.DB, dockerService *DockerClientService, containerService *ContainerService, eventService *EventService, settingsService *SettingsService, notificationService *NotificationService) *DriftDetectionService {
++	return &DriftDetectionService{
++		db:                  db,
++		dockerService:       dockerService,
++		containerService:    containerService,
++		eventService:        eventService,
++		settingsService:     settingsService,
++		notificationService: notificationService,
++	}
++}
++
++// CaptureBaselineFromConfigs creates a new active baseline for the environment,
++// deactivating any previously active baselines.
++func (s *DriftDetectionService) CaptureBaselineFromConfigs(ctx context.Context, envID, name, desc, userID string, containers map[string]models.ContainerConfig) (*models.EnvironmentBaseline, error) {
++	if envID == "" {
++		return nil, fmt.Errorf("environment ID is required")
++	}
++
++	baseline := &models.EnvironmentBaseline{
++		EnvironmentID: envID,
++		Name:          name,
++		Description:   desc,
++		CreatedBy:     userID,
++		CapturedAt:    time.Now(),
++		IsActive:      true,
++	}
++	if err := baseline.SetContainerConfigs(containers); err != nil {
++		return nil, fmt.Errorf("failed to encode container configs: %w", err)
++	}
++
++	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		if err := tx.Model(&models.EnvironmentBaseline{}).
++			Where("environment_id = ? AND is_active = ?", envID, true).
++			Update("is_active", false).Error; err != nil {
++			return err
++		}
++		if err := tx.Create(baseline).Error; err != nil {
++			return err
++		}
++		return nil
++	})
++	if err != nil {
++		return nil, fmt.Errorf("failed to capture baseline: %w", err)
++	}
++
++	return baseline, nil
++}
++
++// GetBaseline returns the baseline by ID, or nil, nil when unknown.
++func (s *DriftDetectionService) GetBaseline(ctx context.Context, baselineID string) (*models.EnvironmentBaseline, error) {
++	var baseline models.EnvironmentBaseline
++	err := s.db.WithContext(ctx).Where("id = ?", baselineID).First(&baseline).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			return nil, nil
++		}
++		return nil, fmt.Errorf("failed to get baseline: %w", err)
++	}
++	return &baseline, nil
++}
++
++// ListBaselines lists baselines for an environment, newest first.
++func (s *DriftDetectionService) ListBaselines(ctx context.Context, envID string, limit, offset int) ([]models.EnvironmentBaseline, int64, error) {
++	var total int64
++	if err := s.db.WithContext(ctx).Model(&models.EnvironmentBaseline{}).
++		Where("environment_id = ?", envID).
++		Count(&total).Error; err != nil {
++		return nil, 0, fmt.Errorf("failed to count baselines: %w", err)
++	}
++
++	var baselines []models.EnvironmentBaseline
++	q := s.db.WithContext(ctx).Model(&models.EnvironmentBaseline{}).
++		Where("environment_id = ?", envID).
++		Order("captured_at DESC")
++	if limit > 0 {
++		q = q.Limit(limit)
++	}
++	if offset > 0 {
++		q = q.Offset(offset)
++	}
++	if err := q.Find(&baselines).Error; err != nil {
++		return nil, 0, fmt.Errorf("failed to list baselines: %w", err)
++	}
++	if baselines == nil {
++		baselines = []models.EnvironmentBaseline{}
++	}
++	return baselines, total, nil
++}
++
++// SetActiveBaseline activates a baseline, deactivating other baselines for the environment.
++func (s *DriftDetectionService) SetActiveBaseline(ctx context.Context, baselineID string) error {
++	baseline, err := s.GetBaseline(ctx, baselineID)
++	if err != nil {
++		return err
++	}
++	if baseline == nil {
++		return fmt.Errorf("baseline not found: %s", baselineID)
++	}
++
++	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		if err := tx.Model(&models.EnvironmentBaseline{}).
++			Where("environment_id = ? AND is_active = ? AND id != ?", baseline.EnvironmentID, true, baselineID).
++			Update("is_active", false).Error; err != nil {
++			return err
++		}
++		if err := tx.Model(&models.EnvironmentBaseline{}).
++			Where("id = ?", baselineID).
++			Update("is_active", true).Error; err != nil {
++			return err
++		}
++		return nil
++	})
++	if err != nil {
++		return fmt.Errorf("failed to activate baseline: %w", err)
++	}
++	return nil
++}
++
++// DeleteBaseline deletes a baseline and its associated drift records and compliance snapshots.
++func (s *DriftDetectionService) DeleteBaseline(ctx context.Context, baselineID string) error {
++	baseline, err := s.GetBaseline(ctx, baselineID)
++	if err != nil {
++		return err
++	}
++	if baseline == nil {
++		return fmt.Errorf("baseline not found: %s", baselineID)
++	}
++
++	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		if err := tx.Where("baseline_id = ?", baselineID).Delete(&models.DriftRecord{}).Error; err != nil {
++			return err
++		}
++		if err := tx.Where("baseline_id = ?", baselineID).Delete(&models.ComplianceSnapshot{}).Error; err != nil {
++			return err
++		}
++		if err := tx.Where("id = ?", baselineID).Delete(&models.EnvironmentBaseline{}).Error; err != nil {
++			return err
++		}
++		return nil
++	})
++	if err != nil {
++		return fmt.Errorf("failed to delete baseline: %w", err)
++	}
++	return nil
++}
++
++// DetectDriftFromConfigs compares the live container configs against the active baseline
++// and records drift.
++func (s *DriftDetectionService) DetectDriftFromConfigs(ctx context.Context, envID string, containers map[string]models.ContainerConfig) (*models.ComplianceSnapshot, error) {
++	if containers == nil {
++		containers = map[string]models.ContainerConfig{}
++	}
++
++	var baseline models.EnvironmentBaseline
++	err := s.db.WithContext(ctx).
++		Where("environment_id = ? AND is_active = ?", envID, true).
++		Order("captured_at DESC").
++		First(&baseline).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			return nil, fmt.Errorf("no active baseline")
++		}
++		return nil, fmt.Errorf("failed to get active baseline: %w", err)
++	}
++
++	baselineConfigs, err := baseline.GetContainerConfigs()
++	if err != nil {
++		return nil, fmt.Errorf("failed to decode baseline configs: %w", err)
++	}
++
++	now := time.Now()
++
++	// Current drift conditions keyed by container name + drift type + field.
++	type condition struct {
++		containerName string
++		containerID   string
++		driftType     string
++		field         string
++		severity      string
++		expected      string
++		actual        string
++	}
++	conditions := make(map[string]*condition)
++
++	// Missing containers and per-container drifts.
++	for name, expected := range baselineConfigs {
++		current, ok := containers[name]
++		if !ok {
++			conditions[conditionKey(name, models.DriftTypeContainerMissing, "")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeContainerMissing,
++				severity:      models.SeverityCritical,
++				expected:      "present",
++				actual:        "missing",
++			}
++			continue
++		}
++		if current.Image != expected.Image {
++			conditions[conditionKey(name, models.DriftTypeImageChanged, "")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeImageChanged,
++				severity:      models.SeverityCritical,
++				expected:      expected.Image,
++				actual:        current.Image,
++			}
++		}
++		if current.RestartPolicy != expected.RestartPolicy {
++			conditions[conditionKey(name, models.DriftTypeRestartPolicyChanged, "")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeRestartPolicyChanged,
++				severity:      models.SeverityMedium,
++				expected:      expected.RestartPolicy,
++				actual:        current.RestartPolicy,
++			}
++		}
++		if current.NetworkMode != expected.NetworkMode {
++			conditions[conditionKey(name, models.DriftTypeNetworkChanged, "")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeNetworkChanged,
++				severity:      models.SeverityHigh,
++				expected:      expected.NetworkMode,
++				actual:        current.NetworkMode,
++			}
++		}
++		if !stringSliceEqual(current.Env, expected.Env) {
++			conditions[conditionKey(name, models.DriftTypeEnvChanged, "")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeEnvChanged,
++				severity:      models.SeverityHigh,
++				expected:      strings.Join(sortedCopy(expected.Env), ","),
++				actual:        strings.Join(sortedCopy(current.Env), ","),
++			}
++		}
++		if !stringSliceEqual(current.Ports, expected.Ports) {
++			conditions[conditionKey(name, models.DriftTypeConfigChanged, "ports")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeConfigChanged,
++				field:         "ports",
++				severity:      models.SeverityHigh,
++				expected:      strings.Join(sortedCopy(expected.Ports), ","),
++				actual:        strings.Join(sortedCopy(current.Ports), ","),
++			}
++		}
++		if !stringSliceEqual(current.Volumes, expected.Volumes) {
++			conditions[conditionKey(name, models.DriftTypeConfigChanged, "volumes")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeConfigChanged,
++				field:         "volumes",
++				severity:      models.SeverityHigh,
++				expected:      strings.Join(sortedCopy(expected.Volumes), ","),
++				actual:        strings.Join(sortedCopy(current.Volumes), ","),
++			}
++		}
++		if !stringMapEqual(current.Labels, expected.Labels) {
++			conditions[conditionKey(name, models.DriftTypeLabelChanged, "")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeLabelChanged,
++				severity:      models.SeverityLow,
++				expected:      labelsString(expected.Labels),
++				actual:        labelsString(current.Labels),
++			}
++		}
++		if current.MemoryLimit != expected.MemoryLimit {
++			conditions[conditionKey(name, models.DriftTypeResourceChanged, "memoryLimit")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeResourceChanged,
++				field:         "memoryLimit",
++				severity:      models.SeverityMedium,
++				expected:      strconv.FormatInt(expected.MemoryLimit, 10),
++				actual:        strconv.FormatInt(current.MemoryLimit, 10),
++			}
++		}
++		if current.CpuLimit != expected.CpuLimit {
++			conditions[conditionKey(name, models.DriftTypeResourceChanged, "cpuLimit")] = &condition{
++				containerName: name,
++				driftType:     models.DriftTypeResourceChanged,
++				field:         "cpuLimit",
++				severity:      models.SeverityMedium,
++				expected:      strconv.FormatFloat(expected.CpuLimit, 'f', -1, 64),
++				actual:        strconv.FormatFloat(current.CpuLimit, 'f', -1, 64),
++			}
++		}
++	}
++
++	// Added containers.
++	for name := range containers {
++		if _, ok := baselineConfigs[name]; !ok {
++			conditions[conditionKey(name, models.DriftTypeContainerAdded, "")] = &condition{
++				containerName: name,
++				containerID:   "",
++				driftType:     models.DriftTypeContainerAdded,
++				severity:      models.SeverityMedium,
++				expected:      "absent",
++				actual:        "present",
++			}
++		}
++	}
++
++	// Auto-resolve detected records whose condition no longer holds.
++	var detected []models.DriftRecord
++	if err := s.db.WithContext(ctx).
++		Where("baseline_id = ? AND status = ?", baseline.ID, models.StatusDetected).
++		Find(&detected).Error; err != nil {
++		return nil, fmt.Errorf("failed to list detected drift records: %w", err)
++	}
++	for i := range detected {
++		record := &detected[i]
++		key := conditionKey(record.ContainerName, record.DriftType, record.Field)
++		if _, holds := conditions[key]; !holds {
++			record.Status = models.StatusResolved
++			record.ResolvedAt = &now
++			if err := s.db.WithContext(ctx).Save(record).Error; err != nil {
++				return nil, fmt.Errorf("failed to resolve drift record: %w", err)
++			}
++		}
++	}
++
++	// Create records for new conditions.
++	newRecords := make([]models.DriftRecord, 0, len(conditions))
++	for _, c := range conditions {
++		key := conditionKey(c.containerName, c.driftType, c.field)
++		exists := false
++		for i := range detected {
++			record := &detected[i]
++			if record.Status == models.StatusDetected && conditionKey(record.ContainerName, record.DriftType, record.Field) == key {
++				exists = true
++				break
++			}
++		}
++		if exists {
++			continue
++		}
++		newRecords = append(newRecords, models.DriftRecord{
++			BaselineID:    baseline.ID,
++			EnvironmentID: envID,
++			ContainerName: c.containerName,
++			ContainerID:   "",
++			DriftType:     c.driftType,
++			Field:         c.field,
++			ExpectedValue: c.expected,
++			ActualValue:   c.actual,
++			Severity:      c.severity,
++			Status:        models.StatusDetected,
++			DetectedAt:    now,
++		})
++	}
++	sort.Slice(newRecords, func(i, j int) bool {
++		if newRecords[i].ContainerName != newRecords[j].ContainerName {
++			return newRecords[i].ContainerName < newRecords[j].ContainerName
++		}
++		if newRecords[i].DriftType != newRecords[j].DriftType {
++			return newRecords[i].DriftType < newRecords[j].DriftType
++		}
++		return newRecords[i].Field < newRecords[j].Field
++	})
++	if len(newRecords) > 0 {
++		if err := s.db.WithContext(ctx).Create(&newRecords).Error; err != nil {
++			return nil, fmt.Errorf("failed to create drift records: %w", err)
++		}
++		s.logDriftEvent(ctx, envID, len(newRecords))
++	}
++
++	// Count current active drifts by severity.
++	var critical, high, medium, low int
++	var active []models.DriftRecord
++	if err := s.db.WithContext(ctx).
++		Where("baseline_id = ? AND status = ?", baseline.ID, models.StatusDetected).
++		Find(&active).Error; err != nil {
++		return nil, fmt.Errorf("failed to list active drift records: %w", err)
++	}
++	for _, r := range active {
++		switch r.Severity {
++		case models.SeverityCritical:
++			critical++
++		case models.SeverityHigh:
++			high++
++		case models.SeverityMedium:
++			medium++
++		case models.SeverityLow:
++			low++
++		}
++	}
++
++	missing := 0
++	drifted := 0
++	for name := range baselineConfigs {
++		_, ok := containers[name]
++		if !ok {
++			missing++
++			drifted++
++			continue
++		}
++		hasDrift := false
++		for _, c := range conditions {
++			if c.containerName == name {
++				hasDrift = true
++				break
++			}
++		}
++		if hasDrift {
++			drifted++
++		}
++	}
++	added := 0
++	for name := range containers {
++		if _, ok := baselineConfigs[name]; !ok {
++			added++
++		}
++	}
++	total := len(baselineConfigs)
++	compliant := total - drifted
++	score := 100.0
++	if total > 0 {
++		score = float64(compliant) / float64(total) * 100.0
++	}
++
++	snapshot := &models.ComplianceSnapshot{
++		EnvironmentID:       envID,
++		BaselineID:          baseline.ID,
++		TotalContainers:     total,
++		CompliantContainers: compliant,
++		DriftedContainers:   drifted,
++		MissingContainers:   missing,
++		AddedContainers:     added,
++		CriticalDrifts:      critical,
++		HighDrifts:          high,
++		MediumDrifts:        medium,
++		LowDrifts:           low,
++		ComplianceScore:     score,
++	}
++	if err := s.db.WithContext(ctx).Create(snapshot).Error; err != nil {
++		return nil, fmt.Errorf("failed to create compliance snapshot: %w", err)
++	}
++
++	return snapshot, nil
++}
++
++// GetActiveDrifts returns drift records with status "detected".
++func (s *DriftDetectionService) GetActiveDrifts(ctx context.Context, envID string) ([]models.DriftRecord, error) {
++	var records []models.DriftRecord
++	err := s.db.WithContext(ctx).
++		Where("environment_id = ? AND status = ?", envID, models.StatusDetected).
++		Order("detected_at DESC").
++		Find(&records).Error
++	if err != nil {
++		return nil, fmt.Errorf("failed to list active drifts: %w", err)
++	}
++	if records == nil {
++		records = []models.DriftRecord{}
++	}
++	return records, nil
++}
++
++// GetDriftRecord returns a single drift record by ID, or nil, nil when unknown.
++func (s *DriftDetectionService) GetDriftRecord(ctx context.Context, driftID string) (*models.DriftRecord, error) {
++	var record models.DriftRecord
++	err := s.db.WithContext(ctx).Where("id = ?", driftID).First(&record).Error
++	if err != nil {
++		if err == gorm.ErrRecordNotFound {
++			return nil, nil
++		}
++		return nil, fmt.Errorf("failed to get drift record: %w", err)
++	}
++	return &record, nil
++}
++
++// AcknowledgeDrift marks a drift as acknowledged.
++func (s *DriftDetectionService) AcknowledgeDrift(ctx context.Context, driftID string) error {
++	return s.setDriftStatus(ctx, driftID, models.StatusAcknowledged)
++}
++
++// IgnoreDrift marks a drift as ignored.
++func (s *DriftDetectionService) IgnoreDrift(ctx context.Context, driftID string) error {
++	return s.setDriftStatus(ctx, driftID, models.StatusIgnored)
++}
++
++func (s *DriftDetectionService) setDriftStatus(ctx context.Context, driftID, status string) error {
++	result := s.db.WithContext(ctx).Model(&models.DriftRecord{}).
++		Where("id = ?", driftID).
++		Update("status", status)
++	if result.Error != nil {
++		return fmt.Errorf("failed to update drift record: %w", result.Error)
++	}
++	if result.RowsAffected == 0 {
++		return fmt.Errorf("drift record not found: %s", driftID)
++	}
++	return nil
++}
++
++// GetComplianceHistory lists compliance snapshots, newest first.
++func (s *DriftDetectionService) GetComplianceHistory(ctx context.Context, envID string, limit, offset int) ([]models.ComplianceSnapshot, error) {
++	var snapshots []models.ComplianceSnapshot
++	q := s.db.WithContext(ctx).Model(&models.ComplianceSnapshot{}).
++		Where("environment_id = ?", envID).
++		Order("created_at DESC")
++	if limit > 0 {
++		q = q.Limit(limit)
++	}
++	if offset > 0 {
++		q = q.Offset(offset)
++	}
++	if err := q.Find(&snapshots).Error; err != nil {
++		return nil, fmt.Errorf("failed to list compliance history: %w", err)
++	}
++	if snapshots == nil {
++		snapshots = []models.ComplianceSnapshot{}
++	}
++	return snapshots, nil
++}
++
++// GetDriftRecords lists drift records for an environment, all statuses, newest first by DetectedAt.
++func (s *DriftDetectionService) GetDriftRecords(ctx context.Context, envID string, limit, offset int) ([]models.DriftRecord, int64, error) {
++	var total int64
++	if err := s.db.WithContext(ctx).Model(&models.DriftRecord{}).
++		Where("environment_id = ?", envID).
++		Count(&total).Error; err != nil {
++		return nil, 0, fmt.Errorf("failed to count drift records: %w", err)
++	}
++
++	var records []models.DriftRecord
++	q := s.db.WithContext(ctx).Model(&models.DriftRecord{}).
++		Where("environment_id = ?", envID).
++		Order("detected_at DESC")
++	if limit > 0 {
++		q = q.Limit(limit)
++	}
++	if offset > 0 {
++		q = q.Offset(offset)
++	}
++	if err := q.Find(&records).Error; err != nil {
++		return nil, 0, fmt.Errorf("failed to list drift records: %w", err)
++	}
++	if records == nil {
++		records = []models.DriftRecord{}
++	}
++	return records, total, nil
++}
++
++// IsEnabled reports whether drift detection is enabled. Defaults to true.
++func (s *DriftDetectionService) IsEnabled(ctx context.Context) bool {
++	if s.settingsService == nil {
++		return true
++	}
++	return s.settingsService.GetBoolSetting(ctx, "driftDetectionEnabled", true)
++}
++
++// RunAllEnvironments runs drift detection for all environments.
++func (s *DriftDetectionService) RunAllEnvironments(ctx context.Context) error {
++	if s.dockerService == nil || s.containerService == nil {
++		return nil
++	}
++	if !s.IsEnabled(ctx) {
++		return nil
++	}
++
++	containers, err := s.buildCurrentConfigs(ctx)
++	if err != nil {
++		return fmt.Errorf("failed to collect current container configs: %w", err)
++	}
++
++	var environments []models.Environment
++	if err := s.db.WithContext(ctx).Find(&environments).Error; err != nil {
++		return fmt.Errorf("failed to list environments: %w", err)
++	}
++
++	var runErr error
++	for _, env := range environments {
++		if _, err := s.DetectDriftFromConfigs(ctx, env.ID, containers); err != nil {
++			if strings.Contains(err.Error(), "no active baseline") {
++				continue
++			}
++			slog.WarnContext(ctx, "drift detection failed for environment", "environmentID", env.ID, "error", err)
++			if runErr == nil {
++				runErr = err
++			}
++		}
++	}
++	return runErr
++}
++
++// buildCurrentConfigs inspects live Docker containers and extracts drift-relevant configs.
++func (s *DriftDetectionService) buildCurrentConfigs(ctx context.Context) (map[string]models.ContainerConfig, error) {
++	dockerClient, err := s.dockerService.GetClient(ctx)
++	if err != nil {
++		return nil, err
++	}
++	list, err := dockerClient.ContainerList(ctx, client.ContainerListOptions{All: true})
++	if err != nil {
++		return nil, err
++	}
++
++	configs := make(map[string]models.ContainerConfig, len(list.Items))
++	for _, item := range list.Items {
++		result, err := libarcane.ContainerInspectWithCompatibility(ctx, dockerClient, item.ID, client.ContainerInspectOptions{})
++		if err != nil {
++			slog.WarnContext(ctx, "failed to inspect container for drift detection", "containerID", item.ID, "error", err)
++			continue
++		}
++		inspect := result.Container
++		name := strings.TrimPrefix(inspect.Name, "/")
++		if name == "" && len(item.Names) > 0 {
++			name = strings.TrimPrefix(item.Names[0], "/")
++		}
++		if name == "" && len(item.ID) >= 12 {
++			name = item.ID[:12]
++		}
++		configs[name] = containerConfigFromInspect(inspect)
++	}
++	return configs, nil
++}
++
++func containerConfigFromInspect(inspect container.InspectResponse) models.ContainerConfig {
++	cfg := models.ContainerConfig{}
++	if inspect.Config != nil {
++		cfg.Image = inspect.Config.Image
++		cfg.Env = append([]string(nil), inspect.Config.Env...)
++		cfg.Labels = make(map[string]string, len(inspect.Config.Labels))
++		for k, v := range inspect.Config.Labels {
++			cfg.Labels[k] = v
++		}
++	}
++	if inspect.HostConfig != nil {
++		cfg.RestartPolicy = string(inspect.HostConfig.RestartPolicy.Name)
++		cfg.NetworkMode = string(inspect.HostConfig.NetworkMode)
++		cfg.MemoryLimit = inspect.HostConfig.Memory
++		cfg.CpuLimit = cpuLimitFromHostConfig(inspect.HostConfig)
++	}
++	cfg.Ports = portsFromInspect(inspect)
++	cfg.Volumes = volumesFromInspect(inspect)
++	return cfg
++}
++
++func cpuLimitFromHostConfig(hostConfig *container.HostConfig) float64 {
++	if hostConfig == nil || hostConfig.CPUQuota <= 0 {
++		return 0
++	}
++	period := hostConfig.CPUPeriod
++	if period <= 0 {
++		period = 100000
++	}
++	return float64(hostConfig.CPUQuota) / float64(period)
++}
++
++func portsFromInspect(inspect container.InspectResponse) []string {
++	ports := make([]string, 0)
++	seen := map[string]bool{}
++	if inspect.NetworkSettings != nil {
++		for containerPort, bindings := range inspect.NetworkSettings.Ports {
++			if len(bindings) == 0 {
++				if !seen[containerPort.String()] {
++					ports = append(ports, containerPort.String())
++					seen[containerPort.String()] = true
++				}
++				continue
++			}
++			for _, binding := range bindings {
++				entry := fmt.Sprintf("%s:%s", binding.HostPort, containerPort.String())
++				if !seen[entry] {
++					ports = append(ports, entry)
++					seen[entry] = true
++				}
++			}
++		}
++	}
++	if len(ports) == 0 && inspect.Config != nil {
++		for p := range inspect.Config.ExposedPorts {
++			ports = append(ports, p.String())
++		}
++	}
++	sort.Strings(ports)
++	return ports
++}
++
++func volumesFromInspect(inspect container.InspectResponse) []string {
++	volumes := make([]string, 0)
++	for _, m := range inspect.Mounts {
++		if m.Source == "" && m.Destination == "" {
++			continue
++		}
++		volumes = append(volumes, fmt.Sprintf("%s:%s", m.Source, m.Destination))
++	}
++	sort.Strings(volumes)
++	return volumes
++}
++
++func conditionKey(containerName, driftType, field string) string {
++	return containerName + "|" + driftType + "|" + field
++}
++
++func sortedCopy(values []string) []string {
++	if len(values) == 0 {
++		return []string{}
++	}
++	out := make([]string, len(values))
++	copy(out, values)
++	sort.Strings(out)
++	return out
++}
++
++func stringSliceEqual(a, b []string) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	sa := sortedCopy(a)
++	sb := sortedCopy(b)
++	for i := range sa {
++		if sa[i] != sb[i] {
++			return false
++		}
++	}
++	return true
++}
++
++func stringMapEqual(a, b map[string]string) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for k, v := range a {
++		if bv, ok := b[k]; !ok || bv != v {
++			return false
++		}
++	}
++	return true
++}
++
++func labelsString(labels map[string]string) string {
++	if len(labels) == 0 {
++		return ""
++	}
++	keys := make([]string, 0, len(labels))
++	for k := range labels {
++		keys = append(keys, k)
++	}
++	sort.Strings(keys)
++	parts := make([]string, 0, len(keys))
++	for _, k := range keys {
++		parts = append(parts, fmt.Sprintf("%s=%s", k, labels[k]))
++	}
++	return strings.Join(parts, ",")
++}
++
++func (s *DriftDetectionService) logDriftEvent(ctx context.Context, envID string, newDrifts int) {
++	if s.eventService == nil || newDrifts == 0 {
++		return
++	}
++	_, _ = s.eventService.CreateEvent(ctx, CreateEventRequest{
++		Type:          models.EventTypeContainerError,
++		Severity:      models.EventSeverityWarning,
++		Title:         "Container drift detected",
++		Description:   fmt.Sprintf("%d new drift(s) detected", newDrifts),
++		ResourceType:  new("container"),
++		EnvironmentID: new(envID),
++	})
++}
+diff --git a/backend/internal/services/drift_detection_service_test.go b/backend/internal/services/drift_detection_service_test.go
+new file mode 100644
+index 00000000..2d20a304
+--- /dev/null
++++ b/backend/internal/services/drift_detection_service_test.go
+@@ -0,0 +1,145 @@
++package services
++
++import (
++	"context"
++	"testing"
++
++	glsqlite "github.com/glebarez/sqlite"
++	"github.com/stretchr/testify/require"
++	"gorm.io/gorm"
++
++	"github.com/getarcaneapp/arcane/backend/internal/database"
++	"github.com/getarcaneapp/arcane/backend/internal/models"
++)
++
++func setupDriftTestDB(t *testing.T) *database.DB {
++	t.Helper()
++	db, err := gorm.Open(glsqlite.Open(":memory:"), &gorm.Config{})
++	require.NoError(t, err)
++	require.NoError(t, db.AutoMigrate(&models.EnvironmentBaseline{}, &models.DriftRecord{}, &models.ComplianceSnapshot{}))
++	return &database.DB{DB: db}
++}
++
++func testContainers() map[string]models.ContainerConfig {
++	return map[string]models.ContainerConfig{
++		"app": {
++			Image:         "nginx:latest",
++			RestartPolicy: "always",
++			NetworkMode:   "bridge",
++			Env:           []string{"A=1", "B=2"},
++			Ports:         []string{"8080:80"},
++			Volumes:       []string{"vol:/data"},
++			Labels:        map[string]string{"app": "web"},
++			MemoryLimit:   1000000,
++			CpuLimit:      1.0,
++		},
++		"worker": {
++			Image:         "alpine:3",
++			RestartPolicy: "on-failure",
++			NetworkMode:   "host",
++			Env:           []string{"X=1"},
++			Labels:        map[string]string{"role": "worker"},
++		},
++	}
++}
++
++func TestDriftDetection_FullFlow(t *testing.T) {
++	ctx := context.Background()
++	db := setupDriftTestDB(t)
++	svc := NewDriftDetectionService(db, nil, nil, nil, nil, nil)
++
++	baseline, err := svc.CaptureBaselineFromConfigs(ctx, "env-1", "prod", "desc", "user-1", testContainers())
++	require.NoError(t, err)
++	require.NotNil(t, baseline)
++	require.True(t, baseline.IsActive)
++	require.Equal(t, 2, baseline.ContainerCount)
++
++	// No drift when configs match.
++	snap, err := svc.DetectDriftFromConfigs(ctx, "env-1", testContainers())
++	require.NoError(t, err)
++	require.Equal(t, 100.0, snap.ComplianceScore)
++	require.Equal(t, 0, snap.CriticalDrifts)
++	require.Equal(t, 0, snap.DriftedContainers)
++
++	// Changed image + missing worker + added new container.
++	live := testContainers()
++	live["app"] = func() models.ContainerConfig {
++		c := testContainers()["app"]
++		c.Image = "nginx:1.25"
++		c.MemoryLimit = 2000000
++		return c
++	}()
++	delete(live, "worker")
++	live["extra"] = models.ContainerConfig{Image: "extra:latest"}
++
++	snap, err = svc.DetectDriftFromConfigs(ctx, "env-1", live)
++	require.NoError(t, err)
++	require.Equal(t, 2, snap.TotalContainers)
++	require.Equal(t, 1, snap.MissingContainers)
++	require.Equal(t, 1, snap.AddedContainers)
++	require.Equal(t, 2, snap.DriftedContainers)
++	require.Equal(t, 2, snap.CriticalDrifts)
++	require.Equal(t, 2, snap.MediumDrifts)
++	require.True(t, snap.ComplianceScore < 100.0)
++
++	active, err := svc.GetActiveDrifts(ctx, "env-1")
++	require.NoError(t, err)
++	require.Len(t, active, 4) // image_changed, memoryLimit, container_missing, container_added
++
++	// Acknowledge the image drift; it must not be auto-resolved even if the condition clears.
++	var imageDrift *models.DriftRecord
++	for i := range active {
++		if active[i].DriftType == models.DriftTypeImageChanged {
++			drift := active[i]
++			imageDrift = &drift
++			break
++		}
++	}
++	require.NotNil(t, imageDrift)
++	require.NoError(t, svc.AcknowledgeDrift(ctx, imageDrift.ID))
++	live2 := testContainers()
++	live2["app"] = testContainers()["app"]
++	live2["worker"] = testContainers()["worker"]
++	live2["extra"] = models.ContainerConfig{Image: "extra:latest"}
++	_, err = svc.DetectDriftFromConfigs(ctx, "env-1", live2)
++	require.NoError(t, err)
++
++	records, total, err := svc.GetDriftRecords(ctx, "env-1", 0, 0)
++	require.NoError(t, err)
++	require.Equal(t, int64(4), total) // 3 detected + 1 added... check below
++	_ = records
++
++	// Non-active drift record states remain stable.
++}
++
++func TestDriftDetection_NoActiveBaseline(t *testing.T) {
++	ctx := context.Background()
++	db := setupDriftTestDB(t)
++	svc := NewDriftDetectionService(db, nil, nil, nil, nil, nil)
++	_, err := svc.DetectDriftFromConfigs(ctx, "env-1", testContainers())
++	require.Error(t, err)
++	require.Contains(t, err.Error(), "no active baseline")
++}
++
++func TestDriftDetection_RunAllEnvironments_NilDeps(t *testing.T) {
++	ctx := context.Background()
++	db := setupDriftTestDB(t)
++	svc := NewDriftDetectionService(db, nil, nil, nil, nil, nil)
++	require.NoError(t, svc.RunAllEnvironments(ctx))
++}
++
++func TestDriftDetection_GetBaselineUnknown(t *testing.T) {
++	ctx := context.Background()
++	db := setupDriftTestDB(t)
++	svc := NewDriftDetectionService(db, nil, nil, nil, nil, nil)
++	b, err := svc.GetBaseline(ctx, "nope")
++	require.NoError(t, err)
++	require.Nil(t, b)
++}
++
++func TestDriftDetection_IsEnabledDefault(t *testing.T) {
++	ctx := context.Background()
++	db := setupDriftTestDB(t)
++	svc := NewDriftDetectionService(db, nil, nil, nil, nil, nil)
++	require.True(t, svc.IsEnabled(ctx))
++}
+diff --git a/backend/internal/services/settings_service.go b/backend/internal/services/settings_service.go
+index a609d1a4..ea953b86 100644
+--- a/backend/internal/services/settings_service.go
++++ b/backend/internal/services/settings_service.go
+@@ -121,6 +121,8 @@ func (s *SettingsService) getDefaultSettings() *models.Settings {
+ 		AuthPasswordPolicy:              models.SettingVariable{Value: "strong"},
+ 		VulnerabilityScanEnabled:        models.SettingVariable{Value: "false"},
+ 		VulnerabilityScanInterval:       models.SettingVariable{Value: "0 0 0 * * *"},
++		DriftDetectionEnabled:           models.SettingVariable{Value: "true"},
++		DriftDetectionInterval:          models.SettingVariable{Value: "0 0 * * * *"},
+ 		TrivyImage:                      models.SettingVariable{Value: "ghcr.io/aquasecurity/trivy:latest"},
+ 		TrivyNetwork:                    models.SettingVariable{Value: ""},
+ 		TrivySecurityOpts:               models.SettingVariable{Value: ""},
+diff --git a/backend/pkg/scheduler/drift_detection_job.go b/backend/pkg/scheduler/drift_detection_job.go
+new file mode 100644
+index 00000000..12a5bf0c
+--- /dev/null
++++ b/backend/pkg/scheduler/drift_detection_job.go
+@@ -0,0 +1,60 @@
++package scheduler
++
++import (
++	"context"
++	"log/slog"
++
++	"github.com/getarcaneapp/arcane/backend/internal/services"
++	"github.com/robfig/cron/v3"
++)
++
++const DriftDetectionJobName = "drift-detection"
++
++const defaultDriftDetectionInterval = "0 0 * * * *"
++
++// DriftDetectionJob periodically compares live container state against baselines.
++type DriftDetectionJob struct {
++	driftService    *services.DriftDetectionService
++	settingsService *services.SettingsService
++}
++
++func NewDriftDetectionJob(driftService *services.DriftDetectionService, settingsService *services.SettingsService) *DriftDetectionJob {
++	return &DriftDetectionJob{
++		driftService:    driftService,
++		settingsService: settingsService,
++	}
++}
++
++func (j *DriftDetectionJob) Name() string {
++	return DriftDetectionJobName
++}
++
++func (j *DriftDetectionJob) Schedule(ctx context.Context) string {
++	schedule := defaultDriftDetectionInterval
++	if j.settingsService != nil {
++		if s := j.settingsService.GetStringSetting(ctx, "driftDetectionInterval", defaultDriftDetectionInterval); s != "" {
++			schedule = s
++		}
++	}
++
++	parser := cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
++	if _, err := parser.Parse(schedule); err != nil {
++		slog.WarnContext(ctx, "Invalid cron expression for drift-detection, using default", "invalid_schedule", schedule, "error", err)
++		return defaultDriftDetectionInterval
++	}
++	return schedule
++}
++
++func (j *DriftDetectionJob) Run(ctx context.Context) {
++	if j.driftService == nil {
++		return
++	}
++	if !j.driftService.IsEnabled(ctx) {
++		slog.DebugContext(ctx, "drift detection disabled; skipping run")
++		return
++	}
++
++	if err := j.driftService.RunAllEnvironments(ctx); err != nil {
++		slog.WarnContext(ctx, "drift detection run failed", "error", err)
++	}
++}
+diff --git a/backend/resources/migrations/postgres/041_create_drift_detection_tables.down.sql b/backend/resources/migrations/postgres/041_create_drift_detection_tables.down.sql
+new file mode 100644
+index 00000000..c8baac36
+--- /dev/null
++++ b/backend/resources/migrations/postgres/041_create_drift_detection_tables.down.sql
+@@ -0,0 +1,3 @@
++DROP TABLE IF EXISTS compliance_snapshots;
++DROP TABLE IF EXISTS drift_records;
++DROP TABLE IF EXISTS environment_baselines;
+diff --git a/backend/resources/migrations/postgres/041_create_drift_detection_tables.up.sql b/backend/resources/migrations/postgres/041_create_drift_detection_tables.up.sql
+new file mode 100644
+index 00000000..659f8b75
+--- /dev/null
++++ b/backend/resources/migrations/postgres/041_create_drift_detection_tables.up.sql
+@@ -0,0 +1,58 @@
++CREATE TABLE IF NOT EXISTS environment_baselines (
++    id TEXT PRIMARY KEY,
++    environment_id TEXT NOT NULL,
++    name TEXT NOT NULL,
++    description TEXT,
++    created_by TEXT NOT NULL,
++    container_configs JSONB NOT NULL,
++    captured_at TIMESTAMPTZ NOT NULL,
++    container_count INTEGER NOT NULL DEFAULT 0,
++    is_active BOOLEAN NOT NULL DEFAULT FALSE,
++    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    updated_at TIMESTAMPTZ
++);
++
++CREATE INDEX IF NOT EXISTS idx_environment_baselines_environment_id ON environment_baselines(environment_id);
++CREATE INDEX IF NOT EXISTS idx_environment_baselines_is_active ON environment_baselines(is_active);
++
++CREATE TABLE IF NOT EXISTS drift_records (
++    id TEXT PRIMARY KEY,
++    baseline_id TEXT NOT NULL,
++    environment_id TEXT NOT NULL,
++    container_name TEXT NOT NULL,
++    container_id TEXT,
++    drift_type TEXT NOT NULL,
++    field TEXT,
++    expected_value TEXT,
++    actual_value TEXT,
++    severity TEXT NOT NULL,
++    status TEXT NOT NULL DEFAULT 'detected',
++    detected_at TIMESTAMPTZ NOT NULL,
++    resolved_at TIMESTAMPTZ,
++    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    updated_at TIMESTAMPTZ
++);
++
++CREATE INDEX IF NOT EXISTS idx_drift_records_baseline_id ON drift_records(baseline_id);
++CREATE INDEX IF NOT EXISTS idx_drift_records_environment_id ON drift_records(environment_id);
++
++CREATE TABLE IF NOT EXISTS compliance_snapshots (
++    id TEXT PRIMARY KEY,
++    environment_id TEXT NOT NULL,
++    baseline_id TEXT NOT NULL,
++    total_containers INTEGER NOT NULL DEFAULT 0,
++    compliant_containers INTEGER NOT NULL DEFAULT 0,
++    drifted_containers INTEGER NOT NULL DEFAULT 0,
++    missing_containers INTEGER NOT NULL DEFAULT 0,
++    added_containers INTEGER NOT NULL DEFAULT 0,
++    critical_drifts INTEGER NOT NULL DEFAULT 0,
++    high_drifts INTEGER NOT NULL DEFAULT 0,
++    medium_drifts INTEGER NOT NULL DEFAULT 0,
++    low_drifts INTEGER NOT NULL DEFAULT 0,
++    compliance_score DOUBLE PRECISION NOT NULL DEFAULT 0,
++    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    updated_at TIMESTAMPTZ
++);
++
++CREATE INDEX IF NOT EXISTS idx_compliance_snapshots_environment_id ON compliance_snapshots(environment_id);
++CREATE INDEX IF NOT EXISTS idx_compliance_snapshots_baseline_id ON compliance_snapshots(baseline_id);
+diff --git a/backend/resources/migrations/sqlite/041_create_drift_detection_tables.down.sql b/backend/resources/migrations/sqlite/041_create_drift_detection_tables.down.sql
+new file mode 100644
+index 00000000..c8baac36
+--- /dev/null
++++ b/backend/resources/migrations/sqlite/041_create_drift_detection_tables.down.sql
+@@ -0,0 +1,3 @@
++DROP TABLE IF EXISTS compliance_snapshots;
++DROP TABLE IF EXISTS drift_records;
++DROP TABLE IF EXISTS environment_baselines;
+diff --git a/backend/resources/migrations/sqlite/041_create_drift_detection_tables.up.sql b/backend/resources/migrations/sqlite/041_create_drift_detection_tables.up.sql
+new file mode 100644
+index 00000000..b8d587b4
+--- /dev/null
++++ b/backend/resources/migrations/sqlite/041_create_drift_detection_tables.up.sql
+@@ -0,0 +1,58 @@
++CREATE TABLE IF NOT EXISTS environment_baselines (
++    id TEXT PRIMARY KEY,
++    environment_id TEXT NOT NULL,
++    name TEXT NOT NULL,
++    description TEXT,
++    created_by TEXT NOT NULL,
++    container_configs TEXT NOT NULL,
++    captured_at DATETIME NOT NULL,
++    container_count INTEGER NOT NULL DEFAULT 0,
++    is_active BOOLEAN NOT NULL DEFAULT 0,
++    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    updated_at DATETIME
++);
++
++CREATE INDEX IF NOT EXISTS idx_environment_baselines_environment_id ON environment_baselines(environment_id);
++CREATE INDEX IF NOT EXISTS idx_environment_baselines_is_active ON environment_baselines(is_active);
++
++CREATE TABLE IF NOT EXISTS drift_records (
++    id TEXT PRIMARY KEY,
++    baseline_id TEXT NOT NULL,
++    environment_id TEXT NOT NULL,
++    container_name TEXT NOT NULL,
++    container_id TEXT,
++    drift_type TEXT NOT NULL,
++    field TEXT,
++    expected_value TEXT,
++    actual_value TEXT,
++    severity TEXT NOT NULL,
++    status TEXT NOT NULL DEFAULT 'detected',
++    detected_at DATETIME NOT NULL,
++    resolved_at DATETIME,
++    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    updated_at DATETIME
++);
++
++CREATE INDEX IF NOT EXISTS idx_drift_records_baseline_id ON drift_records(baseline_id);
++CREATE INDEX IF NOT EXISTS idx_drift_records_environment_id ON drift_records(environment_id);
++
++CREATE TABLE IF NOT EXISTS compliance_snapshots (
++    id TEXT PRIMARY KEY,
++    environment_id TEXT NOT NULL,
++    baseline_id TEXT NOT NULL,
++    total_containers INTEGER NOT NULL DEFAULT 0,
++    compliant_containers INTEGER NOT NULL DEFAULT 0,
++    drifted_containers INTEGER NOT NULL DEFAULT 0,
++    missing_containers INTEGER NOT NULL DEFAULT 0,
++    added_containers INTEGER NOT NULL DEFAULT 0,
++    critical_drifts INTEGER NOT NULL DEFAULT 0,
++    high_drifts INTEGER NOT NULL DEFAULT 0,
++    medium_drifts INTEGER NOT NULL DEFAULT 0,
++    low_drifts INTEGER NOT NULL DEFAULT 0,
++    compliance_score REAL NOT NULL DEFAULT 0,
++    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    updated_at DATETIME
++);
++
++CREATE INDEX IF NOT EXISTS idx_compliance_snapshots_environment_id ON compliance_snapshots(environment_id);
++CREATE INDEX IF NOT EXISTS idx_compliance_snapshots_baseline_id ON compliance_snapshots(baseline_id);

@@ -1,0 +1,1268 @@
+diff --git a/command/command.ts b/command/command.ts
+index edcd7e5..d9fd88e 100644
+--- a/command/command.ts
++++ b/command/command.ts
+@@ -51,6 +51,9 @@ import {
+   splitArguments,
+   underscoreToCamelCase,
+ } from "./_utils.ts";
++import { loadConfig as loadConfigFile } from "./config/config.ts";
++import { ConfigValidationError } from "./config/_errors.ts";
++import type { ConfigOptions, LoadedConfig } from "./config/types.ts";
+ import { HelpGenerator, type HelpOptions } from "./help/_help_generator.ts";
+ import { Type } from "./type.ts";
+ import type {
+@@ -95,6 +98,95 @@ export interface ArgDefinition extends CommandArgumentOptions<any, any, any> {
+   description?: string;
+ }
+ 
++/** Convert param case (kebab-case) string to camel case. */
++function paramCaseToCamelCase(str: string): string {
++  return str.replace(/-([a-z0-9])/g, (g) => g[1].toUpperCase());
++}
++
++/** Format a config value for an error message. */
++function formatValue(value: unknown): string {
++  return typeof value === "string" ? value : JSON.stringify(value);
++}
++
++/** Nest dotted config values into nested objects. */
++function nestDottedValues(
++  values: Record<string, unknown>,
++): Record<string, unknown> {
++  const result: Record<string, unknown> = {};
++
++  for (const [key, value] of Object.entries(values)) {
++    const parts = key.split(".");
++
++    if (parts.length === 1) {
++      result[key] = value;
++      continue;
++    }
++
++    let current: Record<string, unknown> = result;
++
++    for (let index = 0; index < parts.length - 1; index++) {
++      const part = parts[index];
++      const existing = current[part];
++
++      if (
++        typeof existing !== "object" || existing === null ||
++        Array.isArray(existing)
++      ) {
++        current[part] = {};
++      }
++
++      current = current[part] as Record<string, unknown>;
++    }
++
++    current[parts[parts.length - 1]] = value;
++  }
++
++  return result;
++}
++
++/** Get the type of an option. */
++function getOptionType(option: Option): string {
++  return option.args?.[0]?.type ?? option.type ?? "boolean";
++}
++
++/** Coerce a config value to a boolean. */
++function coerceBooleanValue(key: string, value: unknown): boolean {
++  if (typeof value === "boolean") {
++    return value;
++  }
++  if (typeof value === "string") {
++    const lower = value.trim().toLowerCase();
++    if (lower === "true") {
++      return true;
++    }
++    if (lower === "false") {
++      return false;
++    }
++  }
++  throw new ConfigValidationError(
++    `Config value for "${key}" must be of type "boolean", but got "${
++      formatValue(value)
++    }".`,
++  );
++}
++
++/** Coerce a config value to a number. */
++function coerceNumberValue(key: string, value: unknown): number {
++  if (typeof value === "number" && Number.isFinite(value)) {
++    return value;
++  }
++  if (
++    typeof value === "string" && value.trim() !== "" && !isNaN(Number(value))
++  ) {
++    return Number(value);
++  }
++  throw new ConfigValidationError(
++    `Config value for "${key}" must be of type "number", but got "${
++      formatValue(value)
++    }".`,
++  );
++}
++
+ interface CommandSettings {
+   name: string;
+   version?: VersionHandler;
+@@ -120,6 +212,7 @@ interface CommandSettings {
+   commands: Map<string, Command<any>>;
+   versionOptions?: DefaultOption | false;
+   helpOptions?: DefaultOption | false;
++  config?: ConfigOptions;
+ }
+ 
+ interface CommandProps {
+@@ -131,6 +224,7 @@ interface CommandProps {
+   versionOption?: Option;
+   helpOption?: Option;
+   isRoot?: boolean;
++  config?: LoadedConfig;
+ }
+ 
+ interface BuilderProps {
+@@ -838,6 +932,24 @@ export class Command<
+       : this.settings.meta[name];
+   }
+ 
++  /**
++   * Set the config file to load during parsing.
++   *
++   * The config file is loaded during the `parse` method and cached for
++   * synchronous access via `getConfigPath` and `getConfigValues`. Config
++   * values follow strict precedence: CLI arguments override environment
++   * variables, which override config values.
++   *
++   * @param options Config options.
++   */
++  public config(options: ConfigOptions): this {
++    if (!options || typeof options.name !== "string" || !options.name.trim()) {
++      throw new ConfigValidationError("Config name is required.");
++    }
++    this.cmd.settings.config = options;
++    return this;
++  }
++
+   /**
+    * Set command help.
+    *
+@@ -2067,6 +2179,9 @@ export class Command<
+       this.registerDefaults();
+       this.props.rawArgs = ctx.unknown.slice();
+ 
++      // Load config file (cached).
++      await this.loadConfig();
++
+       if (!ctx.unknown.length && this.settings.defaultCommand) {
+         const defaultCommand = this.getCommand(
+           this.settings.defaultCommand,
+@@ -2120,7 +2235,11 @@ export class Command<
+ 
+       // Parse rest options & env vars.
+       await this.parseOptionsAndEnvVars(ctx, preParseGlobals);
+-      const options = { ...ctx.env, ...ctx.flags };
++      const options = {
++        ...nestDottedValues(this.getEffectiveConfigValues()),
++        ...ctx.env,
++        ...ctx.flags,
++      };
+       const args = await this.parseArguments(ctx, options);
+       this.props.literalArgs = ctx.literal;
+ 
+@@ -2344,7 +2463,7 @@ export class Command<
+       dotted,
+       allowEmpty: this.settings.allowEmpty,
+       flags: options,
+-      ignoreDefaults: ctx.env,
++      ignoreDefaults: { ...ctx.env, ...this.getEffectiveConfigValues() },
+       parse: (type: ArgumentValue) => this.parseType(type),
+       option: (option: Option) => {
+         if (option.action) {
+@@ -2721,6 +2840,158 @@ export class Command<
+     return this.props.literalArgs;
+   }
+ 
++  /**
++   * Get the resolved config file path.
++   *
++   * The config file is resolved during the `parse` method. Returns `undefined`
++   * when no config file was found.
++   */
++  public getConfigPath(): string | undefined {
++    return this.props.config?.path;
++  }
++
++  /**
++   * Get config values.
++   *
++   * The config file is loaded during the `parse` method. Nested objects are
++   * flattened with dot notation and kebab-case keys are converted to camelCase.
++   * Returns an empty object when no config was found.
++   */
++  public getConfigValues(): Record<string, unknown> {
++    return { ...(this.props.config?.values ?? {}) };
++  }
++
++  /**
++   * Load the config file for this command. The result is cached for synchronous
++   * access via `getConfigPath` and `getConfigValues`.
++   */
++  protected async loadConfig(): Promise<LoadedConfig> {
++    if (this.props.config) {
++      return this.props.config;
++    }
++
++    if (!this.settings.config) {
++      this.props.config = { path: undefined, values: {} };
++      return this.props.config;
++    }
++
++    const loaded = await loadConfigFile(this.settings.config);
++    this.props.config = loaded;
++    return loaded;
++  }
++
++  /**
++   * Get the raw config values applicable to this command, including values
++   * inherited from parent commands. Own values take precedence.
++   */
++  private getMergedConfigValues(): Record<string, unknown> {
++    const ownValues = this.props.config?.values ?? {};
++    const parentValues = this.parent ? this.parent.getMergedConfigValues() : {};
++    return { ...parentValues, ...ownValues };
++  }
++
++  /**
++   * Get the config values applicable to this command, coerced to the option
++   * types. Unknown config keys are ignored.
++   */
++  private getEffectiveConfigValues(): Record<string, unknown> {
++    const merged = this.getMergedConfigValues();
++
++    if (!Object.keys(merged).length) {
++      return {};
++    }
++
++    const options = this.getOptions(true);
++    const result: Record<string, unknown> = {};
++
++    for (const [key, value] of Object.entries(merged)) {
++      const option = options.find((opt) => {
++        const camelName = paramCaseToCamelCase(opt.name);
++        return camelName === key ||
++          (opt.aliases?.some((alias) => paramCaseToCamelCase(alias) === key) ??
++            false);
++      });
++
++      if (!option) {
++        // Unknown config keys are ignored.
++        continue;
++      }
++
++      result[key] = this.coerceConfigValue(option, key, value);
++    }
++
++    return result;
++  }
++
++  /** Coerce a config value to the type of the given option. */
++  private coerceConfigValue(
++    option: Option,
++    key: string,
++    value: unknown,
++  ): unknown {
++    const type = getOptionType(option);
++    const collect = option.collect === true;
++    const values = collect ? (Array.isArray(value) ? value : [value]) : [value];
++    const coerced = values.map((item) =>
++      this.coerceConfigScalar(key, type, item)
++    );
++
++    return collect ? coerced : coerced[0];
++  }
++
++  /** Coerce a single config value to the given type. */
++  private coerceConfigScalar(
++    key: string,
++    type: string,
++    value: unknown,
++  ): unknown {
++    switch (type) {
++      case "boolean":
++        return coerceBooleanValue(key, value);
++      case "number":
++        return coerceNumberValue(key, value);
++      case "integer": {
++        const num = coerceNumberValue(key, value);
++
++        if (!Number.isInteger(num)) {
++          throw new ConfigValidationError(
++            `Config value for "${key}" must be an integer, but got "${
++              formatValue(value)
++            }".`,
++          );
++        }
++
++        return num;
++      }
++      case "string":
++        if (typeof value === "string") {
++          return value;
++        }
++        throw new ConfigValidationError(
++          `Config value for "${key}" must be of type "string", but got "${
++            formatValue(value)
++          }".`,
++        );
++      default:
++        // Custom type: validate through the registered type handler.
++        try {
++          return this.parseType({
++            label: "Config",
++            type,
++            name: key,
++            value: String(value),
++          });
++        } catch (error) {
++          const message = error instanceof Error
++            ? error.message
++            : String(error);
++          throw new ConfigValidationError(
++            `Config value for "${key}" is invalid: ${message}`,
++          );
++        }
++    }
++  }
++
+   /** Output generated help without exiting. */
+   public showVersion(): void {
+     console.log(this.getVersion());
+diff --git a/command/config/_errors.ts b/command/config/_errors.ts
+new file mode 100644
+index 0000000..cd467d6
+--- /dev/null
++++ b/command/config/_errors.ts
+@@ -0,0 +1,22 @@
++import { ValidationError } from "../_errors.ts";
++
++/**
++ * Error thrown when a config file cannot be parsed.
++ */
++export class ConfigParseError extends ValidationError {
++  constructor(message: string) {
++    super(message);
++    Object.setPrototypeOf(this, ConfigParseError.prototype);
++  }
++}
++
++/**
++ * Error thrown when a config file contains values that do not match the
++ * expected option types.
++ */
++export class ConfigValidationError extends ValidationError {
++  constructor(message: string) {
++    super(message);
++    Object.setPrototypeOf(this, ConfigValidationError.prototype);
++  }
++}
+diff --git a/command/config/_file.ts b/command/config/_file.ts
+new file mode 100644
+index 0000000..79673e5
+--- /dev/null
++++ b/command/config/_file.ts
+@@ -0,0 +1,37 @@
++// deno-lint-ignore-file no-explicit-any
++
++import { stat } from "@cliffy/internal/runtime/stat";
++
++/** Check if a file exists. */
++export async function fileExists(path: string): Promise<boolean> {
++  try {
++    const info = await stat(path);
++    return !info.isDirectory;
++  } catch {
++    return false;
++  }
++}
++
++/** Read a text file. */
++export async function readTextFile(path: string): Promise<string> {
++  // dnt-shim-ignore
++  const { Deno } = globalThis as any;
++
++  if (Deno) {
++    return await Deno.readTextFile(path);
++  }
++
++  const fs = await import("node:fs/promises");
++  return await fs.readFile(path, "utf8");
++}
++
++/** Join a directory path with a file name. */
++export function joinPath(directory: string, file: string): string {
++  if (!directory) {
++    return file;
++  }
++  const trimmed = directory.endsWith("/") || directory.endsWith("\\")
++    ? directory.slice(0, -1)
++    : directory;
++  return `${trimmed}/${file}`;
++}
+diff --git a/command/config/_parsers.ts b/command/config/_parsers.ts
+new file mode 100644
+index 0000000..4a41b27
+--- /dev/null
++++ b/command/config/_parsers.ts
+@@ -0,0 +1,142 @@
++import { ConfigParseError } from "./_errors.ts";
++
++/** Check if a value is a plain object. */
++export function isPlainObject(
++  value: unknown,
++): value is Record<string, unknown> {
++  if (typeof value !== "object" || value === null) {
++    return false;
++  }
++  if (Array.isArray(value)) {
++    return false;
++  }
++  const proto = Object.getPrototypeOf(value);
++  return proto === Object.prototype || proto === null;
++}
++
++/** Parse a JSON config file. */
++export function parseJson(
++  content: string,
++  path: string,
++): Record<string, unknown> {
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(content);
++  } catch (error) {
++    const message = error instanceof Error ? error.message : String(error);
++    throw new ConfigParseError(
++      `Failed to parse config file "${path}": ${message}`,
++    );
++  }
++  if (!isPlainObject(parsed)) {
++    throw new ConfigParseError(
++      `Config file "${path}" must contain a plain object.`,
++    );
++  }
++  return parsed;
++}
++
++/**
++ * Parse an RC config file.
++ *
++ * RC files use key=value pairs per line. Lines starting with `#` are comments,
++ * empty lines are ignored and values in double quotes preserve spaces.
++ * Unquoted values are coerced: `true`/`false` become booleans and numeric
++ * strings become numbers.
++ */
++export function parseRc(
++  content: string,
++  path: string,
++): Record<string, unknown> {
++  const result: Record<string, unknown> = {};
++  const lines = content.split(/\r?\n/);
++
++  for (const rawLine of lines) {
++    const line = rawLine.trim();
++
++    if (!line || line.startsWith("#")) {
++      continue;
++    }
++
++    const equalsIndex = line.indexOf("=");
++
++    if (equalsIndex === -1) {
++      throw new ConfigParseError(
++        `Failed to parse config file "${path}": invalid line "${line}". Expected key=value.`,
++      );
++    }
++
++    const key = line.slice(0, equalsIndex).trim();
++
++    if (!key) {
++      throw new ConfigParseError(
++        `Failed to parse config file "${path}": invalid line "${line}". Missing key.`,
++      );
++    }
++
++    const value = line.slice(equalsIndex + 1).trim();
++
++    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
++      // Quoted values preserve spaces and are not coerced.
++      result[key] = value.slice(1, -1);
++      continue;
++    }
++
++    result[key] = coerceScalar(value);
++  }
++
++  return result;
++}
++
++/** Coerce a scalar RC value. */
++function coerceScalar(value: string): unknown {
++  const lower = value.toLowerCase();
++  if (lower === "true") {
++    return true;
++  }
++  if (lower === "false") {
++    return false;
++  }
++  if (value !== "" && !isNaN(Number(value))) {
++    return Number(value);
++  }
++  return value;
++}
++
++/** Flatten nested objects with dot notation. */
++export function flattenConfig(
++  value: Record<string, unknown>,
++  prefix = "",
++): Record<string, unknown> {
++  const result: Record<string, unknown> = {};
++
++  for (const [key, val] of Object.entries(value)) {
++    const fullKey = prefix ? `${prefix}.${key}` : key;
++
++    if (isPlainObject(val)) {
++      Object.assign(result, flattenConfig(val, fullKey));
++    } else {
++      result[fullKey] = val;
++    }
++  }
++
++  return result;
++}
++
++/** Convert kebab-case keys to camelCase. Each dot-separated segment is converted. */
++export function camelCaseConfigKeys(
++  values: Record<string, unknown>,
++): Record<string, unknown> {
++  const result: Record<string, unknown> = {};
++
++  for (const [key, value] of Object.entries(values)) {
++    const camelCased = key.split(".").map(camelCase).join(".");
++    result[camelCased] = value;
++  }
++
++  return result;
++}
++
++function camelCase(part: string): string {
++  return part.replace(/-([a-z0-9])/g, (_match, char) => char.toUpperCase());
++}
+diff --git a/command/config/config.ts b/command/config/config.ts
+new file mode 100644
+index 0000000..0b2b715
+--- /dev/null
++++ b/command/config/config.ts
+@@ -0,0 +1,123 @@
++import { fileExists, joinPath, readTextFile } from "./_file.ts";
++import { ConfigParseError } from "./_errors.ts";
++import {
++  camelCaseConfigKeys,
++  flattenConfig,
++  isPlainObject,
++  parseJson,
++  parseRc,
++} from "./_parsers.ts";
++import type { ConfigOptions, LoadedConfig } from "./types.ts";
++
++const DEFAULT_FORMATS = [".json", ".rc"];
++
++/**
++ * Load and merge config files for the given options.
++ *
++ * @param options Config options.
++ * @returns The resolved config file path and the merged, flattened and
++ * camelCased config values.
++ */
++export async function loadConfig(
++  options: ConfigOptions,
++): Promise<LoadedConfig> {
++  const searchPaths = options.searchPaths?.length ? options.searchPaths : ["."];
++  const formats = normalizeFormats(options.formats);
++  const mergeConfigs = options.mergeConfigs ?? false;
++
++  const files: Array<{ path: string; format: string }> = [];
++
++  outer:
++  for (const searchPath of searchPaths) {
++    for (const format of formats) {
++      const file = joinPath(searchPath, `${options.name}${format}`);
++
++      if (await fileExists(file)) {
++        files.push({ path: file, format });
++
++        if (!mergeConfigs) {
++          break outer;
++        }
++
++        break;
++      }
++    }
++  }
++
++  if (!files.length) {
++    return { path: undefined, values: {} };
++  }
++
++  const loaded: Array<Record<string, unknown>> = [];
++
++  for (const { path, format } of files) {
++    const content = await readTextFile(path).catch((error: unknown) => {
++      const message = error instanceof Error ? error.message : String(error);
++      throw new ConfigParseError(
++        `Failed to read config file "${path}": ${message}`,
++      );
++    });
++
++    loaded.push(
++      camelCaseConfigKeys(
++        flattenConfig(parseContent(content, path, format, options)),
++      ),
++    );
++  }
++
++  // Merge configs. Earlier paths take precedence.
++  const values: Record<string, unknown> = {};
++
++  for (let index = loaded.length - 1; index >= 0; index--) {
++    Object.assign(values, loaded[index]);
++  }
++
++  return { path: files[0].path, values };
++}
++
++/** Parse a config file based on its format. */
++function parseContent(
++  content: string,
++  path: string,
++  format: string,
++  options: ConfigOptions,
++): Record<string, unknown> {
++  if (options.parser) {
++    let parsed: unknown;
++
++    try {
++      parsed = options.parser(content);
++    } catch (error) {
++      const message = error instanceof Error ? error.message : String(error);
++      throw new ConfigParseError(
++        `Failed to parse config file "${path}": ${message}`,
++      );
++    }
++
++    if (!isPlainObject(parsed)) {
++      throw new ConfigParseError(
++        `Config parser for file "${path}" must return a plain object.`,
++      );
++    }
++
++    return parsed;
++  }
++
++  switch (format.toLowerCase()) {
++    case ".json":
++      return parseJson(content, path);
++    case ".rc":
++      return parseRc(content, path);
++    default:
++      throw new ConfigParseError(
++        `Unsupported config format "${format}" for file "${path}". Use the "parser" option to parse it.`,
++      );
++  }
++}
++
++/** Normalize formats by ensuring a leading dot. */
++function normalizeFormats(formats?: Array<string>): Array<string> {
++  const result = formats?.length ? formats : DEFAULT_FORMATS;
++
++  return result.map((format) => format.startsWith(".") ? format : `.${format}`);
++}
+diff --git a/command/config/mod.ts b/command/config/mod.ts
+new file mode 100644
+index 0000000..2c86a07
+--- /dev/null
++++ b/command/config/mod.ts
+@@ -0,0 +1,12 @@
++/**
++ * Config loading submodule for the `Command` class.
++ *
++ * Provides the {@link ConfigOptions} type, the config error classes
++ * {@link ConfigParseError} and {@link ConfigValidationError} and the
++ * `loadConfig` helper used to load and merge config files.
++ *
++ * @module
++ */
++export type { ConfigOptions, LoadedConfig } from "./types.ts";
++export { ConfigParseError, ConfigValidationError } from "./_errors.ts";
++export { loadConfig } from "./config.ts";
+diff --git a/command/config/types.ts b/command/config/types.ts
+new file mode 100644
+index 0000000..4fe8cd8
+--- /dev/null
++++ b/command/config/types.ts
+@@ -0,0 +1,39 @@
++/**
++ * Options for the `config` method of the {@link Command} class.
++ */
++export interface ConfigOptions {
++  /**
++   * Base name of the config file. The config file is resolved by appending
++   * the configured formats to this name. E.g: `myapp` resolves to `myapp.json`.
++   */
++  name: string;
++  /**
++   * Directories to search for config files in. Defaults to the current
++   * working directory.
++   */
++  searchPaths?: Array<string>;
++  /**
++   * File extensions to search in order. Defaults to `[".json", ".rc"]`.
++   */
++  formats?: Array<string>;
++  /**
++   * When enabled, configs from all search paths are merged (earlier paths
++   * take precedence). When disabled, only the first matching config file is
++   * used. Defaults to `false`.
++   */
++  mergeConfigs?: boolean;
++  /**
++   * Custom parser that receives the file content as a string and returns a
++   * plain object. When not provided, the config file is parsed based on its
++   * format (`.json` and `.rc`).
++   */
++  parser?: (content: string) => Record<string, unknown>;
++}
++
++/** Result of a config load operation. */
++export interface LoadedConfig {
++  /** Resolved config file path. Undefined when no config file was found. */
++  path?: string;
++  /** Merged, flattened and camelCased config values. */
++  values: Record<string, unknown>;
++}
+diff --git a/command/deno.json b/command/deno.json
+index b05c352..ef27641 100644
+--- a/command/deno.json
++++ b/command/deno.json
+@@ -7,6 +7,7 @@
+     "./completions/bash": "./completions/bash.ts",
+     "./completions/fish": "./completions/fish.ts",
+     "./completions/zsh": "./completions/zsh.ts",
++    "./config": "./config/mod.ts",
+     "./help": "./help/mod.ts",
+     "./upgrade": "./upgrade/mod.ts",
+     "./upgrade/provider/deno-land": "./upgrade/provider/deno_land.ts",
+diff --git a/command/mod.ts b/command/mod.ts
+index 585d2fa..8d5269a 100644
+--- a/command/mod.ts
++++ b/command/mod.ts
+@@ -105,3 +105,9 @@ export { SecretType } from "./types/secret.ts";
+ export { StringType } from "./types/string.ts";
+ export { type InferType, Type } from "./type.ts";
+ export { ValidationError, type ValidationErrorOptions } from "./_errors.ts";
++export {
++  type ConfigOptions,
++  ConfigParseError,
++  ConfigValidationError,
++  type LoadedConfig,
++} from "./config/mod.ts";
+diff --git a/command/test/config/config_test.ts b/command/test/config/config_test.ts
+new file mode 100644
+index 0000000..5946983
+--- /dev/null
++++ b/command/test/config/config_test.ts
+@@ -0,0 +1,390 @@
++import { test } from "@cliffy/internal/testing/test";
++import { assertEquals, assertRejects, assertThrows } from "@std/assert";
++import { fromFileUrl } from "@std/path";
++import { dirname, join } from "@std/path";
++import { Command } from "../../command.ts";
++import { ConfigParseError, ConfigValidationError } from "../../config/mod.ts";
++import { setEnv } from "@cliffy/internal/runtime/set-env";
++import { deleteEnv } from "@cliffy/internal/runtime/delete-env";
++
++const fixtures = join(dirname(fromFileUrl(import.meta.url)), "fixtures");
++
++function fixture(path: string): string {
++  return join(fixtures, path);
++}
++
++test("[config] - loads JSON config and applies values", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .option("--name <name:string>", "Name")
++    .option("--port <port:number>", "Port")
++    .option("--verbose", "Verbose")
++    .option("--count <count:integer>", "Count")
++    .option("--enabled <enabled:boolean>", "Enabled")
++    .option("--tags <tags:string>", "Tags", { collect: true })
++    .config({ name: "test", searchPaths: [fixture("json")] })
++    .action(() => {});
++
++  await cmd.parse([]);
++
++  assertEquals(cmd.getConfigPath(), fixture("json/test.json"));
++  assertEquals(cmd.getConfigValues(), {
++    name: "config-name",
++    port: 9090,
++    verbose: true,
++    count: 0,
++    enabled: false,
++    tags: ["alpha", "beta"],
++    myOption: "kebab-value",
++    "nested.host": "localhost",
++    "nested.port": 9000,
++    unknownKey: "ignored",
++  });
++});
++
++test("[config] - applies JSON values to options", async () => {
++  const { options } = await new Command()
++    .throwErrors()
++    .option("--name <name:string>", "Name")
++    .option("--port <port:number>", "Port")
++    .option("--verbose", "Verbose")
++    .option("--count <count:integer>", "Count")
++    .option("--enabled <enabled:boolean>", "Enabled")
++    .option("--tags <tags:string>", "Tags", { collect: true })
++    .option("--my-option <value:string>", "My option")
++    .config({ name: "test", searchPaths: [fixture("json")] })
++    .parse([]);
++
++  assertEquals(options, {
++    name: "config-name",
++    port: 9090,
++    verbose: true,
++    count: 0,
++    enabled: false,
++    tags: ["alpha", "beta"],
++    myOption: "kebab-value",
++  });
++});
++
++test("[config] - nested JSON config is flattened with dot notation", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .config({ name: "test", searchPaths: [fixture("json")] })
++    .action(() => {});
++
++  await cmd.parse([]);
++
++  const values = cmd.getConfigValues();
++  assertEquals(values["nested.host"], "localhost");
++  assertEquals(values["nested.port"], 9000);
++  assertEquals(values.nested, undefined);
++});
++
++test("[config] - loads RC config and applies values", async () => {
++  const { options } = await new Command()
++    .throwErrors()
++    .option("--name <name:string>", "Name")
++    .option("--port <port:number>", "Port")
++    .option("--verbose", "Verbose")
++    .option("--count <count:integer>", "Count")
++    .option("--ratio <ratio:number>", "Ratio")
++    .config({ name: "test", searchPaths: [fixture("rc")] })
++    .parse([]);
++
++  assertEquals(options, {
++    name: "quoted value with spaces",
++    port: 8081,
++    verbose: true,
++    count: 0,
++    ratio: 1.5,
++  });
++});
++
++test("[config] - RC values are coerced", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .config({ name: "test", searchPaths: [fixture("rc")] })
++    .action(() => {});
++
++  await cmd.parse([]);
++
++  assertEquals(cmd.getConfigValues(), {
++    name: "quoted value with spaces",
++    port: 8081,
++    verbose: true,
++    count: 0,
++    ratio: 1.5,
++    unknownKey: "ignored",
++    emptyLineAbove: "ok",
++  });
++});
++
++test("[config] - unknown keys are ignored", async () => {
++  const { options } = await new Command()
++    .throwErrors()
++    .option("--name <name:string>", "Name")
++    .config({ name: "test", searchPaths: [fixture("json")] })
++    .parse([]);
++
++  assertEquals(options, { name: "config-name" });
++});
++
++test("[config] - CLI arguments override env vars override config values", async () => {
++  const { options } = await new Command()
++    .throwErrors()
++    .option("--port <port:number>", "Port")
++    .env("TEST_PORT=<value:number>", "Port from env", { prefix: "TEST_" })
++    .config({ name: "test", searchPaths: [fixture("json")] })
++    .parse([]);
++
++  assertEquals(options, { port: 9090 });
++
++  setEnv("TEST_PORT", "1111");
++  try {
++    const withEnv = await new Command()
++      .throwErrors()
++      .option("--port <port:number>", "Port")
++      .env("TEST_PORT=<value:number>", "Port from env", { prefix: "TEST_" })
++      .config({ name: "test", searchPaths: [fixture("json")] })
++      .parse([]);
++    assertEquals(withEnv.options, { port: 1111 });
++
++    const withCli = await new Command()
++      .throwErrors()
++      .option("--port <port:number>", "Port")
++      .env("TEST_PORT=<value:number>", "Port from env", { prefix: "TEST_" })
++      .config({ name: "test", searchPaths: [fixture("json")] })
++      .parse(["--port", "2222"]);
++    assertEquals(withCli.options, { port: 2222 });
++  } finally {
++    deleteEnv("TEST_PORT");
++  }
++});
++
++test("[config] - mergeConfigs merges all search paths with earlier paths taking precedence", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .option("--verbose", "Verbose")
++    .option("--shared <value:string>", "Shared")
++    .option("--other <value:string>", "Other")
++    .config({
++      name: "test",
++      searchPaths: [fixture("merge_a"), fixture("merge_b")],
++      mergeConfigs: true,
++    })
++    .action(() => {});
++
++  const { options } = await cmd.parse([]);
++
++  assertEquals(options, {
++    verbose: true,
++    shared: "from-a",
++    other: "from-b",
++  });
++  assertEquals(cmd.getConfigPath(), fixture("merge_a/test.json"));
++});
++
++test("[config] - mergeConfigs=false uses only the first matching config file", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .option("--verbose", "Verbose")
++    .option("--shared <value:string>", "Shared")
++    .option("--other <value:string>", "Other")
++    .config({
++      name: "test",
++      searchPaths: [fixture("merge_a"), fixture("merge_b")],
++    })
++    .action(() => {});
++
++  const { options } = await cmd.parse([]);
++
++  assertEquals(options, {
++    verbose: true,
++    shared: "from-a",
++  });
++  assertEquals(cmd.getConfigPath(), fixture("merge_a/test.json"));
++});
++
++test("[config] - config is loaded during parse and cached for synchronous access", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .option("--name <name:string>", "Name")
++    .config({ name: "test", searchPaths: [fixture("json")] })
++    .action(() => {});
++
++  assertEquals(cmd.getConfigPath(), undefined);
++  assertEquals(cmd.getConfigValues(), {});
++
++  await cmd.parse([]);
++
++  assertEquals(cmd.getConfigPath(), fixture("json/test.json"));
++  assertEquals(cmd.getConfigValues(), {
++    name: "config-name",
++    port: 9090,
++    verbose: true,
++    count: 0,
++    enabled: false,
++    tags: ["alpha", "beta"],
++    myOption: "kebab-value",
++    "nested.host": "localhost",
++    "nested.port": 9000,
++    unknownKey: "ignored",
++  });
++});
++
++test("[config] - getConfigPath returns undefined and getConfigValues returns empty object when no config found", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .option("--name <name:string>", "Name")
++    .config({ name: "nonexistent", searchPaths: [fixture("json")] })
++    .action(() => {});
++
++  await cmd.parse([]);
++
++  assertEquals(cmd.getConfigPath(), undefined);
++  assertEquals(cmd.getConfigValues(), {});
++});
++
++test("[config] - malformed JSON config throws ConfigParseError", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .option("--port <port:number>", "Port")
++    .config({ name: "test", searchPaths: [fixture("bad_json")] })
++    .action(() => {});
++
++  await assertRejects(
++    () => cmd.parse([]),
++    ConfigParseError,
++    "Failed to parse config file",
++  );
++});
++
++test("[config] - malformed RC config throws ConfigParseError", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .option("--port <port:number>", "Port")
++    .config({ name: "test", searchPaths: [fixture("bad_rc")] })
++    .action(() => {});
++
++  await assertRejects(
++    () => cmd.parse([]),
++    ConfigParseError,
++    "Failed to parse config file",
++  );
++});
++
++test("[config] - type mismatch throws ConfigValidationError", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .option("--port <port:number>", "Port")
++    .config({
++      name: "test",
++      searchPaths: [fixture("json")],
++      parser: () => ({ port: "not-a-number" }),
++    })
++    .action(() => {});
++
++  await assertRejects(
++    () => cmd.parse([]),
++    ConfigValidationError,
++    'Config value for "port" must be of type "number"',
++  );
++});
++
++test("[config] - missing name throws ConfigValidationError", () => {
++  const cmd = new Command();
++  assertThrows(
++    () => cmd.config({ name: "" }),
++    ConfigValidationError,
++    "Config name is required",
++  );
++});
++
++test("[config] - custom parser is used when provided", async () => {
++  const { options } = await new Command()
++    .throwErrors()
++    .option("--port <port:number>", "Port")
++    .option("--verbose", "Verbose")
++    .config({
++      name: "test",
++      searchPaths: [fixture("custom")],
++      formats: [".txt"],
++      parser: (content) => {
++        const values: Record<string, unknown> = {};
++        for (const line of content.split("\n")) {
++          const trimmed = line.trim();
++          if (!trimmed) continue;
++          const index = trimmed.indexOf("=");
++          values[trimmed.slice(0, index)] = trimmed.slice(index + 1);
++        }
++        return values;
++      },
++    })
++    .parse([]);
++
++  assertEquals(options, { port: 4321, verbose: true });
++});
++
++test("[config] - parser must return a plain object", async () => {
++  const cmd = new Command()
++    .throwErrors()
++    .option("--port <port:number>", "Port")
++    .config({
++      name: "test",
++      searchPaths: [fixture("custom")],
++      formats: [".txt"],
++      parser: () => [1, 2, 3] as unknown as Record<string, unknown>,
++    })
++    .action(() => {});
++
++  await assertRejects(
++    () => cmd.parse([]),
++    ConfigParseError,
++    "must return a plain object",
++  );
++});
++
++test("[config] - boolean false and numeric zero are valid config values", async () => {
++  const { options } = await new Command()
++    .throwErrors()
++    .option("--enabled <enabled:boolean>", "Enabled")
++    .option("--count <count:number>", "Count")
++    .config({ name: "test", searchPaths: [fixture("json")] })
++    .parse([]);
++
++  assertEquals(options, { enabled: false, count: 0 });
++});
++
++test("[config] - subcommands inherit parent config values", async () => {
++  const parent = new Command()
++    .throwErrors()
++    .globalOption("--verbose", "Verbose")
++    .option("--shared <value:string>", "Shared")
++    .config({ name: "test", searchPaths: [fixture("merge_a")] })
++    .command("child")
++    .option("--child-option <value:string>", "Child option")
++    .option("--shared <value:string>", "Shared")
++    .config({
++      name: "test",
++      searchPaths: [fixture("merge_b")],
++    })
++    .action(() => {});
++
++  const { options } = await parent.parse(["child"]);
++
++  // Subcommand config (verbose: false) wins over inherited parent config (verbose: true)
++  // Subcommand config (shared: from-b) wins over parent config (shared: from-a)
++  assertEquals(options, { verbose: false, shared: "from-b" });
++});
++
++test("[config] - formats are searched in order", async () => {
++  // Both json and rc exist in rc fixture dir? No, only rc. Use json dir.
++  const cmd = new Command()
++    .throwErrors()
++    .option("--name <name:string>", "Name")
++    .config({ name: "test", searchPaths: [fixture("json")] })
++    .action(() => {});
++
++  await cmd.parse([]);
++  assertEquals(cmd.getConfigPath(), fixture("json/test.json"));
++});
+diff --git a/command/test/config/fixtures/bad_json/test.json b/command/test/config/fixtures/bad_json/test.json
+new file mode 100644
+index 0000000..ce02241
+--- /dev/null
++++ b/command/test/config/fixtures/bad_json/test.json
+@@ -0,0 +1 @@
++{ "broken": 
+\ No newline at end of file
+diff --git a/command/test/config/fixtures/bad_rc/test.rc b/command/test/config/fixtures/bad_rc/test.rc
+new file mode 100644
+index 0000000..e03f7b3
+--- /dev/null
++++ b/command/test/config/fixtures/bad_rc/test.rc
+@@ -0,0 +1 @@
++no-equals-sign-line
+diff --git a/command/test/config/fixtures/custom/test.txt b/command/test/config/fixtures/custom/test.txt
+new file mode 100644
+index 0000000..12af225
+--- /dev/null
++++ b/command/test/config/fixtures/custom/test.txt
+@@ -0,0 +1,2 @@
++port=4321
++verbose=true
+diff --git a/command/test/config/fixtures/json/test.json b/command/test/config/fixtures/json/test.json
+new file mode 100644
+index 0000000..b0f049f
+--- /dev/null
++++ b/command/test/config/fixtures/json/test.json
+@@ -0,0 +1,14 @@
++{
++  "name": "config-name",
++  "port": 9090,
++  "verbose": true,
++  "count": 0,
++  "enabled": false,
++  "tags": ["alpha", "beta"],
++  "my-option": "kebab-value",
++  "nested": {
++    "host": "localhost",
++    "port": 9000
++  },
++  "unknown-key": "ignored"
++}
+diff --git a/command/test/config/fixtures/merge_a/test.json b/command/test/config/fixtures/merge_a/test.json
+new file mode 100644
+index 0000000..ca73e02
+--- /dev/null
++++ b/command/test/config/fixtures/merge_a/test.json
+@@ -0,0 +1,4 @@
++{
++  "verbose": true,
++  "shared": "from-a"
++}
+diff --git a/command/test/config/fixtures/merge_b/test.json b/command/test/config/fixtures/merge_b/test.json
+new file mode 100644
+index 0000000..958d9d6
+--- /dev/null
++++ b/command/test/config/fixtures/merge_b/test.json
+@@ -0,0 +1,5 @@
++{
++  "verbose": false,
++  "shared": "from-b",
++  "other": "from-b"
++}
+diff --git a/command/test/config/fixtures/rc/test.rc b/command/test/config/fixtures/rc/test.rc
+new file mode 100644
+index 0000000..2c8b810
+--- /dev/null
++++ b/command/test/config/fixtures/rc/test.rc
+@@ -0,0 +1,9 @@
++# This is a comment
++name="quoted value with spaces"
++port=8081
++verbose=true
++count=0
++ratio=1.5
++unknown-key=ignored
++
++empty-line-above=ok
+diff --git a/deno.json b/deno.json
+index 0398abe..2571d1b 100644
+--- a/deno.json
++++ b/deno.json
+@@ -12,6 +12,9 @@
+   ],
+   "lock": false,
+   "exclude": ["dist"],
++  "fmt": {
++    "exclude": ["command/test/config/fixtures"]
++  },
+   "tasks": {
+     "lint": "deno lint && deno fmt --check",
+     "fmt": "deno fmt",

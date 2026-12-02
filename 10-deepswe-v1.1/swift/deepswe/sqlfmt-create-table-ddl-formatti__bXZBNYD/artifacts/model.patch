@@ -1,0 +1,654 @@
+diff --git a/src/sqlfmt/api.py b/src/sqlfmt/api.py
+index b009e30..86167cc 100755
+--- a/src/sqlfmt/api.py
++++ b/src/sqlfmt/api.py
+@@ -24,6 +24,7 @@ from tqdm import tqdm
+ 
+ from sqlfmt.analyzer import Analyzer
+ from sqlfmt.cache import Cache, check_cache, clear_cache, load_cache, write_cache
++from sqlfmt.ddl import format_ddl_table, parse_ddl_table
+ from sqlfmt.exception import SqlfmtEquivalenceError, SqlfmtError, SqlfmtUnicodeError
+ from sqlfmt.mode import Mode as Mode
+ from sqlfmt.query import Query
+@@ -34,6 +35,18 @@ T = TypeVar("T")
+ R = TypeVar("R")
+ 
+ 
++def _is_ddl_query(raw_query: Query) -> bool:
++    """Return True if the query is a CREATE TABLE that should be formatted
++    with the dedicated CREATE TABLE formatter (and not passed through)."""
++    for line in raw_query.lines:
++        if line.comments:
++            return False
++        for node in line.nodes:
++            if node.is_jinja:
++                return False
++    return parse_ddl_table(raw_query.lines) is not None
++
++
+ def format_string(source_string: str, mode: Mode) -> str:
+     """
+     Takes a raw query string and a mode as input, returns the formatted query
+@@ -44,6 +57,12 @@ def format_string(source_string: str, mode: Mode) -> str:
+     """
+     analyzer = mode.dialect.initialize_analyzer(line_length=mode.line_length)
+     raw_query = analyzer.parse_query(source_string=source_string)
++
++    if _is_ddl_query(raw_query):
++        result = format_ddl_table(raw_query.lines, mode.line_length)
++        if result is not None:
++            return result
++
+     formatter = QueryFormatter(mode)
+     formatted_query = formatter.format(raw_query)
+     result = str(formatted_query)
+diff --git a/src/sqlfmt/ddl.py b/src/sqlfmt/ddl.py
+new file mode 100644
+index 0000000..29d3664
+--- /dev/null
++++ b/src/sqlfmt/ddl.py
+@@ -0,0 +1,582 @@
++"""CREATE TABLE DDL support.
++
++This module parses and re-renders CREATE TABLE statements per the
++formatting requirements:
++
++* Opening ``(`` follows the table name on the same line; closing ``)``
++  on its own line at depth 0.
++* Each column on its own indented line; table-level constraints on their
++  own indented line. Items within the parentheses are comma-separated,
++  with no trailing comma on the final item.
++* Nested types are not split across lines. Bracket-operator rules apply
++  throughout: any name immediately followed by ``(`` has no space before
++  it, and a single space follows each comma inside such parentheses.
++* Inline column constraints stay on the same line as their column. CHECK
++  is always followed by a space before its ``(``.
++* Table-level constraints have their argument list on a single line,
++  with a space separating the keyword from its opening ``(``.
++* Post-body clauses (PARTITION BY, CLUSTER BY, OPTIONS(...)) are depth-0
++  keywords with their argument list on a single line.
++* All DDL keywords and type names are lowercased; the statement-terminating
++  semicolon is on its own line at depth 0.
++* CREATE TABLE IF NOT EXISTS is supported.
++"""
++
++import re
++from dataclasses import dataclass, field
++from typing import List, Optional
++
++from sqlfmt.line import Line
++
++# Keywords that terminate the type expression of a column definition.
++_INLINE_CONSTRAINT_WORDS = {"null", "default", "references", "constraint", "check"}
++
++# Keywords that mark a table-level constraint and that must be followed by
++# a space before an opening parenthesis.
++_CONSTRAINT_KEYWORDS = {
++    "primary",
++    "foreign",
++    "unique",
++    "check",
++    "constraint",
++    "key",
++    "by",
++}
++
++_POST_BODY_KEYWORDS = ("partition", "cluster", "options")
++
++
++@dataclass
++class DdlColumn:
++    """A column definition in a CREATE TABLE body."""
++
++    name: str
++    type_name: str
++    has_inline_constraint: bool = False
++
++    def __str__(self) -> str:
++        s = f"{self.name} {self.type_name}"
++        if self.has_inline_constraint:
++            s += " <+constraint>"
++        return s
++
++
++@dataclass
++class DdlTableConstraint:
++    """A table-level constraint in a CREATE TABLE body."""
++
++    keyword: str
++
++
++@dataclass
++class DdlTable:
++    """A parsed CREATE TABLE statement."""
++
++    table_name: str
++    columns: List[DdlColumn]
++    table_constraints: List[DdlTableConstraint] = field(default_factory=list)
++
++    @property
++    def column_count(self) -> int:
++        return len(self.columns)
++
++    @property
++    def constraint_count(self) -> int:
++        return len(self.table_constraints)
++
++    @property
++    def constrained_columns(self) -> List[str]:
++        return [c.name for c in self.columns if c.has_inline_constraint]
++
++    @property
++    def unconstrained_columns(self) -> List[str]:
++        return [c.name for c in self.columns if not c.has_inline_constraint]
++
++
++class _CommentFound(Exception):
++    pass
++
++
++def _tokenize(text: str):
++    """Tokenize a raw CREATE TABLE body. Returns (type, value, start, end) tuples.
++
++    Raises _CommentFound if a comment is encountered.
++    """
++    tokens = []
++    i = 0
++    n = len(text)
++    while i < n:
++        c = text[i]
++        if c.isspace():
++            i += 1
++            continue
++        if (
++            text.startswith("--", i)
++            or text.startswith("//", i)
++            or text.startswith("/*", i)
++        ):
++            raise _CommentFound("comment")
++        if c == "#":
++            raise _CommentFound("comment")
++        if c in "'\"`":
++            quote = c
++            j = i + 1
++            while j < n:
++                if text[j] == "\\":
++                    j += 2
++                    continue
++                if text[j] == quote:
++                    if text[j : j + 2] == quote * 2:
++                        j += 2
++                        continue
++                    break
++                j += 1
++            j = min(j + 1, n)
++            tokens.append(("string", text[i:j], i, j))
++            i = j
++            continue
++        if c.isdigit():
++            m = re.match(r"\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", text[i:])
++            tokens.append(("number", m.group(0), i, i + len(m.group(0))))
++            i += len(m.group(0))
++            continue
++        if c.isalpha() or c == "_":
++            m = re.match(r"[A-Za-z_][A-Za-z0-9_$]*", text[i:])
++            tokens.append(("word", m.group(0), i, i + len(m.group(0))))
++            i += len(m.group(0))
++            continue
++        tokens.append(("punct", c, i, i + 1))
++        i += 1
++    return tokens
++
++
++def _reconstruct_text(lines: List[Line]) -> str:
++    parts = []
++    for line in lines:
++        for node in line.nodes:
++            t = node.token
++            parts.append(t.prefix + t.token)
++    return "".join(parts)
++
++
++def _slice_lowercased(text: str, tokens) -> str:
++    """Reconstruct the raw slice for tokens, preserving inter-token spacing,
++    lowercasing word tokens (DDL keywords and type names)."""
++    if not tokens:
++        return ""
++    start = tokens[0][2]
++    end = tokens[-1][3]
++    out = []
++    cursor = start
++    for ttype, tvalue, s, e in tokens:
++        out.append(text[cursor:s])
++        out.append(tvalue.lower() if ttype == "word" else tvalue)
++        cursor = e
++    out.append(text[cursor:end])
++    return "".join(out).strip()
++
++
++def _render_tokens(tokens) -> str:
++    parts = []
++    prev = None
++    angle_depth = 0
++    for ttype, tvalue, s, e in tokens:
++        # a '<' immediately after a word is an opening type bracket; a '>'
++        # is a closing bracket while inside one
++        lt_bracket = (
++            ttype == "punct"
++            and tvalue == "<"
++            and prev is not None
++            and prev[0] == "word"
++        )
++        gt_bracket = ttype == "punct" and tvalue == ">" and angle_depth > 0
++        if prev is not None:
++            p_type, p_value = prev
++            space = True
++            if ttype == "punct":
++                if tvalue in (",", ")", "."):
++                    space = False
++                elif tvalue == "<":
++                    space = not lt_bracket
++                elif tvalue == ">":
++                    space = not gt_bracket
++                elif tvalue == "(":
++                    space = p_type == "word" and p_value.lower() in _CONSTRAINT_KEYWORDS
++            else:
++                # curr is word/string/number
++                if p_type == "punct":
++                    if p_value in ("(", "."):
++                        space = False
++                    elif p_value == "<" and angle_depth >= 1:
++                        space = False
++                    elif p_value == ">" and angle_depth >= 1:
++                        space = False
++                # else: default space
++            if space:
++                parts.append(" ")
++        parts.append(tvalue.lower() if ttype == "word" else tvalue)
++        if lt_bracket:
++            angle_depth += 1
++        elif gt_bracket:
++            angle_depth -= 1
++        prev = (ttype, tvalue)
++    return "".join(parts)
++
++
++def _render_sql(raw: str) -> str:
++    return _render_tokens(_tokenize(raw))
++
++
++def _split_constraint(raw: str, line_length: int) -> List[str]:
++    """Split a long table-level constraint across lines at the top-level
++    argument list. Falls back to a single line if it cannot be split."""
++    tokens = _tokenize(raw)
++    open_idx = None
++    paren_depth = 0
++    for idx, (t, v, s, e) in enumerate(tokens):
++        if t == "punct":
++            if v == "(":
++                if paren_depth == 0 and open_idx is None:
++                    open_idx = idx
++                paren_depth += 1
++            elif v == ")":
++                paren_depth -= 1
++    if open_idx is None:
++        return ["    " + _render_sql(raw)]
++    close_idx = None
++    d = 0
++    for idx in range(open_idx, len(tokens)):
++        t, v = tokens[idx][0], tokens[idx][1]
++        if t == "punct" and v == "(":
++            d += 1
++        elif t == "punct" and v == ")":
++            d -= 1
++            if d == 0:
++                close_idx = idx
++                break
++    if close_idx is None:
++        return ["    " + _render_sql(raw)]
++    head = tokens[:open_idx]
++    args_tokens = tokens[open_idx + 1 : close_idx]
++    suffix = tokens[close_idx + 1 :]
++
++    # split the argument list at top-level commas
++    args = []
++    cur = []
++    paren_depth = 0
++    angle_depth = 0
++    for k, t in enumerate(args_tokens):
++        if t[0] == "punct":
++            if t[1] == "(":
++                paren_depth += 1
++            elif t[1] == ")":
++                paren_depth -= 1
++            elif t[1] == "<":
++                prev = args_tokens[k - 1] if k > 0 else None
++                if prev and prev[0] == "word":
++                    angle_depth += 1
++            elif t[1] == ">" and angle_depth > 0:
++                angle_depth -= 1
++            elif t[1] == "," and paren_depth == 0 and angle_depth == 0:
++                args.append(cur)
++                cur = []
++                continue
++        cur.append(t)
++    if cur:
++        args.append(cur)
++
++    head_text = _render_tokens(head)
++    lines = ["    " + head_text + " ("]
++    arg_lines = ["        " + _render_tokens(arg) for arg in args]
++    for i in range(len(arg_lines) - 1):
++        arg_lines[i] += ","
++    lines.extend(arg_lines)
++    suffix_text = _render_tokens(suffix)
++    closing = "    )"
++    if suffix_text:
++        closing += " " + suffix_text
++    lines.append(closing)
++    return lines
++
++
++def _parse_source(text: str):
++    """Parse a raw CREATE TABLE query.
++
++    Returns a dict with the parsed structure, ``{'pass_through': True}`` for
++    CREATE TABLE AS SELECT / LIKE forms (which must pass through unchanged),
++    or None if the query is not a CREATE TABLE.
++    """
++    try:
++        tokens = _tokenize(text)
++    except _CommentFound:
++        return None
++    if not tokens:
++        return None
++
++    i = 0
++    n = len(tokens)
++
++    def word_is(offset: int, word: str) -> bool:
++        j = i + offset
++        if j >= n:
++            return False
++        t = tokens[j]
++        return t[0] == "word" and t[1].lower() == word
++
++    if not word_is(0, "create"):
++        return None
++    i += 1
++    if not word_is(0, "table"):
++        return None
++    i += 1
++    if_not_exists = False
++    if word_is(0, "if") and word_is(1, "not") and word_is(2, "exists"):
++        if_not_exists = True
++        i += 3
++
++    # table name (possibly schema-qualified, possibly quoted)
++    name_start = i
++    t = tokens[i] if i < n else None
++    if not (t and t[0] in ("word", "string")):
++        return None
++    i += 1
++    while (
++        i + 1 < n
++        and tokens[i][0] == "punct"
++        and tokens[i][1] == "."
++        and tokens[i + 1][0] in ("word", "string")
++    ):
++        i += 2
++    table_name = text[tokens[name_start][2] : tokens[i - 1][3]]
++
++    # expect '('; anything else (AS SELECT, LIKE, other forms) passes through
++    cur = tokens[i] if i < n else None
++    if not (cur and cur[0] == "punct" and cur[1] == "("):
++        return {"pass_through": True}
++    i += 1
++
++    # find the matching closing parenthesis
++    depth = 1
++    j = i
++    while j < n:
++        t = tokens[j]
++        if t[0] == "punct" and t[1] == "(":
++            depth += 1
++        elif t[0] == "punct" and t[1] == ")":
++            depth -= 1
++            if depth == 0:
++                break
++        j += 1
++    if depth != 0:
++        return None
++    body_tokens = tokens[i:j]
++    i = j + 1
++
++    # split the body into items at top-level commas
++    items = []
++    cur_item = []
++    paren_depth = 0
++    angle_depth = 0
++    for k, t in enumerate(body_tokens):
++        if t[0] == "punct":
++            if t[1] == "(":
++                paren_depth += 1
++            elif t[1] == ")":
++                paren_depth -= 1
++            elif t[1] == "<":
++                prev = body_tokens[k - 1] if k > 0 else None
++                if prev and prev[0] == "word":
++                    angle_depth += 1
++            elif t[1] == ">" and angle_depth > 0:
++                angle_depth -= 1
++            elif t[1] == "," and paren_depth == 0 and angle_depth == 0:
++                items.append(cur_item)
++                cur_item = []
++                continue
++        cur_item.append(t)
++    if cur_item:
++        items.append(cur_item)
++
++    parsed_items = []
++    for item in items:
++        raw = text[item[0][2] : item[-1][3]].strip()
++        if not raw:
++            continue
++        first = item[0]
++        first_word = first[1].lower() if first[0] in ("word", "string") else ""
++        if first_word in _CONSTRAINT_KEYWORDS:
++            kw = first_word
++            if (
++                first_word in ("primary", "foreign")
++                and len(item) > 1
++                and item[1][0] == "word"
++                and item[1][1].lower() == "key"
++            ):
++                kw = first_word + " key"
++            parsed_items.append({"kind": "constraint", "keyword": kw, "raw": raw})
++            continue
++        name = first[1]
++        inline_at = None
++        k = 1
++        while k < len(item):
++            t = item[k]
++            if t[0] == "word":
++                w = t[1].lower()
++                if (
++                    w == "not"
++                    and k + 1 < len(item)
++                    and item[k + 1][0] == "word"
++                    and item[k + 1][1].lower() == "null"
++                ):
++                    inline_at = k
++                    break
++                if w in _INLINE_CONSTRAINT_WORDS:
++                    inline_at = k
++                    break
++            k += 1
++        if inline_at is not None:
++            type_tokens = item[1:inline_at]
++            constraint_raw = text[item[inline_at][2] : item[-1][3]].strip()
++            has_constraint = True
++        else:
++            type_tokens = item[1:]
++            constraint_raw = None
++            has_constraint = False
++        type_name = _slice_lowercased(text, type_tokens)
++        type_raw = (
++            text[type_tokens[0][2] : type_tokens[-1][3]].strip() if type_tokens else ""
++        )
++        parsed_items.append(
++            {
++                "kind": "column",
++                "name": name,
++                "type_name": type_name,
++                "has_constraint": has_constraint,
++                "type_raw": type_raw,
++                "constraint_raw": constraint_raw,
++            }
++        )
++
++    # post-body clauses and the statement-terminating semicolon
++    post_body = None
++    semicolon = False
++    remaining = tokens[i:]
++    if remaining:
++        first_remaining = remaining[0]
++        first_word = first_remaining[1].lower() if first_remaining[0] == "word" else ""
++        if first_word in _POST_BODY_KEYWORDS:
++            idx = None
++            for m, t in enumerate(remaining):
++                if t[0] == "punct" and t[1] == ";":
++                    idx = m
++                    break
++            if idx is not None:
++                semicolon = True
++                clause_tokens = remaining[:idx]
++                trailing = remaining[idx + 1 :]
++                if trailing:
++                    return None
++            else:
++                clause_tokens = remaining
++            if not clause_tokens:
++                return None
++            post_body = text[clause_tokens[0][2] : clause_tokens[-1][3]].strip()
++        elif first_remaining[0] == "punct" and first_remaining[1] == ";":
++            semicolon = True
++            if len(remaining) > 1:
++                return None
++        else:
++            return None
++
++    return {
++        "table_name": table_name,
++        "if_not_exists": if_not_exists,
++        "items": parsed_items,
++        "post_body": post_body,
++        "semicolon": semicolon,
++        "pass_through": False,
++    }
++
++
++def parse_ddl_table(lines: List[Line]) -> Optional[DdlTable]:
++    """Parse a list of Lines from a CREATE TABLE query into a DdlTable.
++
++    Returns None if the query is not a CREATE TABLE (or is a CREATE TABLE
++    AS SELECT / CREATE TABLE ... LIKE, which must pass through unchanged).
++    """
++    if not lines:
++        return None
++    text = _reconstruct_text(lines)
++    if not text.strip():
++        return None
++    parsed = _parse_source(text)
++    if parsed is None or parsed.get("pass_through"):
++        return None
++    columns = []
++    constraints = []
++    for item in parsed["items"]:
++        if item["kind"] == "column":
++            columns.append(
++                DdlColumn(
++                    name=item["name"],
++                    type_name=item["type_name"],
++                    has_inline_constraint=item["has_constraint"],
++                )
++            )
++        else:
++            constraints.append(DdlTableConstraint(keyword=item["keyword"]))
++    return DdlTable(
++        table_name=parsed["table_name"],
++        columns=columns,
++        table_constraints=constraints,
++    )
++
++
++def _render(parsed: dict, line_length: int) -> str:
++    header = "create table"
++    if parsed["if_not_exists"]:
++        header += " if not exists"
++    header += " " + parsed["table_name"] + " ("
++    item_lines = []
++    for item in parsed["items"]:
++        if item["kind"] == "column":
++            text = item["name"]
++            type_rendered = _render_sql(item["type_raw"]) if item["type_raw"] else ""
++            if type_rendered:
++                text += " " + type_rendered
++            if item["constraint_raw"]:
++                text += " " + _render_sql(item["constraint_raw"])
++            item_lines.append(["    " + text])
++        else:
++            raw = item["raw"]
++            line = "    " + _render_sql(raw)
++            if len(line) <= line_length:
++                item_lines.append([line])
++            else:
++                item_lines.append(_split_constraint(raw, line_length))
++    for k in range(len(item_lines)):
++        if k < len(item_lines) - 1:
++            item_lines[k][-1] += ","
++    out = [header]
++    for lines in item_lines:
++        out.extend(lines)
++    out.append(")")
++    if parsed["post_body"]:
++        out.append(_render_sql(parsed["post_body"]))
++    if parsed["semicolon"]:
++        out.append(";")
++    return "\n".join(out) + "\n"
++
++
++def format_ddl_table(lines: List[Line], line_length: int) -> Optional[str]:
++    """Format a CREATE TABLE query (parsed Lines). Returns None if the query
++    is not a CREATE TABLE, or is a CREATE TABLE AS SELECT / LIKE form."""
++    if not lines:
++        return None
++    text = _reconstruct_text(lines)
++    if not text.strip():
++        return None
++    parsed = _parse_source(text)
++    if parsed is None or parsed.get("pass_through"):
++        return None
++    return _render(parsed, line_length)
+diff --git a/tests/data/preformatted/400_create_table.sql b/tests/data/preformatted/400_create_table.sql
+index c4802fb..d2076ff 100644
+--- a/tests/data/preformatted/400_create_table.sql
++++ b/tests/data/preformatted/400_create_table.sql
+@@ -1,8 +1,9 @@
+-CREATE TABLE films (
+-    code        char(5) CONSTRAINT firstkey PRIMARY KEY,
+-    title       varchar(40) NOT NULL,
+-    did         integer NOT NULL,
+-    date_prod   date,
+-    kind        varchar(10),
+-    len         interval hour to minute
+-);
++create table films (
++    code char(5) constraint firstkey primary key,
++    title varchar(40) not null,
++    did integer not null,
++    date_prod date,
++    kind varchar(10),
++    len interval hour to minute
++)
++;

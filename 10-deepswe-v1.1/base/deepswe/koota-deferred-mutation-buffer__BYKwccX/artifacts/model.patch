@@ -1,0 +1,1742 @@
+diff --git a/packages/core/src/deferred/deferred.ts b/packages/core/src/deferred/deferred.ts
+new file mode 100644
+index 0000000..5d7353e
+--- /dev/null
++++ b/packages/core/src/deferred/deferred.ts
+@@ -0,0 +1,747 @@
++import { $internal } from '../common';
++import type { Entity } from '../entity/types';
++import { allocateEntity, isEntityAlive } from '../entity/utils/entity-index';
++import { destroyEntity } from '../entity/entity';
++import { setChanged, setPairChanged } from '../query/modifiers/changed';
++import type { QueryInstance } from '../query/types';
++import { isRelationPair } from '../relation/utils/is-relation';
++import {
++    getRelationData,
++    getRelationTargets,
++    getTargetIndex,
++    hasRelationPair,
++    hasRelationToTarget,
++    setRelationDataAtIndex,
++} from '../relation/relation';
++import { $relationPair } from '../relation/symbols';
++import { isOrderedTrait } from '../relation/ordered';
++import { getSchemaDefaults } from '../storage';
++import { shallowEqual } from '../utils/shallow-equal';
++import { getTraitInstance } from '../trait/trait-instance';
++import { addTrait, getTrait, hasTrait, removeTrait, setTrait } from '../trait/trait';
++import type { ConfigurableTrait, Trait } from '../trait/types';
++import type { Relation, RelationPair } from '../relation/types';
++import type { World } from '../world';
++
++/** A single deferred command. */
++export type DeferredCommand =
++    | { type: 'spawn'; entity: Entity; traits: ConfigurableTrait[] }
++    | { type: 'destroy'; entity: Entity }
++    | { type: 'add'; entity: Entity; traits: ConfigurableTrait[] }
++    | { type: 'remove'; entity: Entity; traits: (Trait | RelationPair)[] }
++    | { type: 'addExclusive'; entity: Entity; pairs: RelationPair[] };
++
++/** A buffer of deferred commands. */
++export type DeferredScope = {
++    commands: DeferredCommand[];
++};
++
++type EntitySnapshot = {
++    /** Regular traits -> value (tag trait -> true) */
++    traits: Map<Trait, unknown>;
++    /** Relation -> (target -> value) */
++    relations: Map<Relation<Trait>, Map<Entity, unknown>>;
++};
++
++type WouldBeState = {
++    destroyed: boolean;
++    /** Regular traits -> value (tag trait -> true) */
++    regular: Map<Trait, unknown>;
++    /** Relation -> (target -> value) */
++    relations: Map<Relation<Trait>, Map<Entity, unknown>>;
++};
++
++/** Get the top (innermost) deferred scope, creating it if necessary. */
++export function getDeferredScope(world: World): DeferredScope {
++    const ctx = world[$internal];
++    if (ctx.deferredScopes.length === 0) {
++        ctx.deferredScopes.push({ commands: [] });
++    }
++    return ctx.deferredScopes[ctx.deferredScopes.length - 1];
++}
++
++/** Push a new inner scope. */
++export function pushDeferredScope(world: World): DeferredScope {
++    const ctx = world[$internal];
++    const scope: DeferredScope = { commands: [] };
++    ctx.deferredScopes.push(scope);
++    return scope;
++}
++
++/** Pop the top (innermost) scope. */
++export function popDeferredScope(world: World): void {
++    const ctx = world[$internal];
++    ctx.deferredScopes.pop();
++}
++
++/** Check if an entity has any pending commands in any scope. */
++export function hasPendingCommands(world: World, entity: Entity): boolean {
++    const ctx = world[$internal];
++    for (const scope of ctx.deferredScopes) {
++        const commands = scope.commands;
++        for (let i = 0; i < commands.length; i++) {
++            if (commands[i].entity === entity) return true;
++        }
++    }
++    return false;
++}
++
++// ---------------------------------------------------------------------------
++// Commands
++// ---------------------------------------------------------------------------
++
++export function deferredSpawn(world: World, ...traits: ConfigurableTrait[]): Entity {
++    const ctx = world[$internal];
++    const entity = allocateEntity(ctx.entityIndex);
++    ctx.entityTraits.set(entity, new Set());
++    getDeferredScope(world).commands.push({ type: 'spawn', entity, traits: [...traits] });
++    return entity;
++}
++
++export function deferredDestroy(world: World, entity: Entity): void {
++    getDeferredScope(world).commands.push({ type: 'destroy', entity });
++}
++
++export function deferredAdd(world: World, entity: Entity, ...traits: ConfigurableTrait[]): void {
++    getDeferredScope(world).commands.push({ type: 'add', entity, traits: [...traits] });
++}
++
++export function deferredRemove(world: World, entity: Entity, ...traits: (Trait | RelationPair)[]): void {
++    getDeferredScope(world).commands.push({ type: 'remove', entity, traits: [...traits] });
++}
++
++export function deferredAddExclusive(world: World, entity: Entity, ...pairs: RelationPair[]): void {
++    getDeferredScope(world).commands.push({ type: 'addExclusive', entity, pairs: [...pairs] });
++}
++
++// ---------------------------------------------------------------------------
++// Flush
++// ---------------------------------------------------------------------------
++
++/** Flush the top (innermost) scope only. */
++export function flushScope(world: World): void {
++    const ctx = world[$internal];
++    if (ctx.deferredScopes.length === 0) return;
++    const scope = ctx.deferredScopes[ctx.deferredScopes.length - 1];
++    flushScopeAt(world, scope);
++}
++
++/** Flush all scopes (outer first). */
++export function flushAllScopes(world: World): void {
++    const ctx = world[$internal];
++    // Flush bottom-up (outer scopes first).
++    for (let i = 0; i < ctx.deferredScopes.length; i++) {
++        flushScopeAt(world, ctx.deferredScopes[i]);
++    }
++}
++
++function flushScopeAt(world: World, scope: DeferredScope): void {
++    if (scope.commands.length === 0) return;
++    const ctx = world[$internal];
++
++    // Snapshot affected entities before flush.
++    const affected = new Set<Entity>();
++    for (const cmd of scope.commands) affected.add(cmd.entity);
++    // Also snapshot all entities with traits (they may be affected by autoDestroy cascades).
++    const dense = ctx.entityIndex.dense;
++    for (let i = 0; i < ctx.entityIndex.aliveCount; i++) {
++        const entity = dense[i];
++        const entityTraits = ctx.entityTraits.get(entity);
++        if (entityTraits && entityTraits.size > 0) affected.add(entity);
++    }
++
++    const snapshots = new Map<Entity, EntitySnapshot | null>();
++    for (const entity of affected) {
++        snapshots.set(entity, snapshotEntity(world, entity));
++    }
++
++    // Nullification: spawn-destroy pairs in the same buffer nullify each other.
++    const spawned = new Set<Entity>();
++    const destroyed = new Set<Entity>();
++    for (const cmd of scope.commands) {
++        if (cmd.type === 'spawn') spawned.add(cmd.entity);
++        if (cmd.type === 'destroy') destroyed.add(cmd.entity);
++    }
++    const nullified = new Set<Entity>();
++    for (const entity of spawned) {
++        if (destroyed.has(entity)) nullified.add(entity);
++    }
++
++    const commands = scope.commands.slice();
++    scope.commands = [];
++
++    // Suppress subscriptions during execution.
++    const sinks: QuerySubscriptionSinks = { add: new Map(), remove: new Map() };
++    ctx.deferredSinks = sinks;
++    ctx.subscriptionSuppress++;
++
++    try {
++        // Destroy nullified entities silently.
++        for (const entity of nullified) {
++            if (isEntityAlive(ctx.entityIndex, entity)) destroyEntity(world, entity);
++        }
++
++        // Execute commands in order.
++        for (const cmd of commands) {
++            if (nullified.has(cmd.entity)) continue;
++
++            if (cmd.type === 'destroy') {
++                if (cmd.entity === ctx.worldEntity) {
++                    throw new Error('Koota: Cannot defer destruction of the world entity.');
++                }
++                if (!isEntityAlive(ctx.entityIndex, cmd.entity)) continue;
++                destroyEntity(world, cmd.entity);
++                continue;
++            }
++
++            if (!isEntityAlive(ctx.entityIndex, cmd.entity)) continue;
++            executeCommand(world, cmd);
++        }
++    } finally {
++        ctx.subscriptionSuppress--;
++    }
++
++    // Fire subscriptions based on state difference before and after flush.
++    fireSubscriptions(world, snapshots);
++
++    // Fire query subscriptions based on state difference before and after flush.
++    ctx.deferredSinks = null;
++    fireQuerySubscriptions(world, sinks);
++}
++
++function executeCommand(world: World, cmd: DeferredCommand): void {
++    switch (cmd.type) {
++        case 'spawn':
++        case 'add':
++            applyTraits(world, cmd.entity, cmd.traits);
++            break;
++        case 'remove':
++            removeTrait(world, cmd.entity, ...cmd.traits);
++            break;
++        case 'addExclusive':
++            addExclusivePairs(world, cmd.entity, cmd.pairs);
++            break;
++        case 'destroy':
++            // Handled in the caller (alive check + world entity check).
++            break;
++    }
++}
++
++/** Apply traits to an entity, replacing values for traits that already exist. */
++function applyTraits(world: World, entity: Entity, traits: ConfigurableTrait[]): void {
++    for (const config of traits) {
++        if (isRelationPair(config)) {
++            applyRelationPair(world, entity, config);
++            continue;
++        }
++
++        let trait: Trait;
++        let params: Record<string, any> | undefined;
++        if (Array.isArray(config)) {
++            [trait, params] = config as [Trait, Record<string, any>];
++        } else {
++            trait = config as Trait;
++        }
++
++        // Ordered traits use normal add semantics (no value replacement).
++        if (isOrderedTrait(trait)) {
++            addTrait(world, entity, config);
++            continue;
++        }
++
++        if (hasTrait(world, entity, trait)) {
++            // Replace the value with the new one.
++            const traitCtx = trait[$internal];
++            const defaults = getSchemaDefaults(trait.schema, traitCtx.type);
++            let value: any;
++            if (traitCtx.type === 'aos') {
++                value = params ?? defaults;
++            } else if (defaults) {
++                value = { ...defaults, ...params };
++            } else if (params) {
++                value = params;
++            }
++            if (value === undefined) continue;
++            setTrait(world, entity, trait, value, false);
++        } else {
++            addTrait(world, entity, config);
++        }
++    }
++}
++
++/** Apply a relation pair, replacing the value if the pair already exists. */
++function applyRelationPair(world: World, entity: Entity, pair: RelationPair): void {
++    const pairCtx = pair[$internal];
++    const relation = pairCtx.relation as Relation<Trait>;
++    const target = pairCtx.target;
++    const params = pairCtx.params;
++
++    if (typeof target !== 'number') return; // Wildcard targets are not added.
++
++    if (hasRelationToTarget(world, relation, entity, target)) {
++        // Replace the pair value.
++        const targetIndex = getTargetIndex(world, relation, entity, target);
++        if (targetIndex === -1) return;
++        const relationTrait = relation[$internal].trait;
++        const traitCtx = relationTrait[$internal];
++        const schema =
++            getTraitInstance(world[$internal].traitInstances, relationTrait)?.schema ??
++            relationTrait.schema;
++        const defaults = getSchemaDefaults(schema, traitCtx.type);
++        if (defaults) {
++            setRelationDataAtIndex(world, entity, relation, targetIndex, { ...defaults, ...params });
++        } else if (params) {
++            setRelationDataAtIndex(world, entity, relation, targetIndex, params);
++        }
++        return;
++    }
++
++    addTrait(world, entity, pair);
++}
++
++/** Apply exclusive pair(s): replace existing pairs for the relation, or clear all pairs with wildcard. */
++function addExclusivePairs(world: World, entity: Entity, pairs: RelationPair[]): void {
++    for (const pair of pairs) {
++        const pairCtx = pair[$internal];
++        const relation = pairCtx.relation as Relation<Trait>;
++        const target = pairCtx.target;
++        const params = pairCtx.params;
++
++        if (target === '*') {
++            // Clear all pairs for this relation.
++            removeTrait(world, entity, {
++                [$relationPair]: true,
++                [$internal]: { relation, target: '*' },
++            } as RelationPair);
++            continue;
++        }
++
++        if (typeof target !== 'number') continue;
++
++        // Remove all existing pairs for this relation (replace).
++        const existing = getRelationTargets(world, relation, entity);
++        for (const t of existing) {
++            if (t !== target) {
++                removeTrait(world, entity, {
++                    [$relationPair]: true,
++                    [$internal]: { relation, target: t },
++                } as RelationPair);
++            }
++        }
++
++        // If the target already exists, just replace the value.
++        if (existing.includes(target)) {
++            applyRelationPair(world, entity, pair);
++            continue;
++        }
++
++        addTrait(world, entity, pair);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Snapshot / diff
++// ---------------------------------------------------------------------------
++
++function snapshotEntity(world: World, entity: Entity): EntitySnapshot | null {
++    const ctx = world[$internal];
++    const entityTraits = ctx.entityTraits.get(entity);
++    if (!entityTraits || entityTraits.size === 0) return null;
++
++    const traits = new Map<Trait, unknown>();
++    const relations = new Map<Relation<Trait>, Map<Entity, unknown>>();
++
++    for (const trait of entityTraits) {
++        const traitCtx = trait[$internal];
++
++        if (traitCtx.relation) {
++            const relation = traitCtx.relation as Relation<Trait>;
++            const targets = getRelationTargets(world, relation, entity);
++            const values = new Map<Entity, unknown>();
++            for (const target of targets) {
++                values.set(target, getRelationData(world, entity, relation, target));
++            }
++            relations.set(relation, values);
++            continue;
++        }
++
++        if (isOrderedTrait(trait)) {
++            traits.set(trait, true);
++            continue;
++        }
++
++        if (traitCtx.type === 'tag') {
++            traits.set(trait, true);
++            continue;
++        }
++
++        traits.set(trait, getTrait(world, entity, trait));
++    }
++
++    return { traits, relations };
++}
++
++function valueEqual(a: unknown, b: unknown): boolean {
++    if (a === b) return true;
++    if (a == null || b == null) return false;
++    if (typeof a !== 'object' || typeof b !== 'object') return false;
++    return shallowEqual(a, b);
++}
++
++function fireAddTrait(world: World, entity: Entity, trait: Trait): void {
++    const instance = getTraitInstance(world[$internal].traitInstances, trait);
++    if (!instance) return;
++    for (const sub of instance.addSubscriptions) sub(entity);
++}
++
++function fireRemoveTrait(world: World, entity: Entity, trait: Trait): void {
++    const instance = getTraitInstance(world[$internal].traitInstances, trait);
++    if (!instance) return;
++    for (const sub of instance.removeSubscriptions) sub(entity);
++}
++
++function fireChangeTrait(world: World, entity: Entity, trait: Trait): void {
++    setChanged(world, entity, trait);
++}
++
++function fireAddPair(world: World, entity: Entity, relation: Relation<Trait>, target: Entity): void {
++    const relationTrait = relation[$internal].trait;
++    const instance = getTraitInstance(world[$internal].traitInstances, relationTrait);
++    if (!instance) return;
++    for (const sub of instance.addSubscriptions) sub(entity, target);
++}
++
++function fireRemovePair(world: World, entity: Entity, relation: Relation<Trait>, target: Entity): void {
++    const relationTrait = relation[$internal].trait;
++    const instance = getTraitInstance(world[$internal].traitInstances, relationTrait);
++    if (!instance) return;
++    for (const sub of instance.removeSubscriptions) sub(entity, target);
++}
++
++function fireChangePair(world: World, entity: Entity, relation: Relation<Trait>, target: Entity): void {
++    const relationTrait = relation[$internal].trait;
++    setPairChanged(world, entity, relationTrait, target);
++}
++
++function fireSubscriptions(world: World, snapshots: Map<Entity, EntitySnapshot | null>): void {
++    const ctx = world[$internal];
++
++    for (const [entity, before] of snapshots) {
++        if (!isEntityAlive(ctx.entityIndex, entity)) {
++            // Destroyed — fire remove subscriptions for everything that was present.
++            if (before) {
++                for (const [trait] of before.traits) fireRemoveTrait(world, entity, trait);
++                for (const [relation, values] of before.relations) {
++                    for (const [target] of values) fireRemovePair(world, entity, relation, target);
++                }
++            }
++            continue;
++        }
++
++        const after = snapshotEntity(world, entity);
++        const beforeTraits = before?.traits ?? new Map<Trait, unknown>();
++        const beforeRelations = before?.relations ?? new Map<Relation<Trait>, Map<Entity, unknown>>();
++        const afterTraits = after?.traits ?? new Map<Trait, unknown>();
++        const afterRelations = after?.relations ?? new Map<Relation<Trait>, Map<Entity, unknown>>();
++
++        // Regular traits.
++        for (const [trait, afterValue] of afterTraits) {
++            if (!beforeTraits.has(trait)) {
++                fireAddTrait(world, entity, trait);
++            } else if (!valueEqual(beforeTraits.get(trait), afterValue)) {
++                fireChangeTrait(world, entity, trait);
++            }
++        }
++        for (const [trait] of beforeTraits) {
++            if (!afterTraits.has(trait)) fireRemoveTrait(world, entity, trait);
++        }
++
++        // Relation pairs.
++        for (const [relation, afterValues] of afterRelations) {
++            const beforeValues = beforeRelations.get(relation);
++            for (const [target, afterValue] of afterValues) {
++                if (!beforeValues || !beforeValues.has(target)) {
++                    fireAddPair(world, entity, relation, target);
++                } else if (!valueEqual(beforeValues.get(target), afterValue)) {
++                    fireChangePair(world, entity, relation, target);
++                }
++            }
++        }
++        for (const [relation, beforeValues] of beforeRelations) {
++            const afterValues = afterRelations.get(relation);
++            for (const [target] of beforeValues) {
++                if (!afterValues || !afterValues.has(target)) {
++                    fireRemovePair(world, entity, relation, target);
++                }
++            }
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Query subscriptions
++// ---------------------------------------------------------------------------
++
++type QuerySubscriptionSinks = {
++    add: Map<QueryInstance, Set<Entity>>;
++    remove: Map<QueryInstance, Set<Entity>>;
++};
++
++function fireQuerySubscriptions(
++    world: World,
++    sinks: QuerySubscriptionSinks
++): void {
++    for (const [query, entities] of sinks.add) {
++        const removed = sinks.remove.get(query);
++        for (const entity of entities) {
++            if (removed && removed.has(entity)) continue; // Net removed — no event.
++            for (const sub of query.addSubscriptions) sub(entity);
++        }
++    }
++    for (const [query, entities] of sinks.remove) {
++        const added = sinks.add.get(query);
++        for (const entity of entities) {
++            if (added && added.has(entity)) continue; // Net added — no event.
++            for (const sub of query.removeSubscriptions) sub(entity);
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Would-be state (for has/get)
++// ---------------------------------------------------------------------------
++
++function computeWouldBeState(world: World, entity: Entity): WouldBeState | null {
++    const ctx = world[$internal];
++
++    const cmds: DeferredCommand[] = [];
++    for (const scope of ctx.deferredScopes) {
++        for (const cmd of scope.commands) {
++            if (cmd.entity === entity) cmds.push(cmd);
++        }
++    }
++    if (cmds.length === 0) return null;
++
++    // Initialize from current state.
++    const state: WouldBeState = { destroyed: false, regular: new Map(), relations: new Map() };
++
++    const entityTraits = ctx.entityTraits.get(entity);
++    if (entityTraits) {
++        for (const trait of entityTraits) {
++            const traitCtx = trait[$internal];
++            if (traitCtx.relation) {
++                const relation = traitCtx.relation as Relation<Trait>;
++                const targets = getRelationTargets(world, relation, entity);
++                const values = new Map<Entity, unknown>();
++                for (const target of targets) {
++                    values.set(target, getRelationData(world, entity, relation, target));
++                }
++                state.relations.set(relation, values);
++            } else if (isOrderedTrait(trait)) {
++                state.regular.set(trait, true);
++            } else if (traitCtx.type === 'tag') {
++                state.regular.set(trait, true);
++            } else {
++                state.regular.set(trait, getTrait(world, entity, trait));
++            }
++        }
++    }
++
++    for (const cmd of cmds) {
++        if (state.destroyed) break;
++        switch (cmd.type) {
++            case 'spawn':
++                // Entity created — replace state with spawn traits.
++                state.regular.clear();
++                state.relations.clear();
++                for (const t of cmd.traits) applyTraitToState(world, state, t);
++                break;
++            case 'add':
++                for (const t of cmd.traits) applyTraitToState(world, state, t);
++                break;
++            case 'remove':
++                for (const t of cmd.traits) removeTraitFromState(state, t);
++                break;
++            case 'addExclusive':
++                for (const pair of cmd.pairs) applyExclusivePairToState(world, state, pair);
++                break;
++            case 'destroy':
++                state.destroyed = true;
++                break;
++        }
++    }
++
++    return state;
++}
++
++function applyTraitToState(world: World, state: WouldBeState, config: ConfigurableTrait): void {
++    if (isRelationPair(config)) {
++        const pairCtx = config[$internal];
++        const relation = pairCtx.relation as Relation<Trait>;
++        const target = pairCtx.target;
++        const params = pairCtx.params;
++        if (typeof target !== 'number') return; // Wildcard targets are not added.
++
++        let values = state.relations.get(relation);
++        if (!values) {
++            values = new Map();
++            state.relations.set(relation, values);
++        }
++
++        const relationTrait = relation[$internal].trait;
++        const traitCtx = relationTrait[$internal];
++        const schema =
++            getTraitInstance(world[$internal].traitInstances, relationTrait)?.schema ??
++            relationTrait.schema;
++        const defaults = getSchemaDefaults(schema, traitCtx.type);
++        let value: unknown;
++        if (defaults) value = { ...defaults, ...params };
++        else if (params) value = params;
++        values.set(target, value ?? true);
++        return;
++    }
++
++    let trait: Trait;
++    let params: Record<string, any> | undefined;
++    if (Array.isArray(config)) {
++        [trait, params] = config as [Trait, Record<string, any>];
++    } else {
++        trait = config as Trait;
++    }
++
++    if (isOrderedTrait(trait)) {
++        state.regular.set(trait, true);
++        return;
++    }
++
++    const traitCtx = trait[$internal];
++    if (traitCtx.type === 'tag') {
++        state.regular.set(trait, true);
++        return;
++    }
++
++    const defaults = getSchemaDefaults(trait.schema, traitCtx.type);
++    if (traitCtx.type === 'aos') {
++        state.regular.set(trait, params ?? defaults);
++    } else if (defaults) {
++        state.regular.set(trait, { ...defaults, ...params });
++    } else if (params) {
++        state.regular.set(trait, params);
++    }
++}
++
++function removeTraitFromState(state: WouldBeState, config: Trait | RelationPair): void {
++    if (isRelationPair(config)) {
++        const pairCtx = config[$internal];
++        if (pairCtx.target === '*') {
++            state.relations.delete(pairCtx.relation as Relation<Trait>);
++            return;
++        }
++        if (typeof pairCtx.target === 'number') {
++            const relation = pairCtx.relation as Relation<Trait>;
++            const values = state.relations.get(relation);
++            if (values) {
++                values.delete(pairCtx.target);
++                if (values.size === 0) state.relations.delete(relation);
++            }
++        }
++        return;
++    }
++
++    const traitCtx = config[$internal];
++    if (traitCtx.relation) {
++        // Removing the base trait removes all pairs.
++        state.relations.delete(traitCtx.relation as Relation<Trait>);
++        return;
++    }
++    state.regular.delete(config);
++}
++
++function applyExclusivePairToState(world: World, state: WouldBeState, pair: RelationPair): void {
++    const pairCtx = pair[$internal];
++    const relation = pairCtx.relation as Relation<Trait>;
++    const target = pairCtx.target;
++
++    if (target === '*') {
++        state.relations.delete(relation);
++        return;
++    }
++    if (typeof target !== 'number') return;
++
++    // Remove all existing pairs for this relation, then add the new pair.
++    state.relations.delete(relation);
++
++    const relationTrait = relation[$internal].trait;
++    const traitCtx = relationTrait[$internal];
++    const schema =
++        getTraitInstance(world[$internal].traitInstances, relationTrait)?.schema ??
++        relationTrait.schema;
++    const defaults = getSchemaDefaults(schema, traitCtx.type);
++    const params = pairCtx.params;
++    let value: unknown;
++    if (defaults) value = { ...defaults, ...params };
++    else if (params) value = params;
++
++    const values = new Map<Entity, unknown>();
++    values.set(target, value ?? true);
++    state.relations.set(relation, values);
++}
++
++/** Would-be alive state of an entity (accounting for pending commands). */
++export function deferredAlive(world: World, entity: Entity): boolean {
++    const state = computeWouldBeState(world, entity);
++    if (state) return !state.destroyed;
++    return isEntityAlive(world[$internal].entityIndex, entity);
++}
++
++/** Would-be has() for an entity, accounting for pending commands. */
++export function deferredHas(world: World, entity: Entity, trait: Trait | RelationPair): boolean {
++    const state = computeWouldBeState(world, entity);
++    if (!state) {
++        return isRelationPair(trait)
++            ? hasRelationPair(world, entity, trait)
++            : hasTrait(world, entity, trait);
++    }
++    if (state.destroyed) return false;
++
++    if (isRelationPair(trait)) {
++        const pairCtx = trait[$internal];
++        const relation = pairCtx.relation as Relation<Trait>;
++        const target = pairCtx.target;
++        if (target === '*') return state.relations.has(relation);
++        if (typeof target !== 'number') return false;
++        const values = state.relations.get(relation);
++        return values ? values.has(target) : false;
++    }
++
++    return state.regular.has(trait);
++}
++
++/** Would-be get() for an entity, accounting for pending commands. */
++export function deferredGet(world: World, entity: Entity, trait: Trait | RelationPair): any {
++    const state = computeWouldBeState(world, entity);
++    if (!state) {
++        return getTrait(world, entity, trait);
++    }
++    if (state.destroyed) return undefined;
++
++    if (isRelationPair(trait)) {
++        const pairCtx = trait[$internal];
++        const relation = pairCtx.relation as Relation<Trait>;
++        const target = pairCtx.target;
++        if (target === '*' || typeof target !== 'number') return undefined;
++        const values = state.relations.get(relation);
++        return values ? values.get(target) : undefined;
++    }
++
++    const value = state.regular.get(trait);
++    // Match normal getTrait behavior for tags (returns undefined).
++    if (trait[$internal].type === 'tag') return undefined;
++    return value;
++}
++
++/** Flush all pending commands for the given entity before a non-deferred mutation. */
++export function ensureFlushedFor(world: World, entity: Entity): void {
++    if (!hasPendingCommands(world, entity)) return;
++    flushAllScopes(world);
++}
+diff --git a/packages/core/src/entity/entity-methods-patch.ts b/packages/core/src/entity/entity-methods-patch.ts
+index bc8cd79..dbc0baf 100644
+--- a/packages/core/src/entity/entity-methods-patch.ts
++++ b/packages/core/src/entity/entity-methods-patch.ts
+@@ -9,6 +9,11 @@ import { getFirstRelationTarget, getRelationTargets, hasRelationPair } from '../
+ import type { Relation, RelationPair } from '../relation/types';
+ import { isRelationPair } from '../relation/utils/is-relation';
+ import { addTrait, getTrait, hasTrait, removeTrait, setTrait } from '../trait/trait';
++import {
++    deferredGet,
++    deferredHas,
++    ensureFlushedFor,
++} from '../deferred/deferred';
+ import type { ConfigurableTrait, Trait } from '../trait/types';
+ import { destroyEntity, getEntityWorld } from './entity';
+ import type { Entity } from './types';
+@@ -17,24 +22,29 @@ import { getEntityGeneration, getEntityId } from './utils/pack-entity';
+ 
+ // @ts-expect-error
+ Number.prototype.add = function (this: Entity, ...traits: ConfigurableTrait[]) {
+-    return addTrait(getEntityWorld(this), this, ...traits);
++    const world = getEntityWorld(this);
++    ensureFlushedFor(world, this);
++    return addTrait(world, this, ...traits);
+ };
+ 
+ // @ts-expect-error
+ Number.prototype.remove = function (this: Entity, ...traits: (Trait | RelationPair)[]) {
+-    return removeTrait(getEntityWorld(this), this, ...traits);
++    const world = getEntityWorld(this);
++    ensureFlushedFor(world, this);
++    return removeTrait(world, this, ...traits);
+ };
+ 
+ // @ts-expect-error
+ Number.prototype.has = function (this: Entity, trait: Trait | RelationPair) {
+     const world = getEntityWorld(this);
+-    if (isRelationPair(trait)) return hasRelationPair(world, this, trait);
+-    return /* @inline @pure */ hasTrait(world, this, trait);
++    return deferredHas(world, this, trait);
+ };
+ 
+ // @ts-expect-error
+ Number.prototype.destroy = function (this: Entity) {
+-    return destroyEntity(getEntityWorld(this), this);
++    const world = getEntityWorld(this);
++    ensureFlushedFor(world, this);
++    return destroyEntity(world, this);
+ };
+ 
+ // @ts-expect-error
+@@ -44,7 +54,7 @@ Number.prototype.changed = function (this: Entity, trait: Trait) {
+ 
+ // @ts-expect-error
+ Number.prototype.get = function (this: Entity, trait: Trait | RelationPair) {
+-    return getTrait(getEntityWorld(this), this, trait);
++    return deferredGet(getEntityWorld(this), this, trait);
+ };
+ 
+ // @ts-expect-error
+@@ -54,7 +64,9 @@ Number.prototype.set = function (
+     value: any,
+     triggerChanged = true
+ ) {
+-    setTrait(getEntityWorld(this), this, trait, value, triggerChanged);
++    const world = getEntityWorld(this);
++    ensureFlushedFor(world, this);
++    setTrait(world, this, trait, value, triggerChanged);
+ };
+ 
+ //@ts-expect-error
+diff --git a/packages/core/src/index.ts b/packages/core/src/index.ts
+index 1d69149..394f194 100644
+--- a/packages/core/src/index.ts
++++ b/packages/core/src/index.ts
+@@ -56,7 +56,7 @@ export type {
+ export type { AoSFactory, Norm, Schema, Store, StoreType } from './storage/types';
+ export type { TraitType } from './trait/types';
+ export { universe } from './universe/universe';
+-export type { World, WorldOptions } from './world';
++export type { Deferred, World, WorldOptions } from './world';
+ export { createWorld } from './world';
+ 
+ /**
+diff --git a/packages/core/src/query/modifiers/changed.ts b/packages/core/src/query/modifiers/changed.ts
+index 5764c55..eed9d11 100644
+--- a/packages/core/src/query/modifiers/changed.ts
++++ b/packages/core/src/query/modifiers/changed.ts
+@@ -77,11 +77,13 @@ function markChanged(world: World, entity: Entity, trait: Trait) {
+ export function setChanged(world: World, entity: Entity, trait: Trait) {
+     const data = markChanged(world, entity, trait);
+     if (!data) return;
++    if (world[$internal].subscriptionSuppress > 0) return;
+     for (const sub of data.changeSubscriptions) sub(entity);
+ }
+ 
+ export function setPairChanged(world: World, entity: Entity, trait: Trait, target: Entity) {
+     const data = markChanged(world, entity, trait);
+     if (!data) return;
++    if (world[$internal].subscriptionSuppress > 0) return;
+     for (const sub of data.changeSubscriptions) sub(entity, target);
+ }
+diff --git a/packages/core/src/query/query-result.ts b/packages/core/src/query/query-result.ts
+index df8c7be..b1e33d1 100644
+--- a/packages/core/src/query/query-result.ts
++++ b/packages/core/src/query/query-result.ts
+@@ -1,4 +1,5 @@
+ import { $internal } from '../common';
++import { flushScope, popDeferredScope, pushDeferredScope } from '../deferred/deferred';
+ import type { Entity } from '../entity/types';
+ import { getEntityId } from '../entity/utils/pack-entity';
+ import { isRelationPair } from '../relation/utils/is-relation';
+@@ -53,124 +54,130 @@ export function createQueryResult<T extends QueryParameter[]>(
+             callback: (state: InstancesFromParameters<T>, entity: Entity, index: number) => void,
+             options: QueryResultOptions = { changeDetection: 'auto' }
+         ) {
+-            const state = Array.from({ length: traits.length });
+-
+-            // Inline all three permutations of updateEach for performance.
+-            if (options.changeDetection === 'auto') {
+-                const changedPairs: [Entity, Trait][] = [];
+-                const atomicSnapshots: any[] = [];
+-                const trackedIndices: number[] = [];
+-                const untrackedIndices: number[] = [];
+-
+-                getTrackedTraits(traits, world, query, trackedIndices, untrackedIndices);
+-
+-                for (let i = 0; i < entities.length; i++) {
+-                    const entity = entities[i];
+-                    const eid = getEntityId(entity);
+-
+-                    createSnapshotsWithAtomic(eid, traits, stores, state, atomicSnapshots);
+-                    callback(state as unknown as InstancesFromParameters<T>, entity, i);
+-
+-                    // Skip if the entity has been destroyed.
+-                    if (!world.has(entity)) continue;
+-
+-                    // Commit all changes back to the stores for tracked traits.
+-                    for (let j = 0; j < trackedIndices.length; j++) {
+-                        const index = trackedIndices[j];
+-                        const trait = traits[index];
+-                        const ctx = trait[$internal];
+-                        const newValue = state[index];
+-                        const store = stores[index];
+-
+-                        let changed = false;
+-                        if (ctx.type === 'aos') {
+-                            changed = ctx.fastSetWithChangeDetection(eid, store, newValue);
+-                            if (!changed) {
+-                                changed = !shallowEqual(newValue, atomicSnapshots[index]);
++            pushDeferredScope(world);
++            try {
++                const state = Array.from({ length: traits.length });
++
++                // Inline all three permutations of updateEach for performance.
++                if (options.changeDetection === 'auto') {
++                    const changedPairs: [Entity, Trait][] = [];
++                    const atomicSnapshots: any[] = [];
++                    const trackedIndices: number[] = [];
++                    const untrackedIndices: number[] = [];
++
++                    getTrackedTraits(traits, world, query, trackedIndices, untrackedIndices);
++
++                    for (let i = 0; i < entities.length; i++) {
++                        const entity = entities[i];
++                        const eid = getEntityId(entity);
++
++                        createSnapshotsWithAtomic(eid, traits, stores, state, atomicSnapshots);
++                        callback(state as unknown as InstancesFromParameters<T>, entity, i);
++
++                        // Skip if the entity has been destroyed.
++                        if (!world.has(entity)) continue;
++
++                        // Commit all changes back to the stores for tracked traits.
++                        for (let j = 0; j < trackedIndices.length; j++) {
++                            const index = trackedIndices[j];
++                            const trait = traits[index];
++                            const ctx = trait[$internal];
++                            const newValue = state[index];
++                            const store = stores[index];
++
++                            let changed = false;
++                            if (ctx.type === 'aos') {
++                                changed = ctx.fastSetWithChangeDetection(eid, store, newValue);
++                                if (!changed) {
++                                    changed = !shallowEqual(newValue, atomicSnapshots[index]);
++                                }
++                            } else {
++                                changed = ctx.fastSetWithChangeDetection(eid, store, newValue);
+                             }
+-                        } else {
+-                            changed = ctx.fastSetWithChangeDetection(eid, store, newValue);
++
++                            // Collect changed traits.
++                            if (changed) changedPairs.push([entity, trait] as const);
+                         }
+ 
+-                        // Collect changed traits.
+-                        if (changed) changedPairs.push([entity, trait] as const);
++                        // Commit all changes back to the stores for untracked traits.
++                        for (let j = 0; j < untrackedIndices.length; j++) {
++                            const index = untrackedIndices[j];
++                            const trait = traits[index];
++                            const ctx = trait[$internal];
++                            const store = stores[index];
++                            ctx.fastSet(eid, store, state[index]);
++                        }
+                     }
+ 
+-                    // Commit all changes back to the stores for untracked traits.
+-                    for (let j = 0; j < untrackedIndices.length; j++) {
+-                        const index = untrackedIndices[j];
+-                        const trait = traits[index];
+-                        const ctx = trait[$internal];
+-                        const store = stores[index];
+-                        ctx.fastSet(eid, store, state[index]);
++                    // Trigger change events for each entity that was modified.
++                    for (let i = 0; i < changedPairs.length; i++) {
++                        const [entity, trait] = changedPairs[i];
++                        setChanged(world, entity, trait);
+                     }
+-                }
+-
+-                // Trigger change events for each entity that was modified.
+-                for (let i = 0; i < changedPairs.length; i++) {
+-                    const [entity, trait] = changedPairs[i];
+-                    setChanged(world, entity, trait);
+-                }
+-            } else if (options.changeDetection === 'always') {
+-                const changedPairs: [Entity, Trait][] = [];
+-                const atomicSnapshots: any[] = [];
+-
+-                for (let i = 0; i < entities.length; i++) {
+-                    const entity = entities[i];
+-                    const eid = getEntityId(entity);
+-
+-                    createSnapshotsWithAtomic(eid, traits, stores, state, atomicSnapshots);
+-                    callback(state as unknown as InstancesFromParameters<T>, entity, i);
+-
+-                    // Skip if the entity has been destroyed.
+-                    if (!world.has(entity)) continue;
+-
+-                    // Commit all changes back to the stores.
+-                    for (let j = 0; j < traits.length; j++) {
+-                        const trait = traits[j];
+-                        const ctx = trait[$internal];
+-                        const newValue = state[j];
+-
+-                        let changed = false;
+-                        if (ctx.type === 'aos') {
+-                            changed = ctx.fastSetWithChangeDetection(eid, stores[j], newValue);
+-                            if (!changed) {
+-                                changed = !shallowEqual(newValue, atomicSnapshots[j]);
++                } else if (options.changeDetection === 'always') {
++                    const changedPairs: [Entity, Trait][] = [];
++                    const atomicSnapshots: any[] = [];
++
++                    for (let i = 0; i < entities.length; i++) {
++                        const entity = entities[i];
++                        const eid = getEntityId(entity);
++
++                        createSnapshotsWithAtomic(eid, traits, stores, state, atomicSnapshots);
++                        callback(state as unknown as InstancesFromParameters<T>, entity, i);
++
++                        // Skip if the entity has been destroyed.
++                        if (!world.has(entity)) continue;
++
++                        // Commit all changes back to the stores.
++                        for (let j = 0; j < traits.length; j++) {
++                            const trait = traits[j];
++                            const ctx = trait[$internal];
++                            const newValue = state[j];
++
++                            let changed = false;
++                            if (ctx.type === 'aos') {
++                                changed = ctx.fastSetWithChangeDetection(eid, stores[j], newValue);
++                                if (!changed) {
++                                    changed = !shallowEqual(newValue, atomicSnapshots[j]);
++                                }
++                            } else {
++                                changed = ctx.fastSetWithChangeDetection(eid, stores[j], newValue);
+                             }
+-                        } else {
+-                            changed = ctx.fastSetWithChangeDetection(eid, stores[j], newValue);
+-                        }
+ 
+-                        // Collect changed traits.
+-                        if (changed) changedPairs.push([entity, trait] as const);
++                            // Collect changed traits.
++                            if (changed) changedPairs.push([entity, trait] as const);
++                        }
+                     }
+-                }
+ 
+-                // Trigger change events for each entity that was modified.
+-                for (let i = 0; i < changedPairs.length; i++) {
+-                    const [entity, trait] = changedPairs[i];
+-                    setChanged(world, entity, trait);
+-                }
+-            } else if (options.changeDetection === 'never') {
+-                for (let i = 0; i < entities.length; i++) {
+-                    const entity = entities[i];
+-                    const eid = getEntityId(entity);
+-                    createSnapshots(eid, traits, stores, state);
+-                    callback(state as unknown as InstancesFromParameters<T>, entity, i);
+-
+-                    // Skip if the entity has been destroyed.
+-                    if (!world.has(entity)) continue;
+-
+-                    // Commit all changes back to the stores.
+-                    for (let j = 0; j < traits.length; j++) {
+-                        const trait = traits[j];
+-                        const ctx = trait[$internal];
+-                        ctx.fastSet(eid, stores[j], state[j]);
++                    // Trigger change events for each entity that was modified.
++                    for (let i = 0; i < changedPairs.length; i++) {
++                        const [entity, trait] = changedPairs[i];
++                        setChanged(world, entity, trait);
++                    }
++                } else if (options.changeDetection === 'never') {
++                    for (let i = 0; i < entities.length; i++) {
++                        const entity = entities[i];
++                        const eid = getEntityId(entity);
++                        createSnapshots(eid, traits, stores, state);
++                        callback(state as unknown as InstancesFromParameters<T>, entity, i);
++
++                        // Skip if the entity has been destroyed.
++                        if (!world.has(entity)) continue;
++
++                        // Commit all changes back to the stores.
++                        for (let j = 0; j < traits.length; j++) {
++                            const trait = traits[j];
++                            const ctx = trait[$internal];
++                            ctx.fastSet(eid, stores[j], state[j]);
++                        }
+                     }
+                 }
+-            }
+ 
+-            return results;
++                return results;
++            } finally {
++                flushScope(world);
++                popDeferredScope(world);
++            }
+         },
+ 
+         useStores(callback: (stores: StoresFromParameters<T>, entities: readonly Entity[]) => void) {
+diff --git a/packages/core/src/query/query.ts b/packages/core/src/query/query.ts
+index 3e76622..29762ad 100644
+--- a/packages/core/src/query/query.ts
++++ b/packages/core/src/query/query.ts
+@@ -57,9 +57,20 @@ export function addEntityToQuery(query: QueryInstance, entity: Entity) {
+     query.toRemove.remove(entity);
+     query.entities.add(entity);
+ 
+-    // Notify subscriptions.
+-    for (const sub of query.addSubscriptions) {
+-        sub(entity);
++    // Notify subscriptions (or record them while subscriptions are suppressed).
++    const world = query.world;
++    const ctx = world[$internal];
++    if (ctx.deferredSinks) {
++        let set = ctx.deferredSinks.add.get(query);
++        if (!set) {
++            set = new Set();
++            ctx.deferredSinks.add.set(query, set);
++        }
++        set.add(entity);
++    } else if (ctx.subscriptionSuppress === 0) {
++        for (const sub of query.addSubscriptions) {
++            sub(entity);
++        }
+     }
+ 
+     query.version++;
+@@ -73,9 +84,18 @@ export function removeEntityFromQuery(world: World, query: QueryInstance, entity
+     query.toRemove.add(entity);
+     ctx.dirtyQueries.add(query);
+ 
+-    // Notify subscriptions.
+-    for (const sub of query.removeSubscriptions) {
+-        sub(entity);
++    // Notify subscriptions (or record them while subscriptions are suppressed).
++    if (ctx.deferredSinks) {
++        let set = ctx.deferredSinks.remove.get(query);
++        if (!set) {
++            set = new Set();
++            ctx.deferredSinks.remove.set(query, set);
++        }
++        set.add(entity);
++    } else if (ctx.subscriptionSuppress === 0) {
++        for (const sub of query.removeSubscriptions) {
++            sub(entity);
++        }
+     }
+ 
+     query.version++;
+diff --git a/packages/core/src/trait/trait.ts b/packages/core/src/trait/trait.ts
+index b41c550..e1b689a 100644
+--- a/packages/core/src/trait/trait.ts
++++ b/packages/core/src/trait/trait.ts
+@@ -169,7 +169,9 @@ export function addTrait(world: World, entity: Entity, ...traits: ConfigurableTr
+         }
+ 
+         // Call add subscriptions after values are set
+-        for (const sub of data.addSubscriptions) sub(entity);
++        if (world[$internal].subscriptionSuppress === 0) {
++            for (const sub of data.addSubscriptions) sub(entity);
++        }
+     }
+ }
+ 
+@@ -197,7 +199,7 @@ export function addTrait(world: World, entity: Entity, ...traits: ConfigurableTr
+         const oldTarget = getFirstRelationTarget(world, relation, entity);
+         if (oldTarget !== undefined && oldTarget !== target) {
+             const instance = getTraitInstance(world[$internal].traitInstances, relationTrait);
+-            if (instance) {
++            if (instance && world[$internal].subscriptionSuppress === 0) {
+                 for (const sub of instance.removeSubscriptions) sub(entity, oldTarget);
+             }
+             removeRelationTarget(world, relation, entity, oldTarget);
+@@ -221,7 +223,9 @@ export function addTrait(world: World, entity: Entity, ...traits: ConfigurableTr
+ 
+     // Fire add subscription for this pair
+     instance = instance ?? getTraitInstance(world[$internal].traitInstances, relationTrait)!;
+-    for (const sub of instance.addSubscriptions) sub(entity, target);
++    if (world[$internal].subscriptionSuppress === 0) {
++        for (const sub of instance.addSubscriptions) sub(entity, target);
++    }
+ }
+ 
+ export function removeTrait(world: World, entity: Entity, ...traits: (Trait | RelationPair)[]) {
+@@ -241,7 +245,7 @@ export function removeTrait(world: World, entity: Entity, ...traits: (Trait | Re
+         const traitCtx = trait[$internal];
+         if (traitCtx.relation) {
+             const instance = getTraitInstance(world[$internal].traitInstances, trait);
+-            if (instance) {
++            if (instance && world[$internal].subscriptionSuppress === 0) {
+                 const targets = getRelationTargets(world, traitCtx.relation, entity);
+                 for (const t of targets) {
+                     for (const sub of instance.removeSubscriptions) sub(entity, t);
+@@ -273,7 +277,7 @@ export function removeTrait(world: World, entity: Entity, ...traits: (Trait | Re
+     // Handle wildcard target -- remove all targets and the base trait.
+     if (target === '*') {
+         // Fire remove subscription for each pair
+-        if (instance) {
++        if (instance && world[$internal].subscriptionSuppress === 0) {
+             const targets = getRelationTargets(world, relation, entity);
+             for (const t of targets) {
+                 for (const sub of instance.removeSubscriptions) sub(entity, t);
+@@ -288,7 +292,7 @@ export function removeTrait(world: World, entity: Entity, ...traits: (Trait | Re
+     // Remove specific target.
+     if (typeof target === 'number') {
+         // Fire remove subscription for this pair
+-        if (instance) {
++        if (instance && world[$internal].subscriptionSuppress === 0) {
+             for (const sub of instance.removeSubscriptions) sub(entity, target);
+         }
+ 
+@@ -315,7 +319,7 @@ export function cleanupRelationTarget(
+ 
+     // Fire remove subscription for this pair
+     const instance = getTraitInstance(world[$internal].traitInstances, relationTrait);
+-    if (instance) {
++    if (instance && world[$internal].subscriptionSuppress === 0) {
+         for (const sub of instance.removeSubscriptions) sub(entity, target);
+     }
+ 
+@@ -503,8 +507,10 @@ function removeTraitFromEntity(world: World, entity: Entity, trait: Trait): void
+     const { generationId, bitflag, queries, trackingQueries } = instance;
+ 
+     // Call remove subscriptions before removing the trait
+-    for (const sub of instance.removeSubscriptions) {
+-        sub(entity);
++    if (world[$internal].subscriptionSuppress === 0) {
++        for (const sub of instance.removeSubscriptions) {
++            sub(entity);
++        }
+     }
+ 
+     // Remove bitflag from entity bitmask
+diff --git a/packages/core/src/world/index.ts b/packages/core/src/world/index.ts
+index b5082e0..db37ba5 100644
+--- a/packages/core/src/world/index.ts
++++ b/packages/core/src/world/index.ts
+@@ -1,2 +1,2 @@
+ export { createWorld } from './world';
+-export type { World, WorldOptions, WorldInternal } from './types';
++export type { Deferred, World, WorldOptions, WorldInternal } from './types';
+diff --git a/packages/core/src/world/types.ts b/packages/core/src/world/types.ts
+index d3a8c1e..27cd41f 100644
+--- a/packages/core/src/world/types.ts
++++ b/packages/core/src/world/types.ts
+@@ -1,4 +1,5 @@
+ import { ActionInstance } from '../actions/types';
++import type { DeferredScope } from '../deferred/deferred';
+ import type { $internal } from '../common';
+ import type { Entity } from '../entity/types';
+ import type { createEntityIndex } from '../entity/utils/entity-index';
+@@ -9,7 +10,7 @@ import type {
+     QueryResult,
+     QueryUnsubscriber,
+ } from '../query/types';
+-import type { Relation } from '../relation/types';
++import type { Relation, RelationPair } from '../relation/types';
+ import type {
+     ConfigurableTrait,
+     ExtractSchema,
+@@ -20,6 +21,15 @@ import type {
+     TraitValue,
+ } from '../trait/types';
+ 
++export type Deferred = {
++    spawn: (...traits: ConfigurableTrait[]) => Entity;
++    destroy: (entity: Entity) => void;
++    add: (entity: Entity, ...traits: ConfigurableTrait[]) => void;
++    remove: (entity: Entity, ...traits: (Trait | RelationPair)[]) => void;
++    addExclusive: (entity: Entity, ...pairs: RelationPair[]) => void;
++    flush: () => void;
++};
++
+ export type WorldOptions = {
+     traits?: ConfigurableTrait[];
+     lazy?: boolean;
+@@ -43,6 +53,12 @@ export type WorldInternal = {
+     worldEntity: Entity;
+     trackedTraits: Set<Trait>;
+     resetSubscriptions: Set<(world: World) => void>;
++    deferredScopes: DeferredScope[];
++    subscriptionSuppress: number;
++    deferredSinks: {
++        add: Map<QueryInstance, Set<Entity>>;
++        remove: Map<QueryInstance, Set<Entity>>;
++    } | null;
+ };
+ 
+ export type World = {
+@@ -51,6 +67,7 @@ export type World = {
+     readonly entities: Entity[];
+     readonly traits: Set<Trait>;
+     [$internal]: WorldInternal;
++    readonly deferred: Deferred;
+     init(...traits: ConfigurableTrait[]): void;
+     spawn(...traits: ConfigurableTrait[]): Entity;
+     has(entity: Entity): boolean;
+diff --git a/packages/core/src/world/world.ts b/packages/core/src/world/world.ts
+index 586dbca..07148c1 100644
+--- a/packages/core/src/world/world.ts
++++ b/packages/core/src/world/world.ts
+@@ -1,4 +1,17 @@
+ import { $internal } from '../common';
++import {
++    deferredAdd,
++    deferredAddExclusive,
++    deferredDestroy,
++    deferredGet,
++    deferredHas,
++    deferredAlive,
++    deferredRemove,
++    deferredSpawn,
++    ensureFlushedFor,
++    flushAllScopes,
++    flushScope,
++} from '../deferred/deferred';
+ import { createEntity, destroyEntity } from '../entity/entity';
+ import type { Entity } from '../entity/types';
+ import { createEntityIndex, getAliveEntities, isEntityAlive } from '../entity/utils/entity-index';
+@@ -11,6 +24,7 @@ import { getTrackingCursor, setTrackingMasks } from '../query/utils/tracking-cur
+ import { getEntitiesWithRelationTo } from '../relation/relation';
+ import type { Relation } from '../relation/types';
+ import { isRelation, isRelationPair } from '../relation/utils/is-relation';
++import type { RelationPair } from '../relation/types';
+ import { addTrait, getTrait, hasTrait, registerTrait, removeTrait, setTrait } from '../trait/trait';
+ import { clearTraitInstance, getTraitInstance, hasTraitInstance } from '../trait/trait-instance';
+ import type {
+@@ -22,7 +36,7 @@ import type {
+     TraitValue,
+ } from '../trait/types';
+ import { universe } from '../universe/universe';
+-import type { World, WorldInternal, WorldOptions } from './types';
++import type { Deferred, World, WorldInternal, WorldOptions } from './types';
+ import { allocateWorldId, releaseWorldId } from './utils/world-index';
+ 
+ export function createWorld(options: WorldOptions): World;
+@@ -54,6 +68,9 @@ export function createWorld(
+             worldEntity: null!,
+             trackedTraits: new Set(),
+             resetSubscriptions: new Set(),
++            deferredScopes: [],
++            subscriptionSuppress: 0,
++            deferredSinks: null,
+         } as WorldInternal,
+ 
+         traits: new Set<Trait>(),
+@@ -90,27 +107,31 @@ export function createWorld(
+ 
+         has(target: Entity | Trait): boolean {
+             return typeof target === 'number'
+-                ? isEntityAlive(world[$internal].entityIndex, target)
+-                : hasTrait(world, world[$internal].worldEntity, target);
++                ? deferredAlive(world, target)
++                : deferredHas(world, world[$internal].worldEntity, target);
+         },
+ 
+         add(...addTraits: ConfigurableTrait[]) {
++            ensureFlushedFor(world, world[$internal].worldEntity);
+             addTrait(world, world[$internal].worldEntity, ...addTraits);
+         },
+ 
+         remove(...removeTraits: Trait[]) {
++            ensureFlushedFor(world, world[$internal].worldEntity);
+             removeTrait(world, world[$internal].worldEntity, ...removeTraits);
+         },
+ 
+         get<T extends Trait>(trait: T): TraitRecord<ExtractSchema<T>> | undefined {
+-            return getTrait(world, world[$internal].worldEntity, trait);
++            return deferredGet(world, world[$internal].worldEntity, trait);
+         },
+ 
+         set<T extends Trait>(trait: T, value: TraitValue<ExtractSchema<T>> | SetTraitCallback<T>) {
++            ensureFlushedFor(world, world[$internal].worldEntity);
+             setTrait(world, world[$internal].worldEntity, trait, value, true);
+         },
+ 
+         destroy() {
++            ensureFlushedFor(world, world[$internal].worldEntity);
+             // Destroy world entity.
+             destroyEntity(world, world[$internal].worldEntity);
+             world[$internal].worldEntity = null!;
+@@ -126,6 +147,9 @@ export function createWorld(
+             lazyTraits = undefined;
+             const ctx = world[$internal];
+ 
++            // Flush any pending deferred commands.
++            flushAllScopes(world);
++
+             // Destroy all entities so any cleanup is done.
+             world.entities.forEach((entity) => {
+                 // Some relations may have caused the entity to be destroyed before
+@@ -154,6 +178,9 @@ export function createWorld(
+             ctx.dirtyMasks.clear();
+             ctx.changedMasks.clear();
+             ctx.trackedTraits.clear();
++            ctx.deferredScopes.length = 0;
++            ctx.subscriptionSuppress = 0;
++            ctx.deferredSinks = null;
+ 
+             // Create new world entity.
+             ctx.worldEntity = createEntity(world, IsExcluded);
+@@ -353,6 +380,21 @@ export function createWorld(
+         },
+     } as World;
+ 
++    // Deferred command buffer.
++    const deferred = {
++        spawn: (...traits: ConfigurableTrait[]) => deferredSpawn(world, ...traits),
++        destroy: (entity: Entity) => deferredDestroy(world, entity),
++        add: (entity: Entity, ...traits: ConfigurableTrait[]) => deferredAdd(world, entity, ...traits),
++        remove: (entity: Entity, ...traits: (Trait | RelationPair)[]) => deferredRemove(world, entity, ...traits),
++        addExclusive: (entity: Entity, ...pairs: RelationPair[]) => deferredAddExclusive(world, entity, ...pairs),
++        flush: () => flushScope(world),
++    } as Deferred;
++
++    Object.defineProperty(world, 'deferred', {
++        get: () => deferred,
++        enumerable: true,
++    });
++
+     // Read-only properties via getters
+     Object.defineProperty(world, 'id', {
+         get: () => id,
+diff --git a/packages/core/tests/deferred.test.ts b/packages/core/tests/deferred.test.ts
+new file mode 100644
+index 0000000..11db304
+--- /dev/null
++++ b/packages/core/tests/deferred.test.ts
+@@ -0,0 +1,311 @@
++import { beforeEach, describe, expect, it } from 'vitest';
++import { createWorld, relation, trait, universe } from '../src';
++
++describe('Deferred command buffer', () => {
++    const Position = trait({ x: 0, y: 0 });
++    const Velocity = trait({ x: 0, y: 0 });
++    const Name = trait({ value: '' });
++    const Likes = relation();
++    const ChildOf = relation({ autoDestroy: 'orphan', exclusive: true });
++
++    let world: ReturnType<typeof createWorld>;
++
++    beforeEach(() => {
++        universe.reset();
++        world = createWorld();
++    });
++
++    it('spawns an entity deferred until flush', () => {
++        const entity = world.deferred.spawn(Position({ x: 1, y: 2 }));
++
++        expect(world.has(entity)).toBe(true);
++        expect(entity.has(Position)).toBe(true); // would-be state
++
++        world.deferred.flush();
++
++        expect(world.has(entity)).toBe(true);
++        expect(entity.has(Position)).toBe(true);
++        expect(entity.get(Position)).toEqual({ x: 1, y: 2 });
++
++        world.destroy();
++    });
++
++    it('defers destruction until flush', () => {
++        const entity = world.spawn(Position({ x: 1 }));
++
++        world.deferred.destroy(entity);
++
++        expect(world.has(entity)).toBe(false); // would-be state
++
++        world.deferred.flush();
++
++        expect(world.has(entity)).toBe(false);
++
++        world.destroy();
++    });
++
++    it('throws on deferred destruction of the world entity', () => {
++        const worldEntity = world[Symbol.for('koota.internal')].worldEntity;
++        world.deferred.destroy(worldEntity);
++
++        expect(() => world.deferred.flush()).toThrow();
++
++        world.reset();
++        world.destroy();
++    });
++
++    it('defers trait addition until flush', () => {
++        const entity = world.spawn();
++
++        world.deferred.add(entity, Position({ x: 5 }));
++
++        expect(entity.has(Position)).toBe(true); // would-be state
++        expect(entity.get(Position)).toEqual({ x: 5, y: 0 });
++
++        world.deferred.flush();
++
++        expect(entity.has(Position)).toBe(true);
++        expect(entity.get(Position)).toEqual({ x: 5, y: 0 });
++
++        world.destroy();
++    });
++
++    it('defers trait removal until flush', () => {
++        const entity = world.spawn(Position({ x: 5 }));
++
++        world.deferred.remove(entity, Position);
++
++        expect(entity.has(Position)).toBe(false); // would-be state
++
++        world.deferred.flush();
++
++        expect(entity.has(Position)).toBe(false);
++
++        world.destroy();
++    });
++
++    it('executes commands in order with later values replacing earlier ones', () => {
++        const entity = world.spawn();
++
++        world.deferred.add(entity, Position({ x: 1 }));
++        world.deferred.add(entity, Velocity({ x: 2 }));
++        world.deferred.add(entity, Position({ x: 3 }));
++
++        world.deferred.flush();
++
++        expect(entity.get(Position)).toEqual({ x: 3, y: 0 });
++        expect(entity.get(Velocity)).toEqual({ x: 2, y: 0 });
++
++        world.destroy();
++    });
++
++    it('flushes on updateEach exit', () => {
++        world.spawn(Position({ x: 1 }));
++
++        world.query(Position).updateEach(([pos]) => {
++            world.deferred.add(world.entities[1], Velocity({ x: 10 }));
++        });
++
++        expect(world.entities[1].has(Velocity)).toBe(true);
++
++        world.destroy();
++    });
++
++    it('flushes on explicit flush', () => {
++        const entity = world.spawn();
++
++        world.deferred.add(entity, Velocity({ x: 3 }));
++        world.deferred.flush();
++
++        expect(entity.has(Velocity)).toBe(true);
++
++        world.destroy();
++    });
++
++    it('flushes on non-deferred mutation on an entity with pending commands', () => {
++        const entity = world.spawn();
++
++        world.deferred.add(entity, Velocity({ x: 3 }));
++        entity.set(Velocity, { x: 4, y: 0 });
++
++        expect(entity.get(Velocity)).toEqual({ x: 4, y: 0 });
++
++        world.destroy();
++    });
++
++    it('returns would-be has/get state while commands are pending', () => {
++        const entity = world.spawn();
++
++        world.deferred.add(entity, Position({ x: 7 }));
++
++        expect(entity.has(Position)).toBe(true);
++        expect(entity.get(Position)).toEqual({ x: 7, y: 0 });
++
++        world.deferred.flush();
++
++        world.destroy();
++    });
++
++    it('flushes inner scopes independently, preserving outer buffers', () => {
++        const outer = world.spawn(Position({ x: 1 }));
++        const inner = world.spawn();
++
++        world.deferred.add(outer, Name({ value: 'outer' })); // outer (base) scope
++
++        world.query(Position).updateEach(() => {
++            world.deferred.add(inner, Velocity({ x: 2 })); // inner scope
++            world.deferred.flush(); // flush inner scope only
++
++            expect(inner.has(Velocity)).toBe(true);
++            expect(outer.has(Name)).toBe(true); // would-be state
++
++            const outerTraits = world[Symbol.for('koota.internal')].entityTraits.get(outer)!;
++            expect(outerTraits.has(Name)).toBe(false); // outer buffer preserved
++        });
++
++        expect(outer.get(Name)).toEqual({ value: 'outer' }); // outer buffer flushed at exit
++
++        world.destroy();
++    });
++
++    it('silently skips commands on destroyed entities', () => {
++        const entity = world.spawn(Position({ x: 1 }));
++
++        world.deferred.destroy(entity);
++        world.deferred.add(entity, Velocity({ x: 2 }));
++
++        expect(() => world.deferred.flush()).not.toThrow();
++        expect(world.has(entity)).toBe(false);
++
++        world.destroy();
++    });
++
++    it('nullifies spawn-destroy pairs in the same buffer', () => {
++        const countBefore = world.entities.length;
++
++        const entity = world.deferred.spawn(Position({ x: 1 }));
++        world.deferred.destroy(entity);
++
++        world.deferred.flush();
++
++        expect(world.has(entity)).toBe(false);
++        expect(world.entities.length).toBe(countBefore);
++
++        world.destroy();
++    });
++
++    it('fires subscriptions once per pair based on state difference', () => {
++        const entity = world.spawn();
++        const target = world.spawn();
++
++        const adds: any[] = [];
++        world.onAdd(Likes, (e, t) => adds.push([e, t]));
++
++        world.deferred.add(entity, Likes(target));
++        world.deferred.add(entity, Likes(target)); // duplicate
++        world.deferred.flush();
++
++        expect(adds).toHaveLength(1);
++        expect(adds[0]).toEqual([entity, target]);
++
++        world.destroy();
++    });
++
++    it('does not fire subscriptions for net-zero add+remove', () => {
++        const entity = world.spawn();
++
++        const adds: any[] = [];
++        const removes: any[] = [];
++        world.onAdd(Position, (e) => adds.push(e));
++        world.onRemove(Position, (e) => removes.push(e));
++
++        world.deferred.add(entity, Position({ x: 1 }));
++        world.deferred.remove(entity, Position);
++        world.deferred.flush();
++
++        expect(adds).toHaveLength(0);
++        expect(removes).toHaveLength(0);
++
++        world.destroy();
++    });
++
++    it('fires change subscriptions once per flush', () => {
++        const entity = world.spawn(Position({ x: 1 }));
++
++        let changes = 0;
++        world.onChange(Position, () => changes++);
++
++        world.deferred.add(entity, Position({ x: 2 }));
++        world.deferred.add(entity, Position({ x: 3 }));
++        world.deferred.flush();
++
++        expect(changes).toBe(1);
++        expect(entity.get(Position)).toEqual({ x: 3, y: 0 });
++
++        world.destroy();
++    });
++
++    it('cascades autoDestroy relations respecting nullification', () => {
++        const parent = world.spawn();
++        const child = world.spawn(ChildOf(parent));
++
++        world.deferred.destroy(parent);
++        world.deferred.flush();
++
++        expect(world.has(child)).toBe(false);
++
++        world.destroy();
++    });
++
++    it('addExclusive replaces existing pairs', () => {
++        const targetA = world.spawn();
++        const targetB = world.spawn();
++        const entity = world.spawn(Likes(targetA), Likes(world.spawn()));
++
++        world.deferred.addExclusive(entity, Likes(targetB));
++        world.deferred.flush();
++
++        expect(entity.targetsFor(Likes)).toEqual([targetB]);
++
++        world.destroy();
++    });
++
++    it('addExclusive with wildcard clears all pairs', () => {
++        const targetA = world.spawn();
++        const targetB = world.spawn();
++        const entity = world.spawn(Likes(targetA), Likes(targetB));
++
++        world.deferred.addExclusive(entity, Likes('*'));
++        world.deferred.flush();
++
++        expect(entity.targetsFor(Likes)).toHaveLength(0);
++
++        world.destroy();
++    });
++
++    it('fires query subscriptions based on state difference', () => {
++        const entity = world.spawn();
++
++        const adds: any[] = [];
++        world.onQueryAdd([Position], (e) => adds.push(e));
++
++        world.deferred.add(entity, Position({ x: 1 }));
++        world.deferred.flush();
++
++        expect(adds).toHaveLength(1);
++        expect(adds[0]).toBe(entity);
++
++        world.destroy();
++    });
++
++    it('flushes on world.reset()', () => {
++        const entity = world.spawn(Position({ x: 1 }));
++        world.deferred.destroy(entity);
++
++        world.reset();
++
++        expect(world.entities.length).toBe(1); // world entity only
++
++        world.destroy();
++    });
++});

@@ -1,0 +1,488 @@
+diff --git a/tomlkit/__init__.py b/tomlkit/__init__.py
+index 7f3e374..3f4c1ec 100644
+--- a/tomlkit/__init__.py
++++ b/tomlkit/__init__.py
+@@ -1,3 +1,7 @@
++from tomlkit.convert import to_dotted_keys
++from tomlkit.convert import to_inline_table
++from tomlkit.convert import to_standard_table
++from tomlkit.convert import to_super_table
+ from tomlkit.api import TOMLDocument
+ from tomlkit.api import aot
+ from tomlkit.api import array
+@@ -25,11 +29,17 @@ from tomlkit.api import time
+ from tomlkit.api import unregister_encoder
+ from tomlkit.api import value
+ from tomlkit.api import ws
++from tomlkit.exceptions import ConversionError
+ 
+ 
+ __version__ = "0.14.0"
+ __all__ = [
+     "TOMLDocument",
++    "ConversionError",
++    "to_dotted_keys",
++    "to_inline_table",
++    "to_standard_table",
++    "to_super_table",
+     "aot",
+     "array",
+     "boolean",
+diff --git a/tomlkit/convert.py b/tomlkit/convert.py
+new file mode 100644
+index 0000000..227cd62
+--- /dev/null
++++ b/tomlkit/convert.py
+@@ -0,0 +1,436 @@
++"""Bidirectional conversion between standard tables, inline tables and dotted keys.
++
++All conversion functions mutate the given document in place and return the
++same document instance.
++"""
++
++from __future__ import annotations
++
++import copy
++
++from tomlkit.container import Container
++from tomlkit.exceptions import ConversionError
++from tomlkit.exceptions import NonExistentKey
++from tomlkit.items import AoT
++from tomlkit.items import Array
++from tomlkit.items import Comment
++from tomlkit.items import InlineTable
++from tomlkit.items import SingleKey
++from tomlkit.items import Table
++from tomlkit.items import Trivia
++
++
++# ---------------------------------------------------------------------------
++# Helpers
++
++
++def _resolve(doc, key_path):
++    """Resolve a dotted key path.
++
++    Returns ``(parent_container, key, target, index, parent_item)``. Raises
++    :class:`ConversionError` when the key does not exist or an intermediate
++    segment is not a table.
++    """
++    parts = key_path.split(".")
++    container = doc
++    parent_item = None
++    for part in parts[:-1]:
++        try:
++            item = container.item(part)
++        except NonExistentKey:
++            raise ConversionError(f'Key "{part}" does not exist', key_path) from None
++        if not isinstance(item, (Table, InlineTable)):
++            raise ConversionError(f'Key "{part}" is not a table', key_path)
++        container = item.value
++        parent_item = item
++    key = SingleKey(parts[-1])
++    try:
++        target = container.item(key)
++    except NonExistentKey:
++        raise ConversionError(f'Key "{parts[-1]}" does not exist', key_path) from None
++    index = container._map.get(key)
++    if isinstance(index, tuple):
++        index = index[-1]
++    return container, key, target, index, parent_item
++
++
++def _map_set(container, key, index):
++    existing = container._map.get(key)
++    if existing is None:
++        container._map[key] = index
++    elif isinstance(existing, tuple):
++        container._map[key] = (*existing, index)
++    else:
++        container._map[key] = (existing, index)
++
++
++def _map_delete(container, key, index):
++    existing = container._map.get(key)
++    if existing is None:
++        return
++    if isinstance(existing, tuple):
++        new = tuple(i for i in existing if i != index)
++        if new:
++            container._map[key] = new[0] if len(new) == 1 else new
++        else:
++            del container._map[key]
++            dict.__delitem__(container, key.key)
++    else:
++        del container._map[key]
++        dict.__delitem__(container, key.key)
++
++
++def _drop_table_key(container, key):
++    container._table_keys = [k for k in container._table_keys if k != key]
++
++
++def _insert_entries(container, index, new_entries):
++    for k, v in list(container._map.items()):
++        if isinstance(v, tuple):
++            container._map[k] = tuple(i + 1 if i >= index else i for i in v)
++        elif v >= index:
++            container._map[k] = v + 1
++    for off, (k, v) in enumerate(new_entries):
++        container._body.insert(index + off, (k, v))
++    for off, (k, v) in enumerate(new_entries):
++        if k is None:
++            continue
++        idx = index + off
++        _map_set(container, k, idx)
++        dict.__setitem__(container, k.key, v.value)
++        if isinstance(v, Table):
++            container._table_keys.append(k)
++
++
++def _delete_entry(container, index):
++    key, _ = container._body[index]
++    del container._body[index]
++    if key is not None:
++        _map_delete(container, key, index)
++        _drop_table_key(container, key)
++    for k, v in list(container._map.items()):
++        if isinstance(v, tuple):
++            container._map[k] = tuple(i - 1 if i > index else i for i in v)
++        elif v > index:
++            container._map[k] = v - 1
++
++
++def _replace_body_entry(container, index, key, new_item):
++    container._body[index] = (key, new_item)
++    dict.__setitem__(container, key.key, new_item.value)
++    _drop_table_key(container, key)
++    if isinstance(new_item, Table):
++        container._table_keys.append(key)
++
++
++def _has_aot_descendant(container):
++    for _, v in container.body:
++        if isinstance(v, AoT):
++            return True
++        if isinstance(v, (Table, InlineTable)):
++            if _has_aot_descendant(v.value):
++                return True
++        elif isinstance(v, Array):
++            for item in v:
++                if isinstance(item, AoT):
++                    return True
++    return False
++
++
++def _table_to_inline(table):
++    """Convert a Table to an InlineTable (recursively), in place."""
++    items = []
++    for k, v in table.value.body:
++        if k is None:
++            continue
++        if isinstance(v, Table):
++            v = _table_to_inline(v)
++        items.append((k, v))
++    trivia = Trivia(
++        indent="",
++        comment_ws=table.trivia.comment_ws,
++        comment=table.trivia.comment,
++        trail="\n",
++    )
++    new = InlineTable(Container(True), trivia, new=False)
++    for k, v in items:
++        if not k.sep:
++            k.sep = " = "
++        new.append(k, v)
++    return new
++
++
++def _inline_to_table(inline, key_name=None):
++    """Convert an InlineTable to a Table (recursively)."""
++    new_value = Container(True)
++    scalar_items = []
++    table_items = []
++    for k, v in inline.value._body:
++        if k is None:
++            continue
++        if isinstance(v, InlineTable):
++            v = _inline_to_table(v)
++            k = SingleKey(k.key, k.t)
++        else:
++            k = SingleKey(k.key, k.t)
++        if hasattr(v, "trivia") and not v.trivia.trail:
++            v.trivia.trail = "\n"
++        if isinstance(v, Table):
++            table_items.append((k, v))
++        else:
++            scalar_items.append((k, v))
++    for k, v in scalar_items:
++        new_value.append(k, v, validate=False)
++    for k, v in table_items:
++        new_value.append(k, v, validate=False)
++    trivia = Trivia(
++        indent="",
++        comment_ws=inline.trivia.comment_ws,
++        comment=inline.trivia.comment,
++        trail="\n",
++    )
++    return Table(new_value, trivia, False, name=key_name)
++
++
++def _entry_dotted_path(key, item):
++    """Return the dotted path segments of a super-table body entry."""
++    parts = [key.key]
++    current = item
++    while True:
++        real = [(k, v) for k, v in current.value.body if k is not None]
++        if not real:
++            break
++        k, v = real[0]
++        parts.append(k.key)
++        if isinstance(v, Table):
++            current = v
++        else:
++            break
++    return parts
++
++
++def _extract_leaf(item):
++    """Return the ``(last_key, leaf_value)`` of a super-table body entry."""
++    current = item
++    while True:
++        real = [(k, v) for k, v in current.value.body if k is not None]
++        if not real:
++            return None, None
++        k, v = real[0]
++        if isinstance(v, Table):
++            current = v
++            continue
++        return k, v
++
++
++def _build_dotted_chain(relative_parts, leaf_key, value):
++    """Build a super-table chain for the given relative path + leaf value."""
++    table = Table(Container(True), Trivia(), False, is_super_table=True)
++    current = table
++    for i, part in enumerate(relative_parts):
++        is_last = i == len(relative_parts) - 1
++        if is_last:
++            last = copy.copy(leaf_key)
++            if not last.sep:
++                last.sep = " = "
++            current.append(last, value)
++        else:
++            mid = SingleKey(part)
++            mid._dotted = True
++            new_table = Table(Container(True), Trivia(), False, is_super_table=True)
++            current.append(mid, new_table)
++            current = new_table
++    return table
++
++
++def _insert_remaining(container_table, remaining, leaf_key, leaf_value):
++    """Insert the remaining path of a match into a (nested) table body."""
++    if len(remaining) == 1:
++        container_table.append(leaf_key, leaf_value)
++        return
++    r0 = remaining[0]
++    sub = Table(Container(True), Trivia(), False, name=r0)
++    _insert_remaining(sub, remaining[1:], leaf_key, leaf_value)
++    container_table.append(SingleKey(r0), sub)
++
++
++def _build_prefix_chain(parts, new_table):
++    """Build the doc-level super-table chain wrapping the new table."""
++    current = new_table
++    for i in range(len(parts) - 2, -1, -1):
++        part = parts[i]
++        child_key = SingleKey(parts[i + 1])
++        parent = Table(Container(True), Trivia(), False, is_super_table=True, name=part)
++        parent._value.append(child_key, current, validate=False)
++        current = parent
++    return current
++
++
++# ---------------------------------------------------------------------------
++# Conversion functions
++
++
++def to_inline_table(key_path, doc):
++    """Convert a standard Table into an InlineTable."""
++    container, key, target, index, _ = _resolve(doc, key_path)
++    if isinstance(target, InlineTable):
++        return doc
++    if not isinstance(target, Table):
++        raise ConversionError(f'Key "{key_path}" is not a table', key_path)
++    if _has_aot_descendant(target.value):
++        raise ConversionError(
++            f'Key "{key_path}" contains an array of tables', key_path
++        )
++    new = _table_to_inline(target)
++    _replace_body_entry(container, index, key, new)
++    return doc
++
++
++def to_standard_table(key_path, doc):
++    """Convert an InlineTable into a [header] Table."""
++    container, key, target, index, parent_item = _resolve(doc, key_path)
++    if isinstance(target, Table):
++        return doc
++    if not isinstance(target, InlineTable):
++        raise ConversionError(f'Key "{key_path}" is not an inline table', key_path)
++    if parent_item is not None and isinstance(parent_item, InlineTable):
++        raise ConversionError(
++            f'Key "{key_path}" is nested inside an inline table', key_path
++        )
++    new = _inline_to_table(target, key_name=key.key)
++    _replace_body_entry(container, index, key, new)
++    return doc
++
++
++def to_dotted_keys(key_path, doc, max_depth=None):
++    """Flatten a Table or InlineTable into dotted-key assignments."""
++    container, key, target, index, _ = _resolve(doc, key_path)
++    if not isinstance(target, (Table, InlineTable)):
++        raise ConversionError(f'Key "{key_path}" is not a table', key_path)
++    if _has_aot_descendant(target.value):
++        raise ConversionError(
++            f'Key "{key_path}" contains an array of tables', key_path
++        )
++
++    parts = key_path.split(".")
++    root_key = copy.copy(key)
++    root_key._dotted = True
++
++    collected = []
++
++    def _collect(body, prefix, depth, in_inline):
++        for k, v in body:
++            if k is None:
++                # Drop separator whitespace/comments inside an inline table
++                if not in_inline:
++                    collected.append(("standalone", v))
++                continue
++            if isinstance(v, (Table, InlineTable)):
++                if max_depth is None or depth < max_depth:
++                    _collect(v.value.body, [*prefix, k.key], depth + 1, isinstance(v, InlineTable))
++                    continue
++                if isinstance(v, Table):
++                    collected.append(("table", (copy.copy(k), v)))
++                else:
++                    collected.append(("leaf", ([*prefix, k.key], copy.copy(k), v)))
++                continue
++            collected.append(("leaf", ([*prefix, k.key], copy.copy(k), v)))
++
++    _collect(target.value.body, parts, 1, isinstance(target, InlineTable))
++
++    new_entries = []
++    if target.trivia.comment:
++        new_entries.append((
++            None,
++            Comment(Trivia(indent="", comment_ws=target.trivia.comment_ws,
++                           comment=target.trivia.comment, trail="\n")),
++        ))
++
++    for kind, payload in collected:
++        if kind == "standalone":
++            new_entries.append((None, payload))
++            continue
++        if kind == "table":
++            k, nested = payload
++            chain = _build_dotted_chain([k.key], k, nested)
++            new_entries.append((root_key, chain))
++            continue
++        parts_, leaf_key, value = payload
++        if hasattr(value, "trivia") and not value.trivia.trail:
++            value.trivia.trail = "\n"
++        chain = _build_dotted_chain(parts_[len(parts):], leaf_key, value)
++        new_entries.append((root_key, chain))
++
++    if not new_entries:
++        return doc
++
++    _delete_entry(container, index)
++    _insert_entries(container, index, new_entries)
++    return doc
++
++
++def to_super_table(dotted_prefix, doc):
++    """Group DottedKey entries sharing the prefix into a new [prefix] Table."""
++    parts = dotted_prefix.split(".")
++
++    matches = []
++    for i, (k, v) in enumerate(doc._body):
++        if k is None or not isinstance(k, SingleKey) or not k.is_dotted():
++            continue
++        if not isinstance(v, Table):
++            continue
++        path = _entry_dotted_path(k, v)
++        if path[: len(parts)] != parts:
++            continue
++        remaining = path[len(parts):]
++        if not remaining:
++            # Match sits exactly at the prefix level; cannot be grouped into a table
++            continue
++        matches.append((i, path, v, remaining))
++
++    if not matches:
++        raise ConversionError(
++            f'No entries found for prefix "{dotted_prefix}"', dotted_prefix
++        )
++
++    first_i = matches[0][0]
++    comment_item = None
++    if first_i > 0:
++        pk, pv = doc._body[first_i - 1]
++        if pk is None and isinstance(pv, Comment):
++            comment_item = pv
++
++    # Build the new table content (remaining path after the prefix)
++    new_value = Container(True)
++    for _, _, v, remaining in matches:
++        leaf_key, leaf_value = _extract_leaf(v)
++        _insert_remaining(new_value, remaining, leaf_key, leaf_value)
++
++    comment = comment_item.trivia.comment if comment_item is not None else ""
++    comment_ws = "  " if comment_item is not None else ""
++
++    new_table = Table(
++        new_value,
++        Trivia(indent="", comment_ws=comment_ws, comment=comment, trail="\n"),
++        False,
++        name=parts[-1],
++    )
++    new_table.display_name = dotted_prefix
++
++    chain = _build_prefix_chain(parts, new_table)
++    root_key = SingleKey(parts[0])
++    new_entries = [(root_key, chain)]
++
++    # Remove matched entries (and the migrated comment entry)
++    indices = {i for i, _, _, _ in matches}
++    if comment_item is not None:
++        indices.add(first_i - 1)
++
++    last_i = matches[-1][0]
++    insert_index = sum(1 for i in range(len(doc._body)) if i not in indices and i < last_i)
++
++    for i in sorted(indices, reverse=True):
++        _delete_entry(doc, i)
++
++    _insert_entries(doc, insert_index, new_entries)
++    return doc
+diff --git a/tomlkit/exceptions.py b/tomlkit/exceptions.py
+index e4e85a2..0bda85d 100644
+--- a/tomlkit/exceptions.py
++++ b/tomlkit/exceptions.py
+@@ -232,3 +232,11 @@ class ConvertError(TypeError, ValueError, TOMLKitError):
+     It should be a TypeError, but due to historical reasons
+     it needs to subclass ValueError as well.
+     """
++
++
++class ConversionError(TOMLKitError):
++    """Raised when a table cannot be converted to another representation."""
++
++    def __init__(self, message: str, key_path: str | None = None) -> None:
++        self.key_path = key_path
++        super().__init__(message)

@@ -1,0 +1,773 @@
+diff --git a/.gitignore b/.gitignore
+index 0ec272f..8862bf9 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -11,3 +11,4 @@ vulture.egg-info/
+ .tox/
+ .venv/
+ .vscode/
++.vulture-cache/
+diff --git a/tests/test_config.py b/tests/test_config.py
+index 6209fa1..576de07 100644
+--- a/tests/test_config.py
++++ b/tests/test_config.py
+@@ -171,6 +171,9 @@ def test_config_merging():
+         min_confidence=20,
+         sort_by_size=True,
+         verbose=True,
++        cache=False,
++        cache_clear=False,
++        cache_dir=".vulture-cache/",
+     )
+     assert result == expected
+ 
+diff --git a/vulture/cache.py b/vulture/cache.py
+new file mode 100644
+index 0000000..efec0b2
+--- /dev/null
++++ b/vulture/cache.py
+@@ -0,0 +1,220 @@
++"""
++Incremental caching support for vulture.
++
++The cache lives in a directory (default ``.vulture-cache/``) and contains a
++``cache.json`` file holding the per-module analysis results. A SHA-256 hash of
++``cache.json`` is stored in ``cache.json.meta`` and verified on load. A backup
++of the cache (``cache.json.bak``) is written alongside it on every save.
++"""
++
++import hashlib
++import importlib
++import importlib.metadata
++import json
++import os
++import sys
++import uuid
++from pathlib import Path
++
++__version__ = "1"
++
++CACHE_FILE_NAME = "cache.json"
++CACHE_META_FILE_NAME = "cache.json.meta"
++CACHE_BAK_FILE_NAME = "cache.json.bak"
++CACHE_LOCK_FILE_NAME = "cache.json.lock"
++
++
++def normalize_path(path):
++    """
++    Normalize a file path.
++
++    Resolves ``path`` to an absolute path; on Windows, the result is
++    case-insensitive (lowercased).
++    """
++    return os.path.normcase(str(Path(path).expanduser().resolve()))
++
++
++def get_cache_path(cache_dir):
++    """Return the path to the main cache file inside ``cache_dir``."""
++    return Path(cache_dir) / CACHE_FILE_NAME
++
++
++def _vulture_version():
++    try:
++        return importlib.metadata.version("vulture")
++    except importlib.metadata.PackageNotFoundError:
++        return "unknown"
++
++
++def runtime_signature():
++    """Return the runtime signature that cache entries depend on."""
++    return {
++        "cache_version": __version__,
++        "sys_version": sys.version,
++        "vulture_version": _vulture_version(),
++    }
++
++
++def _meta_path(cache_dir):
++    return Path(cache_dir) / CACHE_META_FILE_NAME
++
++
++def _backup_path(cache_dir):
++    return Path(cache_dir) / CACHE_BAK_FILE_NAME
++
++
++def _lock_path(cache_dir):
++    return Path(cache_dir) / CACHE_LOCK_FILE_NAME
++
++
++def _warn_corrupt(cache_dir):
++    print(
++        f"Warning: cache is corrupted or unreadable: "
++        f"{get_cache_path(cache_dir)}",
++        file=sys.stderr,
++    )
++
++
++def load_cache(cache_dir, cache_settings=None):
++    """
++    Load the cache from ``cache_dir``.
++
++    Returns the cache data dict, or ``None`` if the cache is missing,
++    invalid (signature/settings mismatch) or corrupt/unreadable. On
++    corruption, a warning is printed to stderr.
++    """
++    cache_path = get_cache_path(cache_dir)
++    meta_path = _meta_path(cache_dir)
++
++    if not cache_path.exists():
++        # Missing cache: silent full scan.
++        return None
++
++    try:
++        with open(meta_path, "r", encoding="utf-8") as meta_file:
++            meta = json.load(meta_file)
++        expected_sha = meta["sha256"]
++    except Exception:
++        _warn_corrupt(cache_dir)
++        return None
++
++    try:
++        raw = cache_path.read_bytes()
++    except Exception:
++        _warn_corrupt(cache_dir)
++        return None
++
++    try:
++        if hashlib.sha256(raw).hexdigest() != expected_sha:
++            raise ValueError("checksum mismatch")
++        data = json.loads(raw)
++    except Exception:
++        _warn_corrupt(cache_dir)
++        return None
++
++    if not isinstance(data, dict):
++        _warn_corrupt(cache_dir)
++        return None
++
++    if data.get("signature") != runtime_signature():
++        # Runtime signature changed: silently invalidate the cache.
++        return None
++
++    if data.get("settings") != (cache_settings or {}):
++        # Settings changed: silently invalidate the cache.
++        return None
++
++    modules = data.get("modules")
++    if not isinstance(modules, dict):
++        _warn_corrupt(cache_dir)
++        return None
++
++    return data
++
++
++def _atomic_write(path, raw):
++    tmp_path = Path(str(path) + f".{os.getpid()}.{uuid.uuid4().hex}.tmp")
++    try:
++        with open(tmp_path, "wb") as tmp_file:
++            tmp_file.write(raw)
++        os.replace(tmp_path, path)
++    except BaseException:
++        try:
++            tmp_path.unlink()
++        except Exception:
++            pass
++        raise
++
++
++def _acquire_lock(cache_dir):
++    """Acquire a lock file around cache writes (best effort)."""
++    lock_path = _lock_path(cache_dir)
++    try:
++        lock_file = open(lock_path, "a")
++    except OSError:
++        return None, None
++    try:
++        import fcntl
++
++        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
++    except Exception:
++        # Best effort: atomic writes still prevent torn files.
++        pass
++    return lock_path, lock_file
++
++
++def _release_lock(lock_file):
++    if lock_file is None:
++        return
++    try:
++        import fcntl
++
++        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
++    except Exception:
++        pass
++    try:
++        lock_file.close()
++    except Exception:
++        pass
++
++
++def save_cache(cache_dir, data):
++    """
++    Atomically save ``data`` to the cache directory.
++
++    Writes ``cache.json``, a backup (``cache.json.bak``) and a metadata hash
++    file (``cache.json.meta``) containing the SHA-256 checksum of
++    ``cache.json``.
++    """
++    cache_dir = Path(cache_dir)
++    cache_dir.mkdir(parents=True, exist_ok=True)
++
++    raw = json.dumps(data, sort_keys=True).encode("utf-8")
++    sha = hashlib.sha256(raw).hexdigest()
++
++    _, lock_file = _acquire_lock(cache_dir)
++    try:
++        cache_path = get_cache_path(cache_dir)
++        _atomic_write(cache_path, raw)
++        _atomic_write(_backup_path(cache_dir), raw)
++        meta_raw = json.dumps({"sha256": sha}).encode("utf-8")
++        _atomic_write(_meta_path(cache_dir), meta_raw)
++    finally:
++        _release_lock(lock_file)
++
++
++def clear_cache(cache_dir):
++    """Remove all contents of ``cache_dir`` (leaving the directory itself)."""
++    cache_dir = Path(cache_dir)
++    if not cache_dir.is_dir():
++        return
++    for child in cache_dir.iterdir():
++        try:
++            if child.is_dir() and not child.is_symlink():
++                import shutil
++
++                shutil.rmtree(child)
++            else:
++                child.unlink()
++        except Exception:
++            pass
+diff --git a/vulture/config.py b/vulture/config.py
+index 28f0ee5..ee271c8 100644
+--- a/vulture/config.py
++++ b/vulture/config.py
+@@ -24,6 +24,9 @@ DEFAULTS = {
+     "make_whitelist": False,
+     "sort_by_size": False,
+     "verbose": False,
++    "cache": False,
++    "cache_clear": False,
++    "cache_dir": ".vulture-cache/",
+ }
+ 
+ 
+@@ -160,6 +163,25 @@ def _parse_args(args=None):
+         default=missing,
+         help="Sort unused functions and classes by their lines of code.",
+     )
++    parser.add_argument(
++        "--cache",
++        action="store_true",
++        default=missing,
++        help="Enable caching of analysis results (stored in --cache-dir).",
++    )
++    parser.add_argument(
++        "--cache-clear",
++        action="store_true",
++        default=missing,
++        help="Remove all contents of the cache directory before running.",
++    )
++    parser.add_argument(
++        "--cache-dir",
++        type=str,
++        metavar="PATH",
++        default=missing,
++        help="Directory where the cache is stored (default: .vulture-cache/).",
++    )
+     parser.add_argument(
+         "--config",
+         type=str,
+diff --git a/vulture/core.py b/vulture/core.py
+index ff354d4..41a0333 100644
+--- a/vulture/core.py
++++ b/vulture/core.py
+@@ -1,4 +1,5 @@
+ import ast
++import hashlib
+ import pkgutil
+ import re
+ import string
+@@ -8,6 +9,13 @@ from functools import partial
+ from pathlib import Path
+ 
+ from vulture import lines, noqa, utils
++from vulture.cache import (
++    clear_cache,
++    load_cache,
++    normalize_path,
++    runtime_signature,
++    save_cache,
++)
+ from vulture.config import InputError, make_config
+ from vulture.reachability import Reachability
+ from vulture.utils import ExitCode
+@@ -113,6 +121,179 @@ def _ignore_variable(filename, varname):
+     )
+ 
+ 
++
++
++_DEFINED_COLLECTIONS = (
++    "defined_attrs",
++    "defined_classes",
++    "defined_funcs",
++    "defined_imports",
++    "defined_methods",
++    "defined_props",
++    "defined_vars",
++)
++
++
++def _item_to_dict(item):
++    return {
++        "name": item.name,
++        "typ": item.typ,
++        "filename": normalize_path(item.filename),
++        "first_lineno": item.first_lineno,
++        "last_lineno": item.last_lineno,
++        "message": item.message,
++        "confidence": item.confidence,
++    }
++
++
++def _item_from_dict(data):
++    return Item(
++        data["name"],
++        data["typ"],
++        Path(data["filename"]),
++        data["first_lineno"],
++        data["last_lineno"],
++        message=data.get("message", ""),
++        confidence=data.get("confidence", DEFAULT_CONFIDENCE),
++    )
++
++
++def _hash_file(path):
++    try:
++        with open(path, "rb") as f:
++            return hashlib.sha256(f.read()).hexdigest()
++    except OSError:
++        return None
++
++
++def _common_root(modules):
++    modules = [Path(module) for module in modules]
++    if not modules:
++        return Path()
++    root = modules[0].resolve().parent
++    for module in modules[1:]:
++        pp = module.resolve()
++        while root not in pp.parents and root != pp.parent:
++            root = root.parent
++    return root
++
++
++def _dotted_name(module, root):
++    rel = Path(module).resolve().relative_to(root)
++    parts = list(rel.parts)
++    parts[-1] = parts[-1][:-3] if parts[-1].endswith(".py") else parts[-1]
++    if parts and parts[-1] == "__init__":
++        parts.pop()
++    return ".".join(parts)
++
++
++def _module_by_dotted(modules, root):
++    result = {}
++    for module in modules:
++        try:
++            dotted = _dotted_name(module, root)
++        except ValueError:
++            continue
++        result[dotted] = normalize_path(module)
++    return result
++
++
++def _resolve_import(dotted, module_by_dotted, local):
++    if dotted in module_by_dotted:
++        local.add(module_by_dotted[dotted])
++
++
++def _parse_imports(module, root, module_by_dotted):
++    """
++    Return ``(local_imports, import_names)`` for ``module``.
++
++    ``local_imports`` is a sorted list of normalized paths of the scanned
++    modules imported by ``module``. ``import_names`` is a sorted list of
++    top-level module names imported by ``module``.
++    """
++    try:
++        content = utils.read_file(module)
++    except utils.VultureInputException:
++        return [], []
++    try:
++        tree = ast.parse(content)
++    except Exception:
++        return [], []
++
++    local = set()
++    import_names = set()
++    try:
++        module_dotted = _dotted_name(module, root)
++    except ValueError:
++        module_dotted = ""
++
++    for node in ast.walk(tree):
++        if isinstance(node, ast.Import):
++            for alias in node.names:
++                import_names.add(alias.name.split(".")[0])
++                _resolve_import(alias.name, module_by_dotted, local)
++        elif isinstance(node, ast.ImportFrom):
++            if node.level:
++                # Relative import: resolve against the module's directory.
++                base_parts = module_dotted.split(".") if module_dotted else []
++                if base_parts:
++                    base_parts = base_parts[:-1]  # drop the file stem
++                for _ in range(node.level - 1):
++                    base_parts = base_parts[:-1] if base_parts else []
++                base_dotted = ".".join(base_parts)
++                if node.module:
++                    target = (
++                        f"{base_dotted}.{node.module}"
++                        if base_dotted
++                        else node.module
++                    )
++                    _resolve_import(target, module_by_dotted, local)
++                else:
++                    for alias in node.names:
++                        target = (
++                            f"{base_dotted}.{alias.name}"
++                            if base_dotted
++                            else alias.name
++                        )
++                        _resolve_import(target, module_by_dotted, local)
++            else:
++                if node.module:
++                    import_names.add(node.module.split(".")[0])
++                    _resolve_import(node.module, module_by_dotted, local)
++                    for alias in node.names:
++                        target = f"{node.module}.{alias.name}"
++                        _resolve_import(target, module_by_dotted, local)
++
++    return sorted(local), sorted(import_names)
++
++
++def _whitelist_hashes():
++    """Return a dict of whitelist file name -> SHA-256 of its contents."""
++    hashes = {}
++    try:
++        import importlib.resources
++
++        whitelist_dir = Path(
++            importlib.resources.files("vulture") / "whitelists"
++        )
++        for file in sorted(whitelist_dir.glob("*_whitelist.py")):
++            try:
++                with open(file, "rb") as f:
++                    hashes[file.name] = hashlib.sha256(f.read()).hexdigest()
++            except OSError:
++                continue
++    except Exception:
++        pass
++    return hashes
++
++
++def _whitelist_module_name(file_name):
++    suffix = "_whitelist.py"
++    if file_name.endswith(suffix):
++        return file_name[: -len(suffix)]
++    return file_name
++
++
+ class Item:
+     """
+     Hold the name, type and location of defined code.
+@@ -191,7 +372,12 @@ class Vulture(ast.NodeVisitor):
+     """Find dead code."""
+ 
+     def __init__(
+-        self, verbose=False, ignore_names=None, ignore_decorators=None
++        self,
++        verbose=False,
++        ignore_names=None,
++        ignore_decorators=None,
++        cache_dir=None,
++        cache_settings=None,
+     ):
+         self.verbose = verbose
+ 
+@@ -217,6 +403,10 @@ class Vulture(ast.NodeVisitor):
+         self.exit_code = ExitCode.NoDeadCode
+         self.noqa_lines = {}
+ 
++        self.cache_dir = cache_dir
++        self.cache_settings = cache_settings
++        self._cache_stats = {"scanned": set(), "reused": set()}
++
+         report = partial(
+             self._define,
+             collection=self.unreachable_code,
+@@ -277,40 +467,203 @@ class Vulture(ast.NodeVisitor):
+ 
+         paths = [Path(path) for path in paths]
+ 
++        modules = []
+         for module in utils.get_modules(paths):
+             if exclude_path(module):
+                 self._log("Excluded:", module)
+                 continue
+-
+-            self._log("Scanning:", module)
+-            try:
+-                module_string = utils.read_file(module)
+-            except utils.VultureInputException as err:
+-                self._log(
+-                    f"Error: Could not read file {module} - {err}\n"
+-                    f"Try to change the encoding to UTF-8.",
+-                    file=sys.stderr,
+-                    force=True,
++            modules.append(module)
++
++        # Load the cache (if any).
++        cache = None
++        if self.cache_dir:
++            cache = load_cache(self.cache_dir, self.cache_settings)
++        cache_modules = (cache or {}).get("modules", {}) if cache else {}
++        cache_whitelists = (cache or {}).get("whitelists", {}) if cache else {}
++
++        root = _common_root(modules)
++        module_by_dotted = _module_by_dotted(modules, root)
++
++        # Determine which modules are changed or new.
++        import_map = {}
++        import_names_map = {}
++        parsed_imports = {}
++        changed_keys = set()
++        for module in modules:
++            key = normalize_path(module)
++            entry = cache_modules.get(key)
++            current_hash = _hash_file(module)
++            if entry is None or entry.get("hash") != current_hash:
++                changed_keys.add(key)
++                local_imports, import_names = _parse_imports(
++                    module, root, module_by_dotted
+                 )
+-                self.exit_code = ExitCode.InvalidInput
++                import_map[key] = local_imports
++                import_names_map[key] = set(import_names)
++                parsed_imports[key] = (local_imports, import_names)
+             else:
+-                self.scan(module_string, filename=module)
++                import_map[key] = entry.get("imports", [])
++                import_names_map[key] = set(entry.get("import_names", []))
++
++        # Whitelist file changes invalidate affected modules.
++        whitelist_hashes = _whitelist_hashes()
++        for file_name, current_hash in whitelist_hashes.items():
++            if cache_whitelists.get(file_name) != current_hash:
++                module_name = _whitelist_module_name(file_name)
++                for module in modules:
++                    key = normalize_path(module)
++                    if module_name in import_names_map[key]:
++                        changed_keys.add(key)
++        # Also re-analyze modules whose whitelisted import set grew/shrank.
++        for file_name, current_hash in cache_whitelists.items():
++            if file_name not in whitelist_hashes:
++                module_name = _whitelist_module_name(file_name)
++                for module in modules:
++                    key = normalize_path(module)
++                    if module_name in import_names_map[key]:
++                        changed_keys.add(key)
++
++        # Dependency closure: files that transitively import changed files.
++        importers = {}
++        for key, imports in import_map.items():
++            for imp in imports:
++                importers.setdefault(imp, set()).add(key)
++        worklist = list(changed_keys)
++        seen = set(changed_keys)
++        while worklist:
++            current = worklist.pop()
++            for importer in importers.get(current, set()):
++                if importer not in seen:
++                    seen.add(importer)
++                    worklist.append(importer)
++
++        # Scan changed modules, reuse unchanged modules.
++        entries = {}
++        self._cache_stats = {"scanned": set(), "reused": set()}
++        try:
++            for module in modules:
++                key = normalize_path(module)
++                entry = cache_modules.get(key)
++                if key not in seen and entry is not None:
++                    self._restore_from_cache(entry, module)
++                    self._cache_stats["reused"].add(key)
++                    entries[key] = entry
++                else:
++                    self._log("Scanning:", module)
++                    captured = self._scan_and_capture(
++                        module,
++                        parsed_imports.get(key),
++                        root,
++                        module_by_dotted,
++                    )
++                    self._cache_stats["scanned"].add(key)
++                    if captured is not None:
++                        entries[key] = captured
++
++            # Whitelist scanning.
++            unique_imports = {item.name for item in self.defined_imports}
++            for import_name in unique_imports:
++                path = Path("whitelists") / (import_name + "_whitelist.py")
++                if exclude_path(path):
++                    self._log("Excluded whitelist:", path)
++                else:
++                    try:
++                        module_data = pkgutil.get_data("vulture", str(path))
++                        self._log("Included whitelist:", path)
++                    except OSError:
++                        # Most imported modules don't have a whitelist.
++                        continue
++                    assert module_data is not None
++                    module_string = module_data.decode("utf-8")
++                    self.scan(module_string, filename=path)
++        except KeyboardInterrupt:
++            if self.cache_dir:
++                save_cache(
++                    self.cache_dir,
++                    self._cache_data(entries, whitelist_hashes),
++                )
++            raise
+ 
+-        unique_imports = {item.name for item in self.defined_imports}
+-        for import_name in unique_imports:
+-            path = Path("whitelists") / (import_name + "_whitelist.py")
+-            if exclude_path(path):
+-                self._log("Excluded whitelist:", path)
+-            else:
+-                try:
+-                    module_data = pkgutil.get_data("vulture", str(path))
+-                    self._log("Included whitelist:", path)
+-                except OSError:
+-                    # Most imported modules don't have a whitelist.
+-                    continue
+-                assert module_data is not None
+-                module_string = module_data.decode("utf-8")
+-                self.scan(module_string, filename=path)
++        if self.cache_dir:
++            save_cache(
++                self.cache_dir, self._cache_data(entries, whitelist_hashes)
++            )
++
++    def _cache_data(self, entries, whitelist_hashes):
++        return {
++            "signature": runtime_signature(),
++            "settings": self.cache_settings or {},
++            "whitelists": whitelist_hashes,
++            "modules": entries,
++        }
++
++    def _scan_and_capture(
++        self, module, parsed_imports=None, root=None, module_by_dotted=None
++    ):
++        current_hash = _hash_file(module)
++        try:
++            module_string = utils.read_file(module)
++        except utils.VultureInputException as err:
++            self._log(
++                f"Error: Could not read file {module} - {err}\n"
++                f"Try to change the encoding to UTF-8.",
++                file=sys.stderr,
++                force=True,
++            )
++            self.exit_code = ExitCode.InvalidInput
++            return None
++
++        counts = {c: len(getattr(self, c)) for c in _DEFINED_COLLECTIONS}
++        unreachable_count = len(self.unreachable_code)
++        used_before = set(self.used_names)
++        error_before = self.exit_code != ExitCode.NoDeadCode
++
++        self.scan(module_string, filename=module)
++
++        if self.exit_code != ExitCode.NoDeadCode and not error_before:
++            # The file produced errors; do not cache it.
++            return None
++
++        if parsed_imports is not None:
++            local_imports, import_names = parsed_imports
++        else:
++            local_imports, import_names = _parse_imports(
++                module, root, module_by_dotted
++            )
++        entry = {
++            "hash": current_hash,
++            "imports": local_imports,
++            "import_names": import_names,
++            "used_names": sorted(set(self.used_names) - used_before),
++            "defined": {
++                c: [
++                    _item_to_dict(item)
++                    for item in getattr(self, c)[counts[c]:]
++                ]
++                for c in _DEFINED_COLLECTIONS
++            },
++            "unreachable_code": [
++                _item_to_dict(item)
++                for item in self.unreachable_code[unreachable_count:]
++            ],
++        }
++        return entry
++
++    def _restore_from_cache(self, entry, module):
++        self.filename = Path(normalize_path(module))
++        self.code = []
++        self.noqa_lines = {}
++        defined = entry.get("defined") or {}
++        for collection_name, items in defined.items():
++            collection = getattr(self, collection_name, None)
++            if collection is None:
++                continue
++            for item_dict in items:
++                collection.append(_item_from_dict(item_dict))
++        for name in entry.get("used_names") or []:
++            self.used_names.add(name)
++        for item_dict in entry.get("unreachable_code") or []:
++            self.unreachable_code.append(_item_from_dict(item_dict))
+ 
+     def get_unused_code(
+         self, min_confidence=0, sort_by_size=False
+@@ -668,10 +1021,23 @@ def main():
+         print(e, file=sys.stderr)
+         sys.exit(ExitCode.InvalidCmdlineArguments)
+ 
++    if config["cache_clear"]:
++        clear_cache(config["cache_dir"])
++
++    cache_dir = config["cache_dir"] if config["cache"] else None
+     vulture = Vulture(
+         verbose=config["verbose"],
+         ignore_names=config["ignore_names"],
+         ignore_decorators=config["ignore_decorators"],
++        cache_dir=cache_dir,
++        cache_settings=(
++            {
++                "ignore_names": config["ignore_names"],
++                "ignore_decorators": config["ignore_decorators"],
++            }
++            if config["cache"]
++            else None
++        ),
+     )
+     vulture.scavenge(config["paths"], exclude=config["exclude"])
+     sys.exit(

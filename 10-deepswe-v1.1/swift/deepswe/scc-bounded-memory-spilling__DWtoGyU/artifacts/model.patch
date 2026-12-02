@@ -1,0 +1,737 @@
+diff --git a/main.go b/main.go
+index 481a33f..7ae64fa 100644
+--- a/main.go
++++ b/main.go
+@@ -84,6 +84,7 @@ func main() {
+ 			processor.LocomoOutputPriceSet = cmd.PersistentFlags().Changed("locomo-output-price")
+ 			processor.LocomoTPSSet = cmd.PersistentFlags().Changed("locomo-tps")
+ 			processor.LocomoCyclesSet = cmd.PersistentFlags().Changed("locomo-cycles")
++			processor.SortRequested = cmd.PersistentFlags().Changed("sort")
+ 
+ 			processor.Process()
+ 		},
+@@ -442,6 +443,30 @@ func main() {
+ 		"",
+ 		"have multiple format output overriding --format [e.g. tabular:stdout,csv:file.csv,json:file.json]",
+ 	)
++	flags.BoolVar(
++		&processor.BoundedMemory,
++		"bounded-memory",
++		false,
++		"enable bounded-memory mode for --format-multi",
++	)
++	flags.StringVar(
++		&processor.BoundedMemoryDir,
++		"bounded-memory-dir",
++		"",
++		"directory to spill intermediate results to (required with --bounded-memory)",
++	)
++	flags.IntVar(
++		&processor.BoundedMemoryMaxInMemoryFiles,
++		"bounded-memory-max-in-memory-files",
++		0,
++		"maximum number of file records kept in memory at once (required with --bounded-memory, must be > 0)",
++	)
++	flags.BoolVar(
++		&processor.BoundedMemoryStats,
++		"bounded-memory-stats",
++		false,
++		"print bounded-memory stats to stderr",
++	)
+ 	flags.StringVar(
+ 		&processor.SQLProject,
+ 		"sql-project",
+diff --git a/processor/bounded.go b/processor/bounded.go
+new file mode 100644
+index 0000000..32c106b
+--- /dev/null
++++ b/processor/bounded.go
+@@ -0,0 +1,398 @@
++// SPDX-License-Identifier: MIT
++
++package processor
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"regexp"
++	"slices"
++	"strconv"
++	"strings"
++)
++
++// Bounded-memory mode spills per-file records to disk when the configured
++// in-memory limit would otherwise be exceeded, allowing --format-multi to run
++// over very large repositories without retaining all file records in memory.
++
++type spillRecord struct {
++	Language   string `json:"language"`
++	Filename   string `json:"filename"`
++	Location   string `json:"location"`
++	Bytes      int64  `json:"bytes"`
++	Lines      int64  `json:"lines"`
++	Code       int64  `json:"code"`
++	Comment    int64  `json:"comment"`
++	Blank      int64  `json:"blank"`
++	Complexity int64  `json:"complexity"`
++	Uloc       int    `json:"uloc"`
++	LineLength []int  `json:"lineLength"`
++}
++
++func recordFromJob(j *FileJob) *spillRecord {
++	return &spillRecord{
++		Language:   j.Language,
++		Filename:   j.Filename,
++		Location:   j.Location,
++		Bytes:      j.Bytes,
++		Lines:      j.Lines,
++		Code:       j.Code,
++		Comment:    j.Comment,
++		Blank:      j.Blank,
++		Complexity: j.Complexity,
++		Uloc:       j.Uloc,
++		LineLength: j.LineLength,
++	}
++}
++
++type boundedMemory struct {
++	dir      string
++	max      int
++	inMemory []*spillRecord
++	runFiles []string
++	spills   int
++	peak     int
++}
++
++func newBoundedMemory(dir string, max int) *boundedMemory {
++	return &boundedMemory{dir: dir, max: max}
++}
++
++func (b *boundedMemory) add(j *FileJob) {
++	if len(b.inMemory) >= b.max {
++		b.flush()
++	}
++	b.inMemory = append(b.inMemory, recordFromJob(j))
++	if len(b.inMemory) > b.peak {
++		b.peak = len(b.inMemory)
++	}
++}
++
++func (b *boundedMemory) flush() {
++	if len(b.inMemory) == 0 {
++		return
++	}
++	runFile := filepath.Join(b.dir, fmt.Sprintf("spill-%d.jsonl", len(b.runFiles)))
++	if err := writeRecords(runFile, b.inMemory); err != nil {
++		printError("bounded-memory: unable to write spill file: " + err.Error())
++		os.Exit(1)
++	}
++	b.runFiles = append(b.runFiles, runFile)
++	b.spills++
++	b.inMemory = nil
++}
++
++func (b *boundedMemory) finish() {
++	// Keep the final in-memory batch in memory when nothing has been spilled
++	// so that small runs do not require a spill file at all
++	if b.spills > 0 && len(b.inMemory) > 0 {
++		b.flush()
++	}
++}
++
++func writeRecords(path string, records []*spillRecord) error {
++	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
++	if err != nil {
++		return err
++	}
++	enc := json.NewEncoder(f)
++	for _, r := range records {
++		if err := enc.Encode(r); err != nil {
++			_ = f.Close()
++			return err
++		}
++	}
++	return f.Close()
++}
++
++type recordReader struct {
++	file *os.File
++	dec  *json.Decoder
++}
++
++func openRecordReader(path string) (*recordReader, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	return &recordReader{file: f, dec: json.NewDecoder(f)}, nil
++}
++
++func (r *recordReader) next() (*spillRecord, bool) {
++	var rec spillRecord
++	if err := r.dec.Decode(&rec); err != nil {
++		return nil, false
++	}
++	return &rec, true
++}
++
++func (r *recordReader) close() {
++	_ = r.file.Close()
++}
++
++func (b *boundedMemory) recordToJob(r *spillRecord) *FileJob {
++	return &FileJob{
++		Language:   r.Language,
++		Filename:   r.Filename,
++		Location:   r.Location,
++		Bytes:      r.Bytes,
++		Lines:      r.Lines,
++		Code:       r.Code,
++		Comment:    r.Comment,
++		Blank:      r.Blank,
++		Complexity: r.Complexity,
++		Uloc:       r.Uloc,
++		LineLength: r.LineLength,
++	}
++}
++
++// stream replays all spilled records in arrival order, one record at a time
++func (b *boundedMemory) stream() chan *FileJob {
++	ch := make(chan *FileJob)
++	go func() {
++		defer close(ch)
++		for _, runFile := range b.runFiles {
++			reader, err := openRecordReader(runFile)
++			if err != nil {
++				printError("bounded-memory: unable to read spill file: " + err.Error())
++				continue
++			}
++			for {
++				r, ok := reader.next()
++				if !ok {
++					break
++				}
++				ch <- b.recordToJob(r)
++			}
++			reader.close()
++		}
++		for _, r := range b.inMemory {
++			ch <- b.recordToJob(r)
++		}
++	}()
++	return ch
++}
++
++func recordsToStrings(r *spillRecord) []string {
++	return []string{
++		r.Language,
++		r.Location,
++		r.Filename,
++		strconv.FormatInt(r.Lines, 10),
++		strconv.FormatInt(r.Code, 10),
++		strconv.FormatInt(r.Comment, 10),
++		strconv.FormatInt(r.Blank, 10),
++		strconv.FormatInt(r.Complexity, 10),
++		strconv.FormatInt(r.Bytes, 10),
++		strconv.Itoa(r.Uloc),
++	}
++}
++
++func recordComparator(sortBy string) func(a, b *spillRecord) int {
++	cmp := getCSVFilesSortFunc(sortBy)
++	return func(a, b *spillRecord) int {
++		return cmp(recordsToStrings(a), recordsToStrings(b))
++	}
++}
++
++// sortedRunFiles externally sorts the spilled records (chunk sort + merge)
++// without retaining more than the configured maximum number of records in memory
++func (b *boundedMemory) sortedRunFiles() []string {
++	sorted := make([]string, 0, len(b.runFiles)+1)
++	for i, runFile := range b.runFiles {
++		records := make([]*spillRecord, 0, b.max)
++		reader, err := openRecordReader(runFile)
++		if err != nil {
++			printError("bounded-memory: unable to read spill file: " + err.Error())
++			continue
++		}
++		for {
++			r, ok := reader.next()
++			if !ok {
++				break
++			}
++			records = append(records, r)
++		}
++		reader.close()
++		sortRecords(records, SortBy)
++		newFile := filepath.Join(b.dir, fmt.Sprintf("sorted-%d.jsonl", i))
++		if err := writeRecords(newFile, records); err != nil {
++			printError("bounded-memory: unable to write spill file: " + err.Error())
++			continue
++		}
++		sorted = append(sorted, newFile)
++	}
++	if len(b.inMemory) > 0 {
++		records := b.inMemory
++		sortRecords(records, SortBy)
++		newFile := filepath.Join(b.dir, fmt.Sprintf("sorted-%d.jsonl", len(sorted)))
++		if err := writeRecords(newFile, records); err != nil {
++			printError("bounded-memory: unable to write spill file: " + err.Error())
++			return sorted
++		}
++		sorted = append(sorted, newFile)
++	}
++	for len(sorted) > 1 {
++		next := make([]string, 0, (len(sorted)+1)/2)
++		for i := 0; i < len(sorted); i += 2 {
++			if i+1 < len(sorted) {
++				merged := filepath.Join(b.dir, fmt.Sprintf("merged-%d-%d.jsonl", i, len(sorted)))
++				if err := mergeRecords(sorted[i], sorted[i+1], merged, SortBy); err != nil {
++					printError("bounded-memory: unable to merge spill files: " + err.Error())
++					continue
++				}
++				next = append(next, merged)
++			} else {
++				next = append(next, sorted[i])
++			}
++		}
++		sorted = next
++	}
++	return sorted
++}
++
++func sortRecords(records []*spillRecord, sortBy string) {
++	cmp := recordComparator(sortBy)
++	slices.SortFunc(records, cmp)
++}
++
++func mergeRecords(a, b, out, sortBy string) error {
++	ra, err := openRecordReader(a)
++	if err != nil {
++		return err
++	}
++	defer ra.close()
++	rb, err := openRecordReader(b)
++	if err != nil {
++		return err
++	}
++	defer rb.close()
++	f, err := os.OpenFile(out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
++	if err != nil {
++		return err
++	}
++	enc := json.NewEncoder(f)
++	cmp := recordComparator(sortBy)
++	recA, okA := ra.next()
++	recB, okB := rb.next()
++	for okA && okB {
++		if cmp(recA, recB) <= 0 {
++			if err := enc.Encode(recA); err != nil {
++				_ = f.Close()
++				return err
++			}
++			recA, okA = ra.next()
++		} else {
++			if err := enc.Encode(recB); err != nil {
++				_ = f.Close()
++				return err
++			}
++			recB, okB = rb.next()
++		}
++	}
++	for okA {
++		if err := enc.Encode(recA); err != nil {
++			_ = f.Close()
++			return err
++		}
++		recA, okA = ra.next()
++	}
++	for okB {
++		if err := enc.Encode(recB); err != nil {
++			_ = f.Close()
++			return err
++		}
++		recB, okB = rb.next()
++	}
++	return f.Close()
++}
++
++// sortedStream replays all spilled records in sorted order, one record at a time
++func (b *boundedMemory) sortedStream() chan *FileJob {
++	ch := make(chan *FileJob)
++	go func() {
++		defer close(ch)
++		finalRuns := b.sortedRunFiles()
++		if len(finalRuns) == 0 {
++			return
++		}
++		reader, err := openRecordReader(finalRuns[0])
++		if err != nil {
++			printError("bounded-memory: unable to read spill file: " + err.Error())
++			return
++		}
++		defer reader.close()
++		for {
++			r, ok := reader.next()
++			if !ok {
++				break
++			}
++			ch <- b.recordToJob(r)
++		}
++	}()
++	return ch
++}
++
++var csvQuoteRegex = regexp.MustCompile("\"")
++
++func writeCSVStreamRow(w io.Writer, r *FileJob) {
++	var location = "\"" + csvQuoteRegex.ReplaceAllString(r.Location, "\"\"") + "\""
++	var filename = "\"" + csvQuoteRegex.ReplaceAllString(r.Filename, "\"\"") + "\""
++	_, _ = fmt.Fprintf(w, "%s,%s,%s,%d,%d,%d,%d,%d,%d,%d\n",
++		r.Language,
++		location,
++		filename,
++		r.Lines,
++		r.Code,
++		r.Comment,
++		r.Blank,
++		r.Complexity,
++		r.Bytes,
++		r.Uloc,
++	)
++}
++
++// writeBoundedCSVStream writes the same csv-stream bytes that unbounded
++// --format-multi would print to stdout, honoring the file destination
++// when one is specified
++func writeBoundedCSVStream(b *boundedMemory, destination string) {
++	var w io.Writer = os.Stdout
++	var f *os.File
++	if destination != "stdout" {
++		var err error
++		f, err = os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
++		if err != nil {
++			printError("bounded-memory: unable to write csv-stream destination: " + err.Error())
++			return
++		}
++		w = f
++	}
++	_, _ = fmt.Fprintln(w, "Language,Provider,Filename,Lines,Code,Comments,Blanks,Complexity,Bytes,Uloc")
++	if SortRequested {
++		for job := range b.sortedStream() {
++			writeCSVStreamRow(w, job)
++		}
++	} else {
++		for job := range b.stream() {
++			writeCSVStreamRow(w, job)
++		}
++	}
++	if f != nil {
++		_ = f.Close()
++	}
++}
++
++func isUnderDir(path, dir string) bool {
++	abs, err := filepath.Abs(path)
++	if err != nil {
++		return false
++	}
++	dirAbs := filepath.Clean(dir)
++	if abs == dirAbs {
++		return true
++	}
++	return strings.HasPrefix(abs, dirAbs+string(os.PathSeparator))
++}
+diff --git a/processor/formatters.go b/processor/formatters.go
+index 1d6f787..041f0ab 100644
+--- a/processor/formatters.go
++++ b/processor/formatters.go
+@@ -548,7 +548,9 @@ func toHtmlTable(input chan *FileJob) string {
+ 
+ 		if !ok {
+ 			files := []*FileJob{}
+-			files = append(files, res)
++			if !BoundedMemory {
++				files = append(files, res)
++			}
+ 
+ 			languages[res.Language] = LanguageSummary{
+ 				Name:       res.Language,
+@@ -563,7 +565,10 @@ func toHtmlTable(input chan *FileJob) string {
+ 			}
+ 		} else {
+ 			tmp := languages[res.Language]
+-			files := append(tmp.Files, res)
++			files := tmp.Files
++			if !BoundedMemory {
++				files = append(files, res)
++			}
+ 
+ 			languages[res.Language] = LanguageSummary{
+ 				Name:       res.Language,
+@@ -793,6 +798,9 @@ create table t        (
+ 
+ func fileSummarize(input chan *FileJob) string {
+ 	if FormatMulti != "" {
++		if BoundedMemory && boundedState != nil {
++			return fileSummarizeMultiBounded(input)
++		}
+ 		return fileSummarizeMulti(input)
+ 	}
+ 
+@@ -824,6 +832,80 @@ func fileSummarize(input chan *FileJob) string {
+ 	return fileSummarizeShort(input)
+ }
+ 
++// fileSummarizeMultiBounded is the bounded-memory variant of fileSummarizeMulti.
++// It never retains more than BoundedMemoryMaxInMemoryFiles file records in memory
++// at once; excess records are spilled to disk and streamed back per format.
++func fileSummarizeMultiBounded(input chan *FileJob) string {
++	b := boundedState
++
++	// phase 1: accumulate results, spilling when the in-memory limit is reached
++	for res := range input {
++		b.add(res)
++	}
++	b.finish()
++
++	// phase 2: stream the records through each requested format
++	oldFiles := Files
++	Files = false
++	defer func() { Files = oldFiles }()
++
++	var str strings.Builder
++
++	for s := range strings.SplitSeq(FormatMulti, ",") {
++		t := strings.Split(s, ":")
++		if len(t) != 2 {
++			continue
++		}
++
++		var val string
++
++		switch strings.ToLower(t[0]) {
++		case "tabular":
++			val = fileSummarizeShort(b.stream())
++		case "wide":
++			val = fileSummarizeLong(b.stream())
++		case "json":
++			val = toJSON(b.stream())
++		case "json2":
++			val = toJSON2(b.stream())
++		case "cloc-yaml", "cloc-yml":
++			val = toClocYAML(b.stream())
++		case "csv":
++			val = toCSV(b.stream())
++		case "csv-stream":
++			// special case where we want to ignore writing to stdout to disk as it's already done
++			writeBoundedCSVStream(b, t[1])
++			continue
++		case "html":
++			val = toHtml(b.stream())
++		case "html-table":
++			val = toHtmlTable(b.stream())
++		case "sql":
++			val = toSql(b.stream())
++		case "sql-insert":
++			val = toSqlInsert(b.stream())
++		case "openmetrics":
++			val = toOpenMetrics(b.stream())
++		}
++
++		if t[1] == "stdout" {
++			str.WriteString(val)
++			str.WriteString("\n")
++		} else {
++			err := os.WriteFile(t[1], []byte(val), 0600)
++			if err != nil {
++				fmt.Printf("%s unable to be written to for format %s: %s", t[1], t[0], err)
++			}
++		}
++	}
++
++	if BoundedMemoryStats {
++		fmt.Fprintf(os.Stderr, "bounded-memory: spills=%d peak_in_memory_files=%d\n", b.spills, b.peak)
++	}
++
++	return str.String()
++}
++
+ // Deals with the case of CI/CD where you might want to run with multiple outputs
+ // both to files and to stdout. Not the most efficient way to do it in terms of memory
+ // but seeing as the files are just summaries by this point it shouldn't be too bad
+@@ -929,7 +1011,9 @@ func fileSummarizeLong(input chan *FileJob) string {
+ 
+ 		if !ok {
+ 			files := []*FileJob{}
+-			files = append(files, res)
++			if !BoundedMemory {
++				files = append(files, res)
++			}
+ 
+ 			langs[res.Language] = LanguageSummary{
+ 				Name:               res.Language,
+@@ -945,7 +1029,10 @@ func fileSummarizeLong(input chan *FileJob) string {
+ 			}
+ 		} else {
+ 			tmp := langs[res.Language]
+-			files := append(tmp.Files, res)
++			files := tmp.Files
++			if !BoundedMemory {
++				files = append(files, res)
++			}
+ 			lineLength := append(tmp.LineLength, res.LineLength...)
+ 
+ 			langs[res.Language] = LanguageSummary{
+@@ -1116,7 +1203,9 @@ func fileSummarizeShort(input chan *FileJob) string {
+ 
+ 		if !ok {
+ 			files := []*FileJob{}
+-			files = append(files, res)
++			if !BoundedMemory {
++				files = append(files, res)
++			}
+ 
+ 			lang[res.Language] = LanguageSummary{
+ 				Name:       res.Language,
+@@ -1131,7 +1220,10 @@ func fileSummarizeShort(input chan *FileJob) string {
+ 			}
+ 		} else {
+ 			tmp := lang[res.Language]
+-			files := append(tmp.Files, res)
++			files := tmp.Files
++			if !BoundedMemory {
++				files = append(files, res)
++			}
+ 			lineLength := append(tmp.LineLength, res.LineLength...)
+ 
+ 			lang[res.Language] = LanguageSummary{
+@@ -1440,7 +1532,7 @@ func aggregateLanguageSummary(input chan *FileJob) []LanguageSummary {
+ 
+ 		if !ok {
+ 			files := []*FileJob{}
+-			if Files {
++			if Files && !BoundedMemory {
+ 				files = append(files, res)
+ 			}
+ 
+@@ -1459,7 +1551,7 @@ func aggregateLanguageSummary(input chan *FileJob) []LanguageSummary {
+ 		} else {
+ 			tmp := langs[res.Language]
+ 			files := tmp.Files
+-			if Files {
++			if Files && !BoundedMemory {
+ 				files = append(files, res)
+ 			}
+ 
+diff --git a/processor/processor.go b/processor/processor.go
+index ec6ab6a..386c757 100644
+--- a/processor/processor.go
++++ b/processor/processor.go
+@@ -151,6 +151,21 @@ var CurrencySymbol = ""
+ // FileOutput sets the file that output should be written to
+ var FileOutput = ""
+ 
++// BoundedMemory enables bounded-memory mode for --format-multi
++var BoundedMemory = false
++
++// BoundedMemoryDir is the directory intermediate results are spilled to
++var BoundedMemoryDir = ""
++
++// BoundedMemoryMaxInMemoryFiles is the maximum number of file records kept in memory at once
++var BoundedMemoryMaxInMemoryFiles = 0
++
++// BoundedMemoryStats enables bounded-memory stats output
++var BoundedMemoryStats = false
++
++// SortRequested indicates that --sort was explicitly provided
++var SortRequested = false
++
+ // PathDenyList sets the paths that should be skipped
+ var PathDenyList = []string{}
+ 
+@@ -567,6 +582,9 @@ func printLanguages() {
+ 	}
+ }
+ 
++// boundedState holds the bounded-memory spill machinery for the current run
++var boundedState *boundedMemory
++
+ // global variables to deal with ULOC calculations
+ var ulocMutex = sync.Mutex{}
+ var ulocGlobalCount = map[string]struct{}{}
+@@ -582,6 +600,17 @@ func Process() {
+ 	ProcessConstants()
+ 	processFlags()
+ 
++	if BoundedMemory {
++		if BoundedMemoryDir == "" {
++			printError("bounded-memory requires --bounded-memory-dir")
++			os.Exit(1)
++		}
++		if BoundedMemoryMaxInMemoryFiles <= 0 {
++			printError("bounded-memory requires --bounded-memory-max-in-memory-files > 0")
++			os.Exit(1)
++		}
++	}
++
+ 	// Clean up any invalid arguments before setting everything up
+ 	if len(DirFilePaths) == 0 {
+ 		DirFilePaths = append(DirFilePaths, ".")
+@@ -613,6 +642,21 @@ func Process() {
+ 	printDebugF("SortBy: %s", SortBy)
+ 	printDebugF("PathDenyList: %v", PathDenyList)
+ 
++	if BoundedMemory {
++		// Create the spill directory up front and exclude it from counting
++		// so that the files we spill into it are never counted
++		spillDir, err := filepath.Abs(BoundedMemoryDir)
++		if err != nil {
++			printError("bounded-memory: invalid spill directory: " + err.Error())
++			os.Exit(1)
++		}
++		if err := os.MkdirAll(spillDir, 0755); err != nil {
++			printError("bounded-memory: unable to create spill directory: " + err.Error())
++			os.Exit(1)
++		}
++		boundedState = newBoundedMemory(spillDir, BoundedMemoryMaxInMemoryFiles)
++	}
++
+ 	potentialFilesQueue := make(chan *gocodewalker.File, FileListQueueSize) // files that pass the .gitignore checks
+ 	fileListQueue := make(chan *FileJob, FileListQueueSize)                 // Files ready to be read from disk
+ 	fileSummaryJobQueue := make(chan *FileJob, FileSummaryJobQueueSize)     // Files ready to be summarised
+@@ -627,6 +671,9 @@ func Process() {
+ 	fileWalker.IgnoreGitModules = GitModuleIgnore
+ 	fileWalker.IncludeHidden = true
+ 	fileWalker.ExcludeDirectory = PathDenyList
++	if boundedState != nil {
++		fileWalker.ExcludeDirectory = append(slices.Clone(PathDenyList), boundedState.dir)
++	}
+ 	fileWalker.SetConcurrency(DirectoryWalkerJobWorkers)
+ 
+ 	if !SccIgnore {
+@@ -654,6 +701,10 @@ func Process() {
+ 
+ 	go func() {
+ 		for _, f := range filePaths {
++			if boundedState != nil && isUnderDir(f, boundedState.dir) {
++				continue
++			}
++
+ 			fileInfo, err := os.Lstat(f)
+ 			if err != nil {
+ 				continue
+@@ -666,6 +717,10 @@ func Process() {
+ 		}
+ 
+ 		for fi := range potentialFilesQueue {
++			if boundedState != nil && isUnderDir(fi.Location, boundedState.dir) {
++				continue
++			}
++
+ 			shouldExclude := false
+ 			for _, re := range excludePathRegexes {
+ 				if re.MatchString(fi.Location) {

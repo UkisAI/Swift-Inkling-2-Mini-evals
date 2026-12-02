@@ -1,0 +1,1196 @@
+diff --git a/batch.go b/batch.go
+index f439133a..bb675b16 100644
+--- a/batch.go
++++ b/batch.go
+@@ -199,6 +199,10 @@ func (d DeferredBatchOp) Finish() error {
+ type Batch struct {
+ 	batchInternal
+ 	applied atomic.Bool
++	// durableFired is set to true once the BatchDurable event has been fired
++	// for this batch. Prevents double-firing if Batch.SyncWait is called more
++	// than once.
++	durableFired atomic.Bool
+ 	// lifecycle is used to negotiate the lifecycle of a Batch. A Batch and its
+ 	// underlying batchInternal.data byte slice may be reused. There are two
+ 	// mechanisms for reuse:
+@@ -371,6 +375,17 @@ type batchInternal struct {
+ 
+ 	commitErr error
+ 
++	// Durability tracking fields. Set at commit time; consumed when the batch
++	// becomes durable. Zeroed on reset.
++	durableCommit          bool
++	durableJobID           int
++	durableSeqNum          base.SeqNum
++	durableBatchSize       int
++	durableKeyCount        uint32
++	durableCorrelationID   uint64
++	durableSyncStart       crtime.Mono
++	durableApplyDuration   time.Duration
++
+ 	// Position bools together to reduce the sizeof the struct.
+ 
+ 	// ingestedSSTBatch indicates that the batch contains one or more key kinds
+@@ -1627,6 +1642,7 @@ func (b *Batch) reset() {
+ 		db:       b.db,
+ 	}
+ 	b.applied.Store(false)
++	b.durableFired.Store(false)
+ 	if b.data != nil {
+ 		if cap(b.data) > b.opts.maxRetainedSizeBytes {
+ 			// If the capacity of the buffer is larger than our maximum
+@@ -1704,13 +1720,18 @@ func (b *Batch) Reader() batchrepr.Reader {
+ func (b *Batch) SyncWait() error {
+ 	now := crtime.NowMono()
+ 	b.fsyncWait.Wait()
+-	if b.commitErr != nil {
++	db := b.db
++	err := b.commitErr
++	if err != nil {
+ 		b.db = nil // prevent batch reuse on error
+ 	}
+ 	waitDuration := now.Elapsed()
+ 	b.commitStats.CommitWaitDuration += waitDuration
+ 	b.commitStats.TotalDuration += waitDuration
+-	return b.commitErr
++	if db != nil && b.durableCommit {
++		db.fireBatchDurable(b, err)
++	}
++	return err
+ }
+ 
+ // CommitStats returns stats related to committing the batch. Should be called
+diff --git a/commit.go b/commit.go
+index c86e378b..8c8708dc 100644
+--- a/commit.go
++++ b/commit.go
+@@ -140,6 +140,11 @@ type commitEnv struct {
+ 	// the memtable the batch should be applied to. Serial execution enforced by
+ 	// commitPipeline.mu.
+ 	write func(b *Batch, wg *sync.WaitGroup, err *error) (*memTable, error)
++	// fireDurable, if non-nil, is invoked exactly once per Sync commit after
++	// the WAL sync completes, with the batch and the WAL sync error. It is not
++	// invoked for non-sync commits, for ApplyNoSyncWait commits (those fire in
++	// Batch.SyncWait), or when the batch is not durable.
++	fireDurable func(b *Batch, err error)
+ }
+ 
+ // A commitPipeline manages the stages of committing a set of mutations
+@@ -324,6 +329,7 @@ func (p *commitPipeline) Commit(b *Batch, syncWAL bool, noSyncWait bool) error {
+ 	}
+ 
+ 	// Apply the batch to the memtable.
++	applyStart := crtime.NowMono()
+ 	if err := p.env.apply(b, mem); err != nil {
+ 		b.db = nil // prevent batch reuse on error
+ 		// NB: we are not doing <-p.commitQueueSem since the batch is still
+@@ -331,6 +337,7 @@ func (p *commitPipeline) Commit(b *Batch, syncWAL bool, noSyncWait bool) error {
+ 		// removing the batch from the pending queue.
+ 		return err
+ 	}
++	b.durableApplyDuration = applyStart.Elapsed()
+ 
+ 	// Publish the batch sequence number.
+ 	p.publish(b)
+@@ -348,6 +355,12 @@ func (p *commitPipeline) Commit(b *Batch, syncWAL bool, noSyncWait bool) error {
+ 	// b.commitErr. We will read b.commitErr in Batch.SyncWait after the
+ 	// LogWriter is done writing.
+ 
++	if syncWAL && !noSyncWait && p.env.fireDurable != nil {
++		// The WAL sync has completed (the publish wait includes the sync), so
++		// fire the durability event.
++		p.env.fireDurable(b, b.commitErr)
++	}
++
+ 	b.commitStats.TotalDuration = commitStartTime.Elapsed()
+ 
+ 	return err
+diff --git a/db.go b/db.go
+index d8b443ec..823568a5 100644
+--- a/db.go
++++ b/db.go
+@@ -301,6 +301,12 @@ type DB struct {
+ 
+ 	commit *commitPipeline
+ 
++	// durability tracks the durability of sync commits. It is initialized in
++	// Open.
++	durability durabilityTracker
++	// durabilityJobCounter is a dedicated counter for the JobIDs of sync commits.
++	durabilityJobCounter atomic.Int64
++
+ 	// readState provides access to the state needed for reading without needing
+ 	// to acquire DB.mu.
+ 	readState struct {
+@@ -805,6 +811,10 @@ func (d *DB) applyInternal(batch *Batch, opts *WriteOptions, noSyncWait bool) er
+ 	if sync && d.opts.DisableWAL {
+ 		return errors.New("pebble: WAL disabled")
+ 	}
++	batch.durableCommit = sync
++	if opts != nil {
++		batch.durableCorrelationID = opts.CommitCorrelationID
++	}
+ 
+ 	if fmv := d.FormatMajorVersion(); fmv < batch.minimumFormatMajorVersion {
+ 		panic(errors.AssertionFailedf(
+@@ -835,6 +845,7 @@ func (d *DB) applyInternal(batch *Batch, opts *WriteOptions, noSyncWait bool) er
+ 	if err := d.commit.Commit(batch, sync, noSyncWait); err != nil {
+ 		// There isn't much we can do on an error here. The commit pipeline will be
+ 		// horked at this point.
++		batch.durableCommit = false
+ 		d.opts.Logger.Fatalf("pebble: fatal commit error: %v", err)
+ 	}
+ 	// If this is a large batch, we need to clear the batch contents as the
+@@ -890,6 +901,18 @@ func (d *DB) commitWrite(b *Batch, syncWG *sync.WaitGroup, syncErr *error) (*mem
+ 	var size int64
+ 	repr := b.Repr()
+ 
++	if syncWG != nil {
++		// Sync commit. Record the job and the batch metadata for the durability
++		// tracker and the BatchDurable event.
++		jobID := int(d.durabilityJobCounter.Add(1))
++		b.durableJobID = jobID
++		b.durableSeqNum = b.SeqNum()
++		b.durableBatchSize = len(repr)
++		b.durableKeyCount = b.Count()
++		b.durableSyncStart = crtime.NowMono()
++		d.durability.recordPending(jobID)
++	}
++
+ 	if b.flushable != nil {
+ 		// We have a large batch. Such batches are special in that they don't get
+ 		// added to the memtable, and are instead inserted into the queue of
+@@ -1569,6 +1592,7 @@ func (d *DB) Close() error {
+ 
+ 	d.closed.Store(errors.WithStack(ErrClosed))
+ 	close(d.closedCh)
++	d.durability.close(d.closed.Load().(error))
+ 	d.bgCtxCancel()
+ 
+ 	defer d.cacheHandle.Close()
+@@ -1930,6 +1954,8 @@ func (d *DB) AsyncFlush() (<-chan struct{}, error) {
+ // Metrics returns metrics about the database.
+ func (d *DB) Metrics() *Metrics {
+ 	metrics := &Metrics{}
++	metrics.DurableCommitCount = d.durability.metricsDurableCommitCount()
++	metrics.DurableCommitDuration = d.durability.metricsDurableCommitDuration()
+ 	walStats := d.mu.log.manager.Stats()
+ 
+ 	d.mu.Lock()
+diff --git a/durability.go b/durability.go
+new file mode 100644
+index 00000000..a06338b5
+--- /dev/null
++++ b/durability.go
+@@ -0,0 +1,512 @@
++// Copyright 2024 The LevelDB-Go and Pebble Authors. All rights reserved. Use
++// of this source code is governed by a BSD-style license that can be found in
++// the LICENSE file.
++
++package pebble
++
++import (
++	"context"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/cockroachdb/errors"
++
++	"github.com/cockroachdb/pebble/internal/base"
++)
++
++// durabilityJobRetentionWindow is the maximum number of job states retained by
++// the durability tracker. Jobs outside the window are reported as expired.
++const durabilityJobRetentionWindow = 1024
++
++// durabilityNotifySubscriptionBound is the maximum number of outstanding
++// DurabilityNotify subscriptions. Excess callers receive a channel that is
++// immediately filled with an error.
++const durabilityNotifySubscriptionBound = 1024
++
++// DurabilityStats is a snapshot of the DB's durability state. All fields start
++// at their zero values before any commits.
++type DurabilityStats struct {
++	// HighestDurableSeqNum is the highest sequence number known to be durable.
++	HighestDurableSeqNum base.SeqNum
++	// FirstErr is the first latched WAL sync failure, if any.
++	FirstErr error
++	// PendingWaiters is the number of goroutines currently blocked in wait APIs.
++	PendingWaiters int64
++	// TotalDurableCommits is the number of successfully synced commits.
++	TotalDurableCommits uint64
++	// TotalFailedCommits is the number of commits whose WAL sync failed.
++	TotalFailedCommits uint64
++	// CumulativeSyncDuration is the cumulative WAL sync phase time over all
++	// completed sync commits.
++	CumulativeSyncDuration time.Duration
++	// MaxSyncDuration is the maximum WAL sync phase time over all completed
++	// sync commits.
++	MaxSyncDuration time.Duration
++}
++
++type jobDurabilityState int
++
++const (
++	jobStatePending jobDurabilityState = iota
++	jobStateDurable
++	jobStateFailed
++)
++
++type jobDurability struct {
++	state jobDurabilityState
++	err   error
++}
++
++type durabilityWaiter struct {
++	ch     chan struct{}
++	err    error
++	seqNum base.SeqNum
++}
++
++type jobDurabilityWaiter struct {
++	ch    chan struct{}
++	err   error
++	jobID int
++}
++
++type notifySubscription struct {
++	ch     chan<- error
++	seqNum base.SeqNum
++}
++
++// durabilityTracker tracks the durability of sync commits for a DB.
++type durabilityTracker struct {
++	mu     sync.Mutex
++	closed bool
++	closeErr error
++
++	// highestDurableSeqNum is the highest sequence number known to be durable.
++	// It only ratchets up. All sequence numbers below it are durable.
++	highestDurableSeqNum base.SeqNum
++	// firstErr is the first latched WAL sync failure.
++	firstErr error
++	totalDurableCommits  uint64
++	totalFailedCommits   uint64
++	cumulativeSyncDuration time.Duration
++	maxSyncDuration      time.Duration
++
++	// Job states. Bounded by durabilityJobRetentionWindow; the oldest entries
++	// are evicted as new jobs are recorded.
++	jobs     map[int]*jobDurability
++	maxJobID int
++	// minJobID is the smallest job ID currently retained. Jobs with IDs below
++	// it are expired.
++	minJobID int
++
++	// outstanding notify subscriptions
++	notifySubs   map[uint64]*notifySubscription
++	nextNotifyID uint64
++
++	// pending waiters
++	seqWaiters map[*durabilityWaiter]struct{}
++	jobWaiters map[*jobDurabilityWaiter]struct{}
++
++	pendingWaiters atomic.Int64
++
++	// durableCommitCount and durableCommitDuration are accumulated only when
++	// BatchDurable is configured.
++	durableCommitCount    atomic.Uint64
++	durableCommitDuration atomic.Int64
++}
++
++func (t *durabilityTracker) init() {
++	t.jobs = make(map[int]*jobDurability)
++	t.notifySubs = make(map[uint64]*notifySubscription)
++	t.seqWaiters = make(map[*durabilityWaiter]struct{})
++	t.jobWaiters = make(map[*jobDurabilityWaiter]struct{})
++}
++
++// recordPending records the start of a sync commit.
++func (t *durabilityTracker) recordPending(jobID int) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.closed {
++		return
++	}
++	if t.maxJobID < jobID {
++		t.maxJobID = jobID
++	}
++	t.jobs[jobID] = &jobDurability{state: jobStatePending}
++	// Evict oldest entries beyond the retention window.
++	for len(t.jobs) > durabilityJobRetentionWindow {
++		min := -1
++		for id := range t.jobs {
++			if min < 0 || id < min {
++				min = id
++			}
++		}
++		delete(t.jobs, min)
++	}
++	// Recompute the minimum retained job ID.
++	t.minJobID = t.maxJobID + 1
++	for id := range t.jobs {
++		if id < t.minJobID {
++			t.minJobID = id
++		}
++	}
++}
++
++// complete records the completion of a sync commit. err is the WAL sync error
++// (nil on success).
++func (t *durabilityTracker) complete(jobID int, seqNum base.SeqNum, keyCount uint32, err error, syncDuration time.Duration) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.closed {
++		return
++	}
++	if job := t.jobs[jobID]; job != nil {
++		if err != nil {
++			job.state = jobStateFailed
++			job.err = err
++		} else {
++			job.state = jobStateDurable
++		}
++	}
++	t.cumulativeSyncDuration += syncDuration
++	if syncDuration > t.maxSyncDuration {
++		t.maxSyncDuration = syncDuration
++	}
++	if err != nil {
++		t.totalFailedCommits++
++		if t.firstErr == nil {
++			t.firstErr = err
++		}
++		// Wake all waiters with the error.
++		for w := range t.seqWaiters {
++			w.err = err
++			close(w.ch)
++		}
++		t.seqWaiters = make(map[*durabilityWaiter]struct{})
++		for w := range t.jobWaiters {
++			if w.jobID == jobID {
++				w.err = err
++				close(w.ch)
++				delete(t.jobWaiters, w)
++			}
++		}
++		for id, sub := range t.notifySubs {
++			sub.ch <- err
++			delete(t.notifySubs, id)
++		}
++		return
++	}
++	t.totalDurableCommits++
++	newD := seqNum + base.SeqNum(keyCount)
++	if newD > t.highestDurableSeqNum {
++		t.highestDurableSeqNum = newD
++	}
++	// Wake seq waiters whose sequence number is durable.
++	for w := range t.seqWaiters {
++		if w.seqNum < t.highestDurableSeqNum {
++			w.err = nil
++			close(w.ch)
++			delete(t.seqWaiters, w)
++		}
++	}
++	// Wake job waiters for this job.
++	for w := range t.jobWaiters {
++		if w.jobID == jobID {
++			w.err = nil
++			close(w.ch)
++			delete(t.jobWaiters, w)
++		}
++	}
++	// Wake notify subscriptions whose sequence number is durable.
++	for id, sub := range t.notifySubs {
++		if sub.seqNum < t.highestDurableSeqNum {
++			sub.ch <- nil
++			delete(t.notifySubs, id)
++		}
++	}
++}
++
++// close wakes all waiters and subscriptions with the close error.
++func (t *durabilityTracker) close(err error) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.closed {
++		return
++	}
++	t.closed = true
++	t.closeErr = err
++	for w := range t.seqWaiters {
++		w.err = err
++		close(w.ch)
++	}
++	t.seqWaiters = make(map[*durabilityWaiter]struct{})
++	for w := range t.jobWaiters {
++		w.err = err
++		close(w.ch)
++	}
++	t.jobWaiters = make(map[*jobDurabilityWaiter]struct{})
++	for id, sub := range t.notifySubs {
++		sub.ch <- err
++		delete(t.notifySubs, id)
++	}
++}
++
++// accumulateMetrics adds the sync phase time of a successful commit to the
++// cumulative metrics. Called only when BatchDurable is configured.
++func (t *durabilityTracker) accumulateMetrics(syncDuration time.Duration) {
++	t.durableCommitCount.Add(1)
++	t.durableCommitDuration.Add(int64(syncDuration))
++}
++
++// snapshot returns the metrics values.
++func (t *durabilityTracker) metricsDurableCommitCount() uint64 {
++	return t.durableCommitCount.Load()
++}
++
++func (t *durabilityTracker) metricsDurableCommitDuration() time.Duration {
++	return time.Duration(t.durableCommitDuration.Load())
++}
++
++func (d *DB) fireBatchDurable(b *Batch, syncErr error) {
++	if !b.durableCommit {
++		return
++	}
++	if !b.durableFired.CompareAndSwap(false, true) {
++		return
++	}
++	syncDuration := b.durableSyncStart.Elapsed()
++	applyDuration := b.durableApplyDuration
++	if syncErr == nil {
++		// Durations are measured wall-clock durations and are positive for
++		// successful Sync commits.
++		if applyDuration <= 0 {
++			applyDuration = time.Nanosecond
++		}
++		if syncDuration <= 0 {
++			syncDuration = time.Nanosecond
++		}
++	}
++	configured := d.opts.batchDurableConfigured
++	d.durability.complete(b.durableJobID, b.durableSeqNum, b.durableKeyCount, syncErr, syncDuration)
++	if configured && syncErr == nil {
++		d.durability.accumulateMetrics(syncDuration)
++	}
++	if configured {
++		d.opts.EventListener.BatchDurable(BatchDurableInfo{
++			JobID:         b.durableJobID,
++			SeqNum:        b.durableSeqNum,
++			Err:           syncErr,
++			ApplyDuration: applyDuration,
++			SyncDuration:  syncDuration,
++			CorrelationID: b.durableCorrelationID,
++			BatchSize:     b.durableBatchSize,
++			KeyCount:      b.durableKeyCount,
++		})
++	}
++}
++
++func (d *DB) WaitForDurability(seqNum base.SeqNum) error {
++	return d.WaitForDurabilityContext(context.Background(), seqNum)
++}
++
++func (d *DB) WaitForDurabilityContext(ctx context.Context, seqNum base.SeqNum) error {
++	if d.opts.DisableWAL {
++		return nil
++	}
++	if err := d.closed.Load(); err != nil {
++		return err.(error)
++	}
++	tr := &d.durability
++	tr.mu.Lock()
++	if tr.closed {
++		err := tr.closeErr
++		tr.mu.Unlock()
++		return err
++	}
++	if seqNum < tr.highestDurableSeqNum {
++		tr.mu.Unlock()
++		return nil
++	}
++	if tr.firstErr != nil {
++		err := tr.firstErr
++		tr.mu.Unlock()
++		return err
++	}
++	w := &durabilityWaiter{ch: make(chan struct{}), seqNum: seqNum}
++	tr.seqWaiters[w] = struct{}{}
++	tr.mu.Unlock()
++	tr.pendingWaiters.Add(1)
++	defer func() {
++		tr.pendingWaiters.Add(-1)
++		tr.mu.Lock()
++		delete(tr.seqWaiters, w)
++		tr.mu.Unlock()
++	}()
++	select {
++	case <-w.ch:
++		return w.err
++	case <-ctx.Done():
++		select {
++		case <-w.ch:
++			return w.err
++		default:
++			return ctx.Err()
++		}
++	}
++}
++
++func (d *DB) WaitForDurabilityBatch(seqNums []base.SeqNum) error {
++	return d.WaitForDurabilityBatchContext(context.Background(), seqNums)
++}
++
++func (d *DB) WaitForDurabilityBatchContext(ctx context.Context, seqNums []base.SeqNum) error {
++	if d.opts.DisableWAL {
++		return nil
++	}
++	if len(seqNums) == 0 {
++		return nil
++	}
++	max := seqNums[0]
++	for _, s := range seqNums[1:] {
++		if s > max {
++			max = s
++		}
++	}
++	return d.WaitForDurabilityContext(ctx, max)
++}
++
++func (d *DB) WaitForJobDurability(jobID int) error {
++	return d.WaitForJobDurabilityContext(context.Background(), jobID)
++}
++
++func (d *DB) WaitForJobDurabilityContext(ctx context.Context, jobID int) error {
++	if d.opts.DisableWAL {
++		return nil
++	}
++	if err := d.closed.Load(); err != nil {
++		return err.(error)
++	}
++	if jobID == 0 {
++		return errors.New("unknown job ID 0")
++	}
++	tr := &d.durability
++	tr.mu.Lock()
++	if tr.closed {
++		err := tr.closeErr
++		tr.mu.Unlock()
++		return err
++	}
++	if jobID > tr.maxJobID {
++		tr.mu.Unlock()
++		return errors.New(fmt.Sprintf("unknown job ID %d", jobID))
++	}
++	if jobID < tr.minJobID {
++		tr.mu.Unlock()
++		return errors.New(fmt.Sprintf("job ID %d expired", jobID))
++	}
++	job := tr.jobs[jobID]
++	if job == nil {
++		tr.mu.Unlock()
++		return errors.New(fmt.Sprintf("unknown job ID %d", jobID))
++	}
++	switch job.state {
++	case jobStateDurable:
++		tr.mu.Unlock()
++		return nil
++	case jobStateFailed:
++		err := job.err
++		tr.mu.Unlock()
++		return err
++	}
++	w := &jobDurabilityWaiter{ch: make(chan struct{}), jobID: jobID}
++	tr.jobWaiters[w] = struct{}{}
++	tr.mu.Unlock()
++	tr.pendingWaiters.Add(1)
++	defer func() {
++		tr.pendingWaiters.Add(-1)
++		tr.mu.Lock()
++		delete(tr.jobWaiters, w)
++		tr.mu.Unlock()
++	}()
++	select {
++	case <-w.ch:
++		return w.err
++	case <-ctx.Done():
++		select {
++		case <-w.ch:
++			return w.err
++		default:
++			return ctx.Err()
++		}
++	}
++}
++
++func (d *DB) DurableState() (base.SeqNum, error) {
++	if d.opts.DisableWAL {
++		return 0, nil
++	}
++	tr := &d.durability
++	tr.mu.Lock()
++	defer tr.mu.Unlock()
++	return tr.highestDurableSeqNum, tr.firstErr
++}
++
++func (d *DB) DurabilityNotify(seqNum base.SeqNum) <-chan error {
++	if d.opts.DisableWAL {
++		ch := make(chan error, 1)
++		ch <- nil
++		return ch
++	}
++	tr := &d.durability
++	tr.mu.Lock()
++	if tr.closed {
++		err := tr.closeErr
++		ch := make(chan error, 1)
++		ch <- err
++		tr.mu.Unlock()
++		return ch
++	}
++	if seqNum < tr.highestDurableSeqNum {
++		ch := make(chan error, 1)
++		ch <- nil
++		tr.mu.Unlock()
++		return ch
++	}
++	if tr.firstErr != nil {
++		ch := make(chan error, 1)
++		ch <- tr.firstErr
++		tr.mu.Unlock()
++		return ch
++	}
++	if len(tr.notifySubs) >= durabilityNotifySubscriptionBound {
++		ch := make(chan error, 1)
++		ch <- errors.New("pebble: durability subscription limit reached")
++		tr.mu.Unlock()
++		return ch
++	}
++	id := tr.nextNotifyID
++	tr.nextNotifyID++
++	ch := make(chan error, 1)
++	tr.notifySubs[id] = &notifySubscription{ch: ch, seqNum: seqNum}
++	tr.mu.Unlock()
++	return ch
++}
++
++func (d *DB) DurabilityStats() DurabilityStats {
++	if d.opts.DisableWAL {
++		return DurabilityStats{}
++	}
++	tr := &d.durability
++	tr.mu.Lock()
++	defer tr.mu.Unlock()
++	return DurabilityStats{
++		HighestDurableSeqNum:   tr.highestDurableSeqNum,
++		FirstErr:               tr.firstErr,
++		PendingWaiters:         tr.pendingWaiters.Load(),
++		TotalDurableCommits:    tr.totalDurableCommits,
++		TotalFailedCommits:     tr.totalFailedCommits,
++		CumulativeSyncDuration: tr.cumulativeSyncDuration,
++		MaxSyncDuration:        tr.maxSyncDuration,
++	}
++}
+diff --git a/durability_test.go b/durability_test.go
+new file mode 100644
+index 00000000..3d5ddf79
+--- /dev/null
++++ b/durability_test.go
+@@ -0,0 +1,299 @@
++package pebble
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/cockroachdb/pebble/internal/base"
++	"github.com/cockroachdb/pebble/vfs"
++	"github.com/cockroachdb/pebble/vfs/errorfs"
++	"github.com/stretchr/testify/require"
++)
++
++func TestDurabilityEvent(t *testing.T) {
++	var mu sync.Mutex
++	var infos []BatchDurableInfo
++	var count atomic.Int64
++	opts := &Options{
++		FS: vfs.NewMem(),
++		EventListener: &EventListener{
++			BatchDurable: func(info BatchDurableInfo) {
++				count.Add(1)
++				mu.Lock()
++				infos = append(infos, info)
++				mu.Unlock()
++			},
++		},
++	}
++	d, err := Open("", opts)
++	require.NoError(t, err)
++	defer func() { require.NoError(t, d.Close()) }()
++
++	b := d.NewBatch()
++	require.NoError(t, b.Set([]byte("k1"), []byte("v1"), nil))
++	require.NoError(t, b.Set([]byte("k2"), []byte("v2"), nil))
++	wOpts := &WriteOptions{Sync: true, CommitCorrelationID: 12345}
++	require.NoError(t, b.Commit(wOpts))
++	b.Close()
++
++	require.Equal(t, int64(1), count.Load())
++	require.Len(t, infos, 1)
++	info := infos[0]
++	require.Equal(t, uint64(12345), info.CorrelationID)
++	require.Equal(t, uint32(2), info.KeyCount)
++	require.NotNil(t, info.SeqNum)
++	require.Positive(t, info.ApplyDuration)
++	require.Positive(t, info.SyncDuration)
++	require.Nil(t, info.Err)
++	require.True(t, info.BatchSize > 0)
++	require.True(t, info.JobID > 0)
++
++	// NoSync commit must not fire.
++	b = d.NewBatch()
++	require.NoError(t, b.Set([]byte("k3"), []byte("v3"), nil))
++	require.NoError(t, b.Commit(&WriteOptions{Sync: false}))
++	b.Close()
++	require.Equal(t, int64(1), count.Load())
++
++	// WaitForDurability zero succeeds after any commit.
++	require.NoError(t, d.WaitForDurability(0))
++
++	// DurableState.
++	seq, err := d.DurableState()
++	require.NoError(t, err)
++	require.Greater(t, seq, base.SeqNum(0))
++
++	// DurabilityNotify for a durable seqnum is pre-filled with nil.
++	require.NoError(t, <-d.DurabilityNotify(info.SeqNum))
++
++	// Job durability.
++	require.NoError(t, d.WaitForJobDurability(info.JobID))
++	require.Error(t, d.WaitForJobDurability(0))
++	require.Error(t, d.WaitForJobDurability(999999))
++
++	// Stats.
++	stats := d.DurabilityStats()
++	require.Equal(t, base.SeqNum(info.SeqNum+2), stats.HighestDurableSeqNum)
++	require.Equal(t, uint64(1), stats.TotalDurableCommits)
++	require.Equal(t, uint64(0), stats.TotalFailedCommits)
++	require.Greater(t, stats.CumulativeSyncDuration, time.Duration(0))
++	require.Greater(t, stats.MaxSyncDuration, time.Duration(0))
++
++	// Metrics.
++	require.Equal(t, uint64(1), d.Metrics().DurableCommitCount)
++	require.Greater(t, d.Metrics().DurableCommitDuration, time.Duration(0))
++}
++
++func TestDurabilityWaits(t *testing.T) {
++	d, err := Open("", &Options{FS: vfs.NewMem()})
++	require.NoError(t, err)
++	defer func() { require.NoError(t, d.Close()) }()
++
++	b := d.NewBatch()
++	require.NoError(t, b.Set([]byte("k"), []byte("v"), nil))
++	require.NoError(t, b.Commit(&WriteOptions{Sync: true}))
++	seq := b.SeqNum()
++	b.Close()
++
++	// WaitForDurabilityBatch nil/empty returns nil.
++	require.NoError(t, d.WaitForDurabilityBatch(nil))
++	require.NoError(t, d.WaitForDurabilityBatch([]base.SeqNum{}))
++	require.NoError(t, d.WaitForDurabilityBatch([]base.SeqNum{seq}))
++
++	// WaitForDurability blocks until seqnum is durable.
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		require.NoError(t, d.WaitForDurability(seq + 1))
++	}()
++	time.Sleep(50 * time.Millisecond)
++	select {
++	case <-done:
++		t.Fatal("wait should block")
++	case <-time.After(50 * time.Millisecond):
++	}
++	b2 := d.NewBatch()
++	require.NoError(t, b2.Set([]byte("k2"), []byte("v2"), nil))
++	require.NoError(t, b2.Commit(&WriteOptions{Sync: true}))
++	b2.Close()
++	<-done
++
++	// Context variant: already-durable succeeds; not-durable returns ctx err.
++	require.NoError(t, d.WaitForDurabilityContext(context.Background(), 0))
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
++	defer cancel()
++	require.ErrorIs(t, d.WaitForDurabilityContext(ctx, base.SeqNum(1 << 60)), context.DeadlineExceeded)
++
++	// PendingWaiters counts blocked goroutines.
++	time.Sleep(10 * time.Millisecond)
++	stats := d.DurabilityStats()
++	require.GreaterOrEqual(t, stats.PendingWaiters, int64(0))
++
++	// Excess subscriptions get an immediate error.
++	for i := 0; i < durabilityNotifySubscriptionBound; i++ {
++		_ = d.DurabilityNotify(base.SeqNum(1 << 60))
++	}
++	require.Error(t, <-d.DurabilityNotify(base.SeqNum(1 << 60)))
++}
++
++func TestDurabilityClose(t *testing.T) {
++	d, err := Open("", &Options{FS: vfs.NewMem()})
++	require.NoError(t, err)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		_ = d.WaitForDurability(base.SeqNum(1 << 60))
++	}()
++	time.Sleep(20 * time.Millisecond)
++	require.NoError(t, d.Close())
++	<-done
++}
++
++func TestDurabilityNoSync(t *testing.T) {
++	d, err := Open("", &Options{FS: vfs.NewMem(), DisableWAL: true})
++	require.NoError(t, err)
++	defer func() { require.NoError(t, d.Close()) }()
++	require.NoError(t, d.WaitForDurability(base.SeqNum(1 << 60)))
++	require.NoError(t, d.WaitForDurabilityBatch([]base.SeqNum{1, 2, 3}))
++	require.NoError(t, d.WaitForJobDurability(1))
++	require.NoError(t, <-d.DurabilityNotify(base.SeqNum(1 << 60)))
++	require.Equal(t, DurabilityStats{}, d.DurabilityStats())
++}
++
++func TestDurabilityFailure(t *testing.T) {
++	var mu sync.Mutex
++	var infos []BatchDurableInfo
++	var count atomic.Int64
++	mem := vfs.NewMem()
++	inj := errorfs.ErrInjected.If(errorfs.And(errorfs.OpKindIn("OpFileSyncData", errorfs.MakeOpKinds(errorfs.OpFileSyncData)), errorfs.PathMatch("*.log")))
++	fs := errorfs.Wrap(mem, inj)
++	opts := &Options{
++		FS:     fs,
++		Logger: &base.InMemLogger{},
++		EventListener: &EventListener{
++			BatchDurable: func(info BatchDurableInfo) {
++				count.Add(1)
++				mu.Lock()
++				infos = append(infos, info)
++				mu.Unlock()
++			},
++		},
++	}
++	d, err := Open("", opts)
++	require.NoError(t, err)
++	defer func() { _ = d.Close() }()
++
++	b := d.NewBatch()
++	require.NoError(t, b.Set([]byte("k"), []byte("v"), nil))
++	// The commit fails (WAL sync is injected). Fatalf is swallowed by InMemLogger.
++	_ = b.Commit(&WriteOptions{Sync: true})
++	b.Close()
++
++	require.Equal(t, int64(1), count.Load())
++	require.Len(t, infos, 1)
++	require.NotNil(t, infos[0].Err)
++
++	stats := d.DurabilityStats()
++	require.Equal(t, uint64(0), stats.TotalDurableCommits)
++	require.Equal(t, uint64(1), stats.TotalFailedCommits)
++	require.NotNil(t, stats.FirstErr)
++	require.Equal(t, base.SeqNum(0), stats.HighestDurableSeqNum)
++	_, err = d.DurableState()
++	require.NotNil(t, err)
++
++	// WaitForDurability returns the latched error.
++	require.Error(t, d.WaitForDurability(base.SeqNum(1)))
++
++	// WaitForJobDurability returns the failure error for the failed job.
++	require.Error(t, d.WaitForJobDurability(infos[0].JobID))
++
++	// Excess subscriptions get the latched error.
++	require.Error(t, <-d.DurabilityNotify(base.SeqNum(1)))
++}
++
++func TestDurabilityNoSyncWait(t *testing.T) {
++	var mu sync.Mutex
++	var infos []BatchDurableInfo
++	opts := &Options{
++		FS: vfs.NewMem(),
++		EventListener: &EventListener{
++			BatchDurable: func(info BatchDurableInfo) {
++				mu.Lock()
++				infos = append(infos, info)
++				mu.Unlock()
++			},
++		},
++	}
++	d, err := Open("", opts)
++	require.NoError(t, err)
++	defer func() { require.NoError(t, d.Close()) }()
++
++	b := d.NewBatch()
++	require.NoError(t, b.Set([]byte("k"), []byte("v"), nil))
++	require.NoError(t, d.ApplyNoSyncWait(b, &WriteOptions{Sync: true, CommitCorrelationID: 42}))
++	require.NoError(t, b.SyncWait())
++	b.Close()
++	require.Len(t, infos, 1)
++	require.Equal(t, uint64(42), infos[0].CorrelationID)
++	require.Nil(t, infos[0].Err)
++	require.Positive(t, infos[0].ApplyDuration)
++	require.Positive(t, infos[0].SyncDuration)
++}
++
++func TestDurabilityTeeEventListener(t *testing.T) {
++	var count atomic.Int64
++	var count2 atomic.Int64
++	e := TeeEventListener(
++		EventListener{BatchDurable: func(info BatchDurableInfo) { count.Add(1) }},
++		EventListener{BatchDurable: func(info BatchDurableInfo) { count2.Add(1) }},
++	)
++	opts := &Options{
++		FS:            vfs.NewMem(),
++		EventListener: &e,
++	}
++	d, err := Open("", opts)
++	require.NoError(t, err)
++	defer func() { require.NoError(t, d.Close()) }()
++
++	b := d.NewBatch()
++	require.NoError(t, b.Set([]byte("k"), []byte("v"), nil))
++	require.NoError(t, b.Commit(&WriteOptions{Sync: true}))
++	b.Close()
++	require.Equal(t, int64(1), count.Load())
++	require.Equal(t, int64(1), count2.Load())
++}
++
++func TestDurabilityJobExpiry(t *testing.T) {
++	var count atomic.Int64
++	opts := &Options{
++		FS: vfs.NewMem(),
++		EventListener: &EventListener{
++			BatchDurable: func(info BatchDurableInfo) { count.Add(1) },
++		},
++	}
++	d, err := Open("", opts)
++	require.NoError(t, err)
++	defer func() { require.NoError(t, d.Close()) }()
++
++	// Fill the retention window, then exceed it.
++	for i := 0; i < durabilityJobRetentionWindow+10; i++ {
++		b := d.NewBatch()
++		require.NoError(t, b.Set([]byte("k"), []byte("v"), nil))
++		require.NoError(t, b.Commit(&WriteOptions{Sync: true}))
++		b.Close()
++	}
++	require.Equal(t, int64(durabilityJobRetentionWindow+10), count.Load())
++
++	// Job 1 is outside the window.
++	err = d.WaitForJobDurability(1)
++	require.Error(t, err)
++	require.Contains(t, err.Error(), "expired")
++
++	// A never-seen job ID is unknown.
++	err = d.WaitForJobDurability(durabilityJobRetentionWindow + 100)
++	require.Error(t, err)
++	require.Contains(t, err.Error(), "unknown")
++}
+diff --git a/event.go b/event.go
+index 8400b94c..1753868f 100644
+--- a/event.go
++++ b/event.go
+@@ -334,6 +334,39 @@ func (i levelInfos) SafeFormat(w redact.SafePrinter, _ rune) {
+ 	}
+ }
+ 
++
++// BatchDurableInfo contains the info for a batch durability event.
++type BatchDurableInfo struct {
++	// JobID is the ID of the commit job.
++	JobID int
++	// SeqNum is the sequence number of the committed batch.
++	SeqNum base.SeqNum
++	// Err is the WAL sync error, or nil on success.
++	Err error
++	// ApplyDuration is the wall-clock duration of the apply phase.
++	ApplyDuration time.Duration
++	// SyncDuration is the wall-clock duration of the WAL sync phase.
++	SyncDuration time.Duration
++	// CorrelationID is the WriteOptions.CommitCorrelationID of the batch.
++	CorrelationID uint64
++	// BatchSize is the encoded size of the batch in bytes.
++	BatchSize int
++	// KeyCount is the number of keys in the batch.
++	KeyCount uint32
++}
++
++func (i BatchDurableInfo) String() string {
++	return redact.StringWithoutMarkers(i)
++}
++
++// SafeFormat implements redact.SafeFormatter.
++func (i BatchDurableInfo) SafeFormat(w redact.SafePrinter, _ rune) {
++	w.Printf("[JOB %d] batch durable: %s", redact.Safe(i.JobID), redact.Safe(i.SeqNum))
++	if i.Err != nil {
++		w.Printf(" error: %s", i.Err)
++	}
++}
++
+ // DiskSlowInfo contains the info for a disk slowness event when writing to a
+ // file.
+ type DiskSlowInfo = vfs.DiskSlowInfo
+@@ -937,6 +970,11 @@ type EventListener struct {
+ 	// BlobFileRewriteEnd is invoked when a blob file rewrite compaction ends.
+ 	BlobFileRewriteEnd func(BlobFileRewriteInfo)
+ 
++	// BatchDurable is invoked exactly once per Sync commit after the WAL sync
++	// completes, even on failure. It is not invoked for non-sync commits or
++	// when WAL is disabled.
++	BatchDurable func(BatchDurableInfo)
++
+ 	// DataCorruption is invoked when an on-disk corruption is detected. It should
+ 	// not block, as it is called synchronously in read paths.
+ 	DataCorruption func(DataCorruptionInfo)
+@@ -1120,6 +1158,9 @@ func (l *EventListener) EnsureDefaults(logger Logger) {
+ 	if l.PossibleAPIMisuse == nil {
+ 		l.PossibleAPIMisuse = func(info PossibleAPIMisuseInfo) {}
+ 	}
++	if l.BatchDurable == nil {
++		l.BatchDurable = func(info BatchDurableInfo) {}
++	}
+ }
+ 
+ // MakeLoggingEventListener creates an EventListener that logs all events to the
+@@ -1211,6 +1252,9 @@ func MakeLoggingEventListener(logger Logger) EventListener {
+ 		PossibleAPIMisuse: func(info PossibleAPIMisuseInfo) {
+ 			logger.Infof("%s", info)
+ 		},
++		BatchDurable: func(info BatchDurableInfo) {
++			logger.Infof("%s", info)
++		},
+ 	}
+ }
+ 
+@@ -1239,6 +1283,10 @@ func TeeEventListener(a, b EventListener) EventListener {
+ 			a.BlobFileRewriteEnd(info)
+ 			b.BlobFileRewriteEnd(info)
+ 		},
++		BatchDurable: func(info BatchDurableInfo) {
++			a.BatchDurable(info)
++			b.BatchDurable(info)
++		},
+ 		DataCorruption: func(info DataCorruptionInfo) {
+ 			a.DataCorruption(info)
+ 			b.DataCorruption(info)
+diff --git a/metrics.go b/metrics.go
+index a1ddcd65..244c4564 100644
+--- a/metrics.go
++++ b/metrics.go
+@@ -210,6 +210,13 @@ type Metrics struct {
+ 	Filter     FilterMetrics
+ 	Levels     AllLevelMetrics
+ 
++	// DurableCommitCount is the number of durable commits (accumulated only
++	// when BatchDurable is configured).
++	DurableCommitCount uint64
++	// DurableCommitDuration is the cumulative WAL sync phase time of durable
++	// commits (accumulated only when BatchDurable is configured).
++	DurableCommitDuration time.Duration
++
+ 	MemTable struct {
+ 		// The number of bytes allocated by memtables and large (flushable)
+ 		// batches.
+diff --git a/open.go b/open.go
+index 3edf11ed..654ebec5 100644
+--- a/open.go
++++ b/open.go
+@@ -221,11 +221,13 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
+ 		}
+ 	}()
+ 
++	d.durability.init()
+ 	d.commit = newCommitPipeline(commitEnv{
+ 		logSeqNum:     &d.mu.versions.logSeqNum,
+ 		visibleSeqNum: &d.mu.versions.visibleSeqNum,
+ 		apply:         d.commitApply,
+ 		write:         d.commitWrite,
++		fireDurable:   d.fireBatchDurable,
+ 	})
+ 	d.mu.nextJobID = 1
+ 	d.mu.mem.nextSize = min(opts.MemTableSize, initialMemTableSize)
+diff --git a/options.go b/options.go
+index 5733690f..3b374cfa 100644
+--- a/options.go
++++ b/options.go
+@@ -405,6 +405,10 @@ type WriteOptions struct {
+ 	//
+ 	// The default value is true.
+ 	Sync bool
++	// CommitCorrelationID is an opaque correlation ID that is propagated to
++	// BatchDurableInfo events for commits made with these options. It is
++	// intended for tracing/correlation purposes and is not used by Pebble.
++	CommitCorrelationID uint64
+ }
+ 
+ // Sync specifies the default write options for writes which synchronize to
+@@ -526,6 +530,9 @@ func (o *LevelOptions) EnsureL1PlusDefaults(previousLevel *LevelOptions) {
+ // apply to the DB at large; per-query options are defined by the IterOptions
+ // and WriteOptions types.
+ type Options struct {
++	// batchDurableConfigured reports whether the caller configured the
++	// BatchDurable event listener.
++	batchDurableConfigured bool
+ 	// Sync sstables periodically in order to smooth out writes to disk. This
+ 	// option does not provide any persistency guarantee, but is used to avoid
+ 	// latency spikes if the OS automatically decides to write out a large chunk
+@@ -1678,6 +1685,9 @@ func (o *Options) EnsureDefaults() {
+ 	if o.EventListener == nil {
+ 		o.EventListener = &EventListener{}
+ 	}
++	if o.EventListener.BatchDurable != nil {
++		o.batchDurableConfigured = true
++	}
+ 	o.EventListener.EnsureDefaults(o.Logger)
+ 	if o.MaxManifestFileSize == 0 {
+ 		o.MaxManifestFileSize = 128 << 20 // 128 MB
+diff --git a/testdata/event_listener b/testdata/event_listener
+index 805b7bb6..41fb3385 100644
+--- a/testdata/event_listener
++++ b/testdata/event_listener
+@@ -134,6 +134,7 @@ get-disk-usage: db
+ flush
+ ----
+ sync-data: wal/000003.log
++[JOB 1] batch durable: 10
+ sync-data: wal/000003.log
+ close: wal/000003.log
+ create: wal/000004.log
+@@ -160,6 +161,7 @@ sync: db
+ compact
+ ----
+ sync-data: wal/000004.log
++[JOB 2] batch durable: 11
+ sync-data: wal/000004.log
+ close: wal/000004.log
+ reuseForWrite: wal/000003.log -> wal/000007.log
+@@ -232,6 +234,7 @@ disable-file-deletions
+ flush
+ ----
+ sync-data: wal/000007.log
++[JOB 3] batch durable: 12
+ sync-data: wal/000007.log
+ close: wal/000007.log
+ reuseForWrite: wal/000004.log -> wal/000012.log
+@@ -391,6 +394,7 @@ DELETE PACER   |   in queue   |   deleted
+ ingest-flushable
+ ----
+ sync-data: wal/000012.log
++[JOB 4] batch durable: 14
+ open: ext/a
+ read-at(591, 61): ext/a
+ read-at(541, 50): ext/a

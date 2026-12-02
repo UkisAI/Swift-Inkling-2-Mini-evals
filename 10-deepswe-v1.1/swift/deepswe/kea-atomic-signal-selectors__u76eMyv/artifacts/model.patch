@@ -1,0 +1,941 @@
+diff --git a/src/atomic/engine.ts b/src/atomic/engine.ts
+new file mode 100644
+index 0000000..1a08161
+--- /dev/null
++++ b/src/atomic/engine.ts
+@@ -0,0 +1,461 @@
++/*
++  Atomic Signal Selector Engine
++
++  Tracks leaf-level dependencies for selectors so that re-evaluation and
++  React re-renders happen only when the accessed state (or derived selectors)
++  change. Enabled via `resetContext({ atomicSelectors: true })`.
++*/
++import { Logic } from '../types'
++import { getContext, getStoreState } from '../kea/context-core'
++import { shallowCompare } from '../utils'
++
++export const ATOMIC_CIRCULAR_ERROR = '[KEA] Circular dependency detected'
++
++interface AtomicRecord {
++  pathString: string
++  name: string
++  logicPath: any[]
++  leafPaths: Set<string>
++  selectorNames: Set<string>
++  dependencies: string[]
++  dependents: string[]
++  evaluations: number
++  dirtyCause: string | null
++  leafValues: Map<string, any>
++  selectorValues: Map<string, any>
++  lastProps: any
++  lastResult: any
++  hasResult: boolean
++  wrapper?: (state: any, props: any) => any
++}
++
++interface Collector {
++  paths: Set<string>
++  selectorDeps: Set<string>
++}
++
++const collectorStack: Collector[] = []
++const rawTargets = new WeakMap<object, any>()
++
++function isAtomicEnabled(): boolean {
++  try {
++    return !!getContext()?.options?.atomicSelectors
++  } catch {
++    return false
++  }
++}
++
++function getRegistry(): { records: Map<string, AtomicRecord> } {
++  const ctx: any = getContext()
++  if (!ctx.atomicRegistry) {
++    ctx.atomicRegistry = { records: new Map<string, AtomicRecord>() }
++  }
++  return ctx.atomicRegistry
++}
++
++function getRecord(logic: Logic, key: string): AtomicRecord {
++  const reg = getRegistry()
++  const id = `${logic.pathString}::${key}`
++  let rec = reg.records.get(id)
++  if (!rec) {
++    rec = {
++      pathString: logic.pathString,
++      name: key,
++      logicPath: [...logic.path],
++      leafPaths: new Set(),
++      selectorNames: new Set(),
++      dependencies: [],
++      dependents: [],
++      evaluations: 0,
++      dirtyCause: null,
++      leafValues: new Map(),
++      selectorValues: new Map(),
++      lastProps: undefined,
++      lastResult: undefined,
++      hasResult: false,
++    }
++    reg.records.set(id, rec)
++  }
++  return rec
++}
++
++function findRaw(state: any): any {
++  return (state && rawTargets.get(state)) || state
++}
++
++function recordLeafPaths(collector: Collector, prefix: any[]): string[] {
++  const prefixStr = prefix.join('.')
++  const prefixKey = prefixStr + '.'
++  const seen = new Set<string>()
++  for (const full of collector.paths) {
++    if (full === prefixStr) continue
++    if (!full.startsWith(prefixKey)) continue
++    const rel = full.slice(prefixKey.length)
++    if (!rel) continue
++    seen.add(rel)
++  }
++  // drop paths that are strict prefixes of other recorded paths
++  const arr = [...seen]
++  const filtered = arr.filter((p) => !arr.some((q) => q !== p && q.startsWith(p + '.')))
++  return [...new Set(filtered)].sort()
++}
++
++function parseSegment(seg: string): { marker: 'map' | 'set' | null; key: string } {
++  const m = /^(map|set):(.*)$/.exec(seg)
++  if (m) return { marker: m[1] as 'map' | 'set', key: m[2] }
++  return { marker: null, key: seg }
++}
++
++function readPath(raw: any, prefix: any[], rel: string): any {
++  let v = raw
++  for (const seg of [...prefix, ...rel.split('.')]) {
++    if (v == null) return undefined
++    const { marker, key } = parseSegment(seg)
++    if (marker === 'map') {
++      if (v instanceof Map) return v.get(key)
++      return undefined
++    }
++    if (marker === 'set') {
++      if (v instanceof Set) return v.has(key)
++      return undefined
++    }
++    v = v[key]
++  }
++  return v
++}
++
++function makeStateProxy(raw: any, prefix: any[], collector: Collector): any {
++  const cache = new Map<object, any>()
++  const root = new Proxy(raw, makeObjectHandler(raw, [], collector, cache))
++  rawTargets.set(root, raw)
++  return root
++}
++
++function childProxy(value: any, path: any[], collector: Collector, cache: Map<object, any>): any {
++  if (cache.has(value)) return cache.get(value)
++  let proxy: any
++  if (Array.isArray(value)) {
++    proxy = new Proxy(value, {
++      get(t, key) {
++        if (typeof key === 'symbol') return Reflect.get(t, key)
++        const v = Reflect.get(t, key)
++        if (key === 'length') return t.length
++        if (/^\d+$/.test(String(key)) && Number(key) < t.length) {
++          collector.paths.add([...path, String(key)].join('.'))
++          return v
++        }
++        if (typeof v === 'function') return v.bind(proxy)
++        return v
++      },
++    })
++  } else if (value instanceof Map) {
++    proxy = new Proxy(value, {
++      get(t, key) {
++        if (typeof key === 'symbol') return Reflect.get(t, key)
++        if (key === 'size') return t.size
++        if (key === 'get') {
++          return (k: any) => {
++            collector.paths.add([...path, `map:${String(k)}`].join('.'))
++            return t.get(k)
++          }
++        }
++        if (key === 'has') {
++          return (k: any) => {
++            collector.paths.add([...path, `map:${String(k)}`].join('.'))
++            return t.has(k)
++          }
++        }
++        if (key === 'set') {
++          return (k: any, v2: any) => {
++            collector.paths.add([...path, `map:${String(k)}`].join('.'))
++            return t.set(k, v2)
++          }
++        }
++        if (key === 'delete') {
++          return (k: any) => {
++            collector.paths.add([...path, `map:${String(k)}`].join('.'))
++            return t.delete(k)
++          }
++        }
++        const v = Reflect.get(t, key)
++        if (typeof v === 'function') return v.bind(proxy)
++        return v
++      },
++    })
++  } else if (value instanceof Set) {
++    proxy = new Proxy(value, {
++      get(t, key) {
++        if (typeof key === 'symbol') return Reflect.get(t, key)
++        if (key === 'size') return t.size
++        if (key === 'has') {
++          return (k: any) => {
++            collector.paths.add([...path, `set:${String(k)}`].join('.'))
++            return t.has(k)
++          }
++        }
++        if (key === 'add') {
++          return (k: any) => {
++            collector.paths.add([...path, `set:${String(k)}`].join('.'))
++            return t.add(k)
++          }
++        }
++        if (key === 'delete') {
++          return (k: any) => {
++            collector.paths.add([...path, `set:${String(k)}`].join('.'))
++            return t.delete(k)
++          }
++        }
++        const v = Reflect.get(t, key)
++        if (typeof v === 'function') return v.bind(proxy)
++        return v
++      },
++    })
++  } else {
++    proxy = new Proxy(value, makeObjectHandler(value, path, collector, cache))
++  }
++  cache.set(value, proxy)
++  rawTargets.set(proxy, value)
++  return proxy
++}
++
++function makeObjectHandler(target: any, path: any[], collector: Collector, cache: Map<object, any>): ProxyHandler<any> {
++  return {
++    get(t, key) {
++      if (typeof key === 'symbol') return Reflect.get(t, key)
++      const value = Reflect.get(t, key)
++      const newPath = [...path, String(key)]
++      collector.paths.add(newPath.join('.'))
++      if (value !== null && typeof value === 'object') {
++        return childProxy(value, newPath, collector, cache)
++      }
++      return value
++    },
++  }
++}
++
++function unwrap(value: any): any {
++  let cur = value
++  let guard = 0
++  while (cur !== null && typeof cur === 'object' && rawTargets.has(cur) && guard++ < 32) {
++    cur = rawTargets.get(cur)
++  }
++  return cur
++}
++
++function isEqual(a: any, b: any): boolean {
++  return a === b
++}
++
++function shallowPropsChanged(a: any, b: any): boolean {
++  if (a === b) return false
++  if (!a || !b) return true
++  return !shallowCompare(a, b)
++}
++
++function findCause(rec: AtomicRecord, raw: any, logicPath: any[], props: any): string | null {
++  if (shallowPropsChanged(rec.lastProps, props)) return 'props'
++  for (const p of rec.leafPaths) {
++    const cur = readPath(raw, logicPath, p)
++    if (!isEqual(cur, rec.leafValues.get(p))) return p
++  }
++  for (const name of rec.selectorNames) {
++    const upstream = getRegistry().records.get(`${rec.pathString}::${name}`)
++    if (!upstream || !upstream.hasResult) return `selector:${name}`
++    const upstreamCause = findCause(upstream, raw, upstream.logicPath, undefined)
++    if (upstreamCause !== null) return `selector:${name}`
++    if (!isEqual(upstream.lastResult, rec.selectorValues.get(name))) return `selector:${name}`
++  }
++  return null
++}
++
++function updateDependents(pathString: string): void {
++  const reg = getRegistry()
++  for (const rec of reg.records.values()) {
++    if (rec.pathString === pathString) rec.dependents = []
++  }
++  const records = [...reg.records.values()].filter((r) => r.pathString === pathString)
++  for (const rec of records) {
++    for (const name of rec.selectorNames) {
++      const target = reg.records.get(`${pathString}::${name}`)
++      if (target && !target.dependents.includes(rec.name)) {
++        target.dependents.push(rec.name)
++      }
++    }
++    for (const p of rec.leafPaths) {
++      const root = p.split('.')[0]
++      if (root === rec.name) continue
++      const target = reg.records.get(`${pathString}::${root}`)
++      if (target && !target.dependents.includes(rec.name)) {
++        target.dependents.push(rec.name)
++      }
++    }
++  }
++}
++
++function topoOrder(records: AtomicRecord[]): string[] {
++  const byName = new Map(records.map((r) => [r.name, r]))
++  const deps = new Map<string, Set<string>>()
++  for (const rec of records) {
++    deps.set(rec.name, new Set(rec.selectorNames))
++  }
++  // leaf paths imply an edge to the selector that owns that state path
++  for (const rec of records) {
++    for (const p of rec.leafPaths) {
++      const root = p.split('.')[0]
++      if (root === rec.name) continue
++      if (byName.has(root)) deps.get(rec.name)!.add(root)
++    }
++  }
++  const visited = new Set<string>()
++  const order: string[] = []
++  const dfs = (name: string) => {
++    if (visited.has(name)) return
++    visited.add(name)
++    for (const dep of deps.get(name) ?? []) {
++      if (byName.has(dep)) dfs(dep)
++    }
++    order.push(name)
++  }
++  for (const name of byName.keys()) dfs(name)
++  return order
++}
++
++function atomicSelect(logic: Logic, key: string, inner: Function, state: any, props: any): any {
++  const rec = getRecord(logic, key)
++  rec.wrapper = (s: any, p: any) => atomicSelect(logic, key, inner, s, p)
++  const raw = findRaw(state)
++
++  // record structural dependency on the currently computing selector
++  const outerCollector = collectorStack.length ? collectorStack[collectorStack.length - 1] : null
++  if (outerCollector) outerCollector.selectorDeps.add(key)
++
++  const cause = rec.hasResult ? findCause(rec, raw, logic.path, props) : null
++  if (rec.hasResult && cause === null) {
++    return rec.lastResult
++  }
++
++  rec.dirtyCause = cause
++  const collector: Collector = { paths: new Set(), selectorDeps: new Set() }
++  collectorStack.push(collector)
++  try {
++    const proxied = makeStateProxy(raw, logic.path, collector)
++    const result = inner(proxied, props)
++    const relative = recordLeafPaths(collector, logic.path)
++    const selectorDeps = [...collector.selectorDeps]
++
++    rec.leafPaths = new Set(relative)
++    rec.selectorNames = new Set(selectorDeps)
++    rec.dependencies = [...relative, ...selectorDeps].sort()
++    rec.leafValues = new Map(relative.map((p) => [p, readPath(raw, logic.path, p)]))
++    rec.selectorValues = new Map(selectorDeps.map((n) => [n, getRegistry().records.get(`${logic.pathString}::${n}`)?.lastResult]))
++    rec.lastProps = props
++    rec.lastResult = unwrap(result)
++    rec.hasResult = true
++    updateDependents(logic.pathString)
++    return rec.lastResult
++  } finally {
++    collectorStack.pop()
++  }
++}
++
++export function wrapAtomicSelector(logic: Logic, key: string, selector: Function): any {
++  if (!isAtomicEnabled()) return selector
++  const id = `${logic.pathString}::${key}`
++  getRecord(logic, key)
++  const wrapper = function (state?: any, props?: any) {
++    return atomicSelect(logic, key, selector, state, props)
++  }
++  wrapper.__atomicId = id
++  return wrapper
++}
++
++export function buildSelectorHealth(logic: Logic): any {
++  const reg = getRegistry()
++  const records = [...reg.records.values()].filter((r) => r.pathString === logic.pathString)
++  const selectors: Record<string, any> = {}
++  for (const rec of records) {
++    selectors[rec.name] = {
++      dependencies: [...rec.leafPaths, ...rec.selectorNames].sort(),
++      dependents: [...rec.dependents].sort(),
++      evaluations: rec.evaluations,
++      dirtyCause: rec.dirtyCause,
++    }
++  }
++  return { selectors, topologicalOrder: topoOrder(records) }
++}
++
++/**
++ * Detect selector dependency cycles during the build phase. Throws with
++ * "[KEA] Circular dependency detected" when a loop is found.
++ */
++export function detectSelectorCycles(depsMap: Map<string, Set<string>>): void {
++  const WHITE = 0, GRAY = 1, BLACK = 2
++  const color = new Map<string, number>()
++  for (const name of depsMap.keys()) color.set(name, WHITE)
++  const dfs = (node: string) => {
++    color.set(node, GRAY)
++    for (const dep of depsMap.get(node) ?? []) {
++      if (!depsMap.has(dep)) continue
++      const c = color.get(dep)
++      if (c === GRAY) throw new Error(ATOMIC_CIRCULAR_ERROR)
++      if (c === WHITE) dfs(dep)
++    }
++    color.set(node, BLACK)
++  }
++  for (const name of depsMap.keys()) {
++    if (color.get(name) === WHITE) dfs(name)
++  }
++}
++
++export function isAtomicEnabledContext(): boolean {
++  return isAtomicEnabled()
++}
++
++export function proxyValue(value: any, path: any[], collector: Collector): any {
++  if (value === null || typeof value !== 'object') return value
++  const cache = new Map<object, any>()
++  return childProxy(value, path, collector, cache)
++}
++
++export function proxySelectorParams(logic: Logic, args: any[], params: any[]): any[] {
++  const collector = collectorStack[collectorStack.length - 1]
++  if (!collector) return params
++  return params.map((v, i) => {
++    if (v === null || typeof v !== 'object') return v
++    const arg = args[i]
++    const upstreamName = arg && arg.__atomicId ? arg.__atomicId.split('::')[1] : null
++    if (!upstreamName) return v
++    // params that get leaf-tracked do not need a structural selector dep
++    collector.selectorDeps.delete(upstreamName)
++    return proxyValue(v, [...logic.path, upstreamName], collector)
++  })
++}
++
++export function runAtomicPropagation(): void {
++  try {
++    const reg = getRegistry()
++    const logicPathStrings = [...new Set([...reg.records.values()].map((r) => r.pathString))]
++    for (const pathString of logicPathStrings) {
++      const records = [...reg.records.values()].filter((r) => r.pathString === pathString)
++      const order = topoOrder(records)
++      for (const name of order) {
++        const rec = reg.records.get(`${pathString}::${name}`)
++        if (rec && rec.hasResult && rec.wrapper) {
++          try {
++            rec.wrapper(getStoreState(), rec.lastProps)
++          } catch {
++            // ignore errors during propagation
++          }
++        }
++      }
++    }
++  } catch {
++    // never let the engine break kea
++  }
++}
++
++export function countEvaluation(logic: Logic, key: string): void {
++  if (!isAtomicEnabled()) return
++  const rec = getRegistry().records.get(`${logic.pathString}::${key}`)
++  if (rec) rec.evaluations += 1
++}
+diff --git a/src/atomic/plugin.ts b/src/atomic/plugin.ts
+new file mode 100644
+index 0000000..453acff
+--- /dev/null
++++ b/src/atomic/plugin.ts
+@@ -0,0 +1,15 @@
++import { KeaPlugin } from '../types'
++import { buildSelectorHealth } from './engine'
++
++export const atomicPlugin: KeaPlugin = {
++  name: 'atomic-selectors',
++
++  // register the selectorHealth field so it is proxied to the logic wrapper
++  defaults: () => ({ selectorHealth: undefined }),
++
++  events: {
++    afterBuild(logic) {
++      logic.selectorHealth = () => buildSelectorHealth(logic)
++    },
++  },
++}
+diff --git a/src/core/connect.ts b/src/core/connect.ts
+index 2e04f57..b7f1903 100644
+--- a/src/core/connect.ts
++++ b/src/core/connect.ts
+@@ -2,6 +2,7 @@ import { BuiltLogic, ConnectDefinitions, Logic, LogicBuilder, LogicWrapper, Sele
+ import { isBuiltLogic, isLogicWrapper } from '../utils'
+ import { getContext, getStoreState } from '../kea/context'
+ import { createActionType } from './actions'
++import { wrapAtomicSelector } from '../atomic/engine'
+ 
+ /*
+   Copy the connect'ed logic stores' selectors and actions into this object
+@@ -108,7 +109,7 @@ export function connect<L extends Logic = Logic>(
+             throw new Error(`Connected selector "${to}" on logic "${logic.pathString}" is undefined.`)
+           }
+           if (selector) {
+-            logic.selectors[to] = selector
++            logic.selectors[to] = wrapAtomicSelector(logic, to, selector)
+           } else if (getContext().buildHeap.includes(otherLogic)) {
+             // circular build (otherLogic -> logic -> otherLogic)
+             logic.selectors[to] = (state, props) =>
+diff --git a/src/core/index.ts b/src/core/index.ts
+index 2a1500d..c00254e 100644
+--- a/src/core/index.ts
++++ b/src/core/index.ts
+@@ -1,6 +1,6 @@
+ import { CreateStoreOptions, KeaPlugin } from '../types'
+ import { listeners, ListenersPluginContext, sharedListeners } from './listeners'
+-import { getPluginContext, setPluginContext } from '../kea/context'
++import { getPluginContext, setPluginContext, getContext } from '../kea/context'
+ import { connect } from './connect'
+ import { actions } from './actions'
+ import { defaults } from './defaults'
+@@ -8,6 +8,7 @@ import { reducers } from './reducers'
+ import { selectors } from './selectors'
+ import { events } from './events'
+ import { runPlugins } from '../kea/plugins'
++import { runAtomicPropagation } from '../atomic/engine'
+ 
+ export { actions } from './actions'
+ export { connect } from './connect'
+@@ -69,6 +70,9 @@ export const corePlugin: KeaPlugin = {
+             }
+           }
+         }
++        if (getContext().options.atomicSelectors) {
++          runAtomicPropagation()
++        }
+         return response
+       })
+     },
+diff --git a/src/core/reducers.ts b/src/core/reducers.ts
+index b53967c..92f4385 100644
+--- a/src/core/reducers.ts
++++ b/src/core/reducers.ts
+@@ -18,6 +18,7 @@ import { getStoreState } from '../kea/context'
+ import { createSelector } from 'reselect'
+ import { getContextDefaults } from './defaults'
+ import { addSelectorAndValue } from './selectors'
++import { countEvaluation } from '../atomic/engine'
+ 
+ export function rootReducer<L extends Logic = Logic>(): LogicBuilder<L> {
+   return (logic) => {
+@@ -133,7 +134,10 @@ export function reducers<L extends Logic = Logic>(
+         addSelectorAndValue(
+           logic,
+           key,
+-          createSelector(logic.selector!, (state) => state[key]),
++          createSelector(logic.selector!, (state) => {
++            countEvaluation(logic, key)
++            return state[key]
++          }),
+         )
+       }
+     }
+diff --git a/src/core/selectors.ts b/src/core/selectors.ts
+index 41c5b1c..387c6ac 100644
+--- a/src/core/selectors.ts
++++ b/src/core/selectors.ts
+@@ -1,6 +1,7 @@
+ import { Logic, LogicBuilder, LogicPropSelectors, Selector, SelectorDefinition, SelectorDefinitions } from '../types'
+ import { createSelector, createSelectorCreator, defaultMemoize, ParametricSelector } from 'reselect'
+ import { getStoreState } from '../kea/context'
++import { wrapAtomicSelector, detectSelectorCycles, countEvaluation, isAtomicEnabledContext, proxySelectorParams } from '../atomic/engine'
+ 
+ /**
+   Logic builder:
+@@ -68,7 +69,12 @@ export function selectors<L extends Logic = Logic>(
+         const msg = `[KEA] Logic "${logic.pathString}", selector "${key}" has incorrect input: [${argTypes}].`
+         throw new Error(msg)
+       }
+-      builtSelectors[key] = createSelector(args, func, { memoizeOptions })
++      const innerFunc = func
++      const argsForProxy = args
++      builtSelectors[key] = createSelector(args, (...a: any[]) => {
++        countEvaluation(logic, key)
++        return innerFunc(...proxySelectorParams(logic, argsForProxy, a))
++      }, { memoizeOptions })
+ 
+       addSelectorAndValue(logic, key, (state = getStoreState(), props = logic.props) =>
+         builtSelectors[key](state, props),
+@@ -83,11 +89,27 @@ export function selectors<L extends Logic = Logic>(
+         })
+       }
+     }
++
++    if (isAtomicEnabledContext()) {
++      const depsMap = new Map<string, Set<string>>()
++      for (const [key, arr] of Object.entries(selectorInputs)) {
++        if (!arr) continue
++        const [input] = arr
++        const args: any[] = input(logic.selectors, propSelectors)
++        const deps = new Set<string>()
++        for (const arg of args) {
++          const id = arg && arg.__atomicId
++          if (id) deps.add(String(id).split('::')[1])
++        }
++        depsMap.set(key, deps)
++      }
++      detectSelectorCycles(depsMap)
++    }
+   }
+ }
+ 
+ export function addSelectorAndValue<L extends Logic = Logic>(logic: L, key: string, selector: Selector): void {
+-  logic.selectors[key] = selector
++  logic.selectors[key] = wrapAtomicSelector(logic, key, selector)
+   if (!logic.values.hasOwnProperty(key)) {
+     Object.defineProperty(logic.values, key, {
+       get: function () {
+diff --git a/src/kea/context-core.ts b/src/kea/context-core.ts
+new file mode 100644
+index 0000000..3aa98eb
+--- /dev/null
++++ b/src/kea/context-core.ts
+@@ -0,0 +1,13 @@
++import { Context } from '../types'
++
++let context: Context
++
++export function getContext(): Context {
++  return context
++}
++
++export const getStoreState = () => getContext().store.getState()
++
++export function setContext(newContext: Context): void {
++  context = newContext
++}
+diff --git a/src/kea/context.ts b/src/kea/context.ts
+index 64ae850..6168088 100644
+--- a/src/kea/context.ts
++++ b/src/kea/context.ts
+@@ -3,23 +3,15 @@ import { createStore } from './store'
+ import { Context, ContextOptions } from '../types'
+ import type { Store } from 'redux'
+ import { corePlugin } from '../core'
++import { atomicPlugin } from '../atomic/plugin'
++import { getContext, setContext, getStoreState } from './context-core'
+ 
+-let context: Context
+-
+-export function getContext(): Context {
+-  return context
+-}
+-
+-export const getStoreState = () => getContext().store.getState()
+-
+-export function setContext(newContext: Context): void {
+-  context = newContext
+-}
++export { getContext, setContext, getStoreState }
+ 
+ let contextId = 0
+ 
+ export function openContext(options: ContextOptions = {}, initial = false): Context {
+-  if (context) {
++  if (getContext()) {
+     console.error('[KEA] overwriting already opened context. This may lead to errors.')
+   }
+ 
+@@ -90,6 +82,10 @@ export function openContext(options: ContextOptions = {}, initial = false): Cont
+ 
+   runPlugins('afterOpenContext', newContext, options)
+ 
++  if (options.atomicSelectors) {
++    activatePlugin(atomicPlugin)
++  }
++
+   if (plugins) {
+     for (const plugin of plugins) {
+       activatePlugin(plugin)
+@@ -97,22 +93,23 @@ export function openContext(options: ContextOptions = {}, initial = false): Cont
+   }
+ 
+   if (!initial && createStoreOptions) {
+-    context.store // trigger the getter that creates the store
++    getContext().store // trigger the getter that creates the store
+   }
+ 
+-  return context
++  return getContext()
+ }
+ 
+ export function closeContext(): void {
+-  if (context) {
+-    runPlugins('beforeCloseContext', context)
++  const current = getContext()
++  if (current) {
++    runPlugins('beforeCloseContext', current)
+   }
+ 
+-  context = undefined as unknown as Context
++  setContext(undefined as unknown as Context)
+ }
+ 
+ export function resetContext(options: ContextOptions = {}, initial = false): Context {
+-  if (context) {
++  if (getContext()) {
+     closeContext()
+   }
+ 
+diff --git a/src/types.ts b/src/types.ts
+index fd16a4f..aa2cb02 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -47,6 +47,10 @@ export interface Logic {
+   listeners?: Record<string, ListenerFunctionWrapper[]>
+   sharedListeners?: Record<string, ListenerFunction>
+ 
++  selectorHealth?: () => {
++    selectors: Record<string, { dependencies: string[]; dependents: string[]; evaluations: number; dirtyCause: string | null }>
++    topologicalOrder: string[]
++  }
+   __keaTypeGenInternalSelectorTypes: Record<string, any>
+   __keaTypeGenInternalReducerActions: Record<string, any>
+   __keaTypeGenInternalExtraInput: Record<string, any>
+@@ -538,6 +542,7 @@ export interface InternalContextOptions {
+   detachStrategy: 'dispatch' | 'replace' | 'persist'
+   defaultPath: string[]
+   disableAsyncActions: boolean
++  atomicSelectors?: boolean
+   // ...otherOptions
+ }
+ 
+diff --git a/test/jest/atomic-selectors.js b/test/jest/atomic-selectors.js
+new file mode 100644
+index 0000000..2c848f2
+--- /dev/null
++++ b/test/jest/atomic-selectors.js
+@@ -0,0 +1,202 @@
++import React from 'react'
++import { render, screen, act } from '@testing-library/react'
++import { kea, resetContext, actions, selectors, reducers, useValues } from '../../src'
++
++describe('atomic selectors', () => {
++  beforeEach(() => {
++    resetContext({ atomicSelectors: true })
++  })
++  afterEach(() => {
++    resetContext({})
++  })
++
++  test('tracks leaf-level dependencies and health', () => {
++    const logic = kea({
++      actions: () => ({ updateAge: true, updateName: (name) => ({ value: name }) }),
++      reducers: ({ actions }) => ({
++        user: [{ name: 'tom', age: 30 }, { updateAge: (s) => ({ ...s, age: s.age + 1 }), [actions.updateName]: (s, { value }) => ({ ...s, name: value }) }],
++      }),
++      selectors: ({ selectors }) => ({
++        name: [() => [selectors.user], (user) => user.name],
++      }),
++    })
++
++    const unmount = logic.mount()
++    expect(logic.values.name).toBe('tom')
++
++    const health = logic.selectorHealth()
++    expect(health.selectors.name.dependencies).toEqual(['user.name'])
++    expect(health.topologicalOrder).toEqual(['user', 'name'])
++
++    logic.actions.updateAge()
++    const health2 = logic.selectorHealth()
++    expect(health2.selectors.name.evaluations).toBe(1)
++
++    logic.actions.updateName('alice')
++    const health3 = logic.selectorHealth()
++    expect(health3.selectors.name.evaluations).toBe(2)
++    expect(health3.selectors.name.dirtyCause).toBe('user.name')
++
++    unmount()
++  })
++
++  test('tracks Map key access, Set membership and Array indices', () => {
++    const logic = kea({
++      reducers: {
++        data: [new Map([['a', 1], ['b', 2]]), {}],
++        list: [[10, 20, 30], {}],
++      },
++      selectors: ({ selectors }) => ({
++        a: [() => [selectors.data], (data) => data.get('a')],
++        hasB: [() => [selectors.data], (data) => data.has('b')],
++        first: [() => [selectors.list], (list) => list[0]],
++        includes: [() => [selectors.list], (list) => list.includes(20)],
++      }),
++    })
++
++    const unmount = logic.mount()
++    expect(logic.values.a).toBe(1)
++    expect(logic.values.hasB).toBe(true)
++    expect(logic.values.first).toBe(10)
++    expect(logic.values.includes).toBe(true)
++
++    const health = logic.selectorHealth()
++    expect(health.selectors.a.dependencies).toEqual(['data.map:a'])
++    expect(health.selectors.hasB.dependencies).toEqual(['data.map:b'])
++    expect(health.selectors.first.dependencies).toEqual(['list.0'])
++    expect(health.selectors.includes.dependencies).toEqual(['list.0', 'list.1'])
++
++    unmount()
++  })
++
++  test('tracks Set membership', () => {
++    const logic = kea({
++      reducers: {
++        data: [new Set(['a', 'b']), {}],
++      },
++      selectors: ({ selectors }) => ({
++        hasA: [() => [selectors.data], (data) => data.has('a')],
++      }),
++    })
++    const unmount = logic.mount()
++    expect(logic.values.hasA).toBe(true)
++    const health = logic.selectorHealth()
++    expect(health.selectors.hasA.dependencies).toEqual(['data.set:a'])
++    unmount()
++  })
++
++  test('multi-level chains propagate only to affected selectors', () => {
++    const logic = kea({
++      actions: () => ({ setX: (v) => ({ value: v }) }),
++      reducers: ({ actions }) => ({
++        x: [1, { [actions.setX]: (s, { value }) => value }],
++      }),
++      selectors: ({ selectors }) => ({
++        doubleX: [() => [selectors.x], (x) => x * 2],
++        isPositive: [() => [selectors.doubleX], (d) => d > 0],
++      }),
++    })
++    const unmount = logic.mount()
++    expect(logic.values.doubleX).toBe(2)
++    expect(logic.values.isPositive).toBe(true)
++
++    logic.actions.setX(0)
++    const health = logic.selectorHealth()
++    // x changed to 0 -> doubleX re-evaluated (1 -> 0), isPositive re-evaluated (true -> false)
++    expect(health.selectors.doubleX.evaluations).toBe(2)
++    expect(health.selectors.isPositive.evaluations).toBe(2)
++    expect(health.selectors.doubleX.dependencies).toEqual(['x'])
++    expect(health.selectors.isPositive.dependencies).toEqual(['doubleX'])
++
++    unmount()
++  })
++
++  test('atomic updates trigger one re-evaluation per action', () => {
++    const logic = kea({
++      actions: () => ({ setA: (v) => ({ value: v }), setB: (v) => ({ value: v }) }),
++      reducers: ({ actions }) => ({
++        a: [1, { [actions.setA]: (s, { value }) => value }],
++        b: [1, { [actions.setB]: (s, { value }) => value }],
++      }),
++      selectors: ({ selectors }) => ({
++        ab: [() => [selectors.a, selectors.b], (a, b) => a + b],
++      }),
++    })
++    const unmount = logic.mount()
++    expect(logic.values.ab).toBe(2)
++
++    logic.actions.setA(2)
++    logic.actions.setB(3)
++    const health = logic.selectorHealth()
++    // each action -> one re-evaluation; 2 actions -> 3 total evaluations (1 initial + 2)
++    expect(health.selectors.ab.evaluations).toBe(3)
++
++    unmount()
++  })
++
++  test('circular dependency throws during build', () => {
++    expect(() => {
++      kea({
++        selectors: ({ selectors }) => ({
++          a: [() => [selectors.b], (b) => b],
++          b: [() => [selectors.a], (a) => a],
++        }),
++      }).build()
++    }).toThrow('[KEA] Circular dependency detected')
++  })
++
++  test('selectorHealth is undefined when disabled', () => {
++    resetContext({})
++    const logic = kea({
++      reducers: { user: [1, {}] },
++      selectors: ({ selectors }) => ({
++        value: [() => [selectors.user], (u) => u],
++      }),
++    })
++    const unmount = logic.mount()
++    expect(logic.selectorHealth).toBeUndefined()
++    unmount()
++  })
++})
++
++describe('atomic selectors - React integration', () => {
++  beforeEach(() => {
++    resetContext({ atomicSelectors: true })
++  })
++  afterEach(() => {
++    resetContext({})
++  })
++
++  test('components re-render only when accessed state changes', async () => {
++    const logic = kea({
++      actions: () => ({ updateAge: true, updateName: (name) => ({ value: name }) }),
++      reducers: ({ actions }) => ({
++        user: [{ name: 'tom', age: 30 }, { updateAge: (s) => ({ ...s, age: s.age + 1 }), [actions.updateName]: (s, { value }) => ({ ...s, name: value }) }],
++      }),
++      selectors: ({ selectors }) => ({
++        name: [() => [selectors.user], (user) => user.name],
++      }),
++    })
++
++    let countRendered = 0
++    function SampleComponent() {
++      const { name } = useValues(logic)
++      countRendered += 1
++      return <div data-testid="name">{name}</div>
++    }
++
++    render(<SampleComponent />)
++    expect(countRendered).toBe(1)
++
++    act(() => {
++      logic.actions.updateAge()
++    })
++    expect(countRendered).toBe(1) // user.age changed -> no re-render
++
++    act(() => {
++      logic.actions.updateName('alice')
++    })
++    expect(countRendered).toBe(2) // user.name changed -> re-render
++    expect(screen.getByTestId('name')).toHaveTextContent('alice')
++  })
++})
